@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.backup.create.creators
 
 import android.content.SharedPreferences
+import eu.kanade.tachiyomi.data.backup.SourcePreferenceBackupPolicy
 import eu.kanade.tachiyomi.data.backup.TranslationCredentialBackupPolicy
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
 import eu.kanade.tachiyomi.data.backup.models.BackupSourcePreferences
@@ -39,7 +40,7 @@ class PreferenceBackupCreator(
                 BackupSourcePreferences(
                     sourceKey,
                     sourcePreferenceResolver(sourceKey).all.toBackupPreferences()
-                        .withPrivatePreferences(includePrivatePreferences),
+                        .withPrivateSourcePreferences(includePrivatePreferences),
                 )
             }
             .filter { it.prefs.isNotEmpty() }
@@ -69,5 +70,15 @@ class PreferenceBackupCreator(
             this
         } else {
             this.filter { !Preference.isPrivate(it.key) }
+        }
+
+    private fun List<BackupPreference>.withPrivateSourcePreferences(include: Boolean) =
+        if (include) {
+            this
+        } else {
+            this.filter {
+                !Preference.isPrivate(it.key) &&
+                    !SourcePreferenceBackupPolicy.isSensitiveSourcePrefKey(it.key)
+            }
         }
 }

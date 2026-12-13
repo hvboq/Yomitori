@@ -17,13 +17,13 @@ import li.joye.yakuyomi.engine.PageStats
 import li.joye.yakuyomi.engine.TranslationContext
 import li.joye.yakuyomi.engine.TranslationEngine
 import li.joye.yakuyomi.engine.TranslatorConfig
+import mihon.translation.fixtureProviderStore
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import tachiyomi.domain.translation.service.TranslationPreferences
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -245,7 +245,7 @@ class ManifestReadFailureSafetyTest {
             val page = File(directory, PAGE).apply { writeBytes(encoded(Color.BLACK)) }
             File(directory, CompletionManifestCodec.PRIMARY)
                 .writeBytes(CompletionManifestCodec.encode(setOf(PAGE)))
-            val preferences = TranslationPreferences(InMemoryPreferenceStore())
+            val preferences = TranslationPreferences(fixtureProviderStore("manifest-read-failure-safety"))
             val activeService = TranslationEngineService(context)
             service = activeService
             serviceField("translationPreferences").set(activeService, preferences)

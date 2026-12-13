@@ -2,6 +2,7 @@ package mihon.translation
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Debug
 import android.os.SystemClock
 import androidx.lifecycle.Lifecycle
@@ -9,11 +10,13 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -31,6 +34,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -42,61 +46,81 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Native process-lifecycle integration and isolated races; no API requests or preference changes. */
+/** Native process-lifecycle integration and isolated races, without external translation requests. */
 @RunWith(AndroidJUnit4::class)
 class EngineLifecycleTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
     fun appProcessStopReleasesNativeModelsAndResumeReacquires() = runBlocking<Unit> {
-        val service = Injekt.get<TranslationEngineService>()
-        assertTrue("Configured models and provider are required", service.isReady())
-        val method = Injekt.get<TranslationPreferences>().liveInpaintMethod.get()
+        check(context.packageName == "app.yomitori.yakuyomi.audit") { "ISOLATED_AUDIT_REQUIRED" }
+        NativeDiagnosticIdleGuard.requireIdle(context)
+        val preferences = Injekt.get<TranslationPreferences>()
+        val method = "boxfill"
         val intent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         val report = JSONObject().put("startedAtEpochMs", System.currentTimeMillis())
-            .put("nativeWarmupOnly", true).put("translationApiUsed", false)
+            .put("providerIsLoopback", true).put("inpaintMethod", method)
+            .put("closeEvidence", "Service engine detached and lifecycle mutex acquired after close returned")
             .put("memoryIsObservationalNoPassThreshold", true)
-        try {
-            ActivityScenario.launch<MainActivity>(intent).use { scenario ->
-                scenario.onActivity { it.ready = true }
-                processStarted(true)
-                service.warmUp(method)
-                assertTrue(service.warm.value)
-                val first = checkNotNull(engine(service))
-                report.put("afterWarm", memory(service))
-                // Real Activity -> ProcessLifecycleOwner -> App.onStop -> prewarm adapter -> service.
-                // No direct service.onBackground()/App.onStop() invocation in this test.
-                report.put("activityStopRequestedElapsedRealtimeMs", SystemClock.elapsedRealtime())
-                scenario.moveToState(Lifecycle.State.CREATED)
-                val stopped = processStarted(false)
-                val stopObservedAt = SystemClock.elapsedRealtime()
-                report.put("processStoppedState", stopped.name)
-                    .put("processStopObservedElapsedRealtimeMs", stopObservedAt)
-                delay(30_000)
-                assertTrue("Normal short background transition keeps warm models", service.warm.value)
-                report.put("beforeClose", memory(service))
-                withTimeout(45_000) {
-                    while (service.warm.value || engine(service) != null) delay(100)
-                    // warm=false means detached; acquiring the lifecycle mutex also waits until
-                    // actual native close finishes, so the next memory sample is after close.
-                    (field("mutex").get(service) as Mutex).withLock { Unit }
+        OnlineReaderSettings(context).use { settings ->
+            // A fresh MainActivity writes false even when the preference was absent.
+            settings.set(Injekt.get<BasePreferences>().incognitoMode, false)
+            settings.set(preferences.translationMasterEnabled, false)
+            settings.set(preferences.liveTranslate, false)
+            settings.set(preferences.provider, "custom")
+            settings.set(preferences.apiBase, "http://127.0.0.1:1/v1/")
+            settings.set(preferences.model, "lifecycle-fixture")
+            settings.set(preferences.apiKeyFor("custom"), "")
+            NativeDiagnosticIdleGuard.requireIdle(context)
+            val service = Injekt.get<TranslationEngineService>()
+            assertTrue("Local models and temporary provider must be ready", service.isReady())
+            try {
+                ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+                    scenario.onActivity { it.ready = true }
+                    awaitEngineTestProcessState(true)
+                    service.warmUp(method)
+                    assertTrue(service.warm.value)
+                    val first = verifiedWarmEngine(service)
+                    report.put("afterWarm", memory(service))
+                    // Real Activity -> ProcessLifecycleOwner -> App.onStop -> prewarm adapter -> service.
+                    // No direct service.onBackground()/App.onStop() invocation in this test.
+                    report.put("activityStopRequestedElapsedRealtimeMs", SystemClock.elapsedRealtime())
+                    scenario.moveToState(Lifecycle.State.CREATED)
+                    val stopped = awaitEngineTestProcessState(false)
+                    val stopObservedAt = SystemClock.elapsedRealtime()
+                    report.put("processStoppedState", stopped.name)
+                        .put("processStopObservedElapsedRealtimeMs", stopObservedAt)
+                    delay(30_000)
+                    assertTrue("Normal short background transition keeps warm models", service.warm.value)
+                    report.put("beforeClose", memory(service))
+                    withTimeout(45_000) {
+                        service.warm.first { !it }
+                        // The lifecycle mutex is released after the service's close call returns.
+                        (field("mutex").get(service) as Mutex).withLock { assertNull(engine(service)) }
+                    }
+                    report.put("backgroundCloseElapsedMs", SystemClock.elapsedRealtime() - stopObservedAt)
+                        .put("afterClose", memory(service))
+                    scenario.moveToState(Lifecycle.State.RESUMED)
+                    report.put("processResumedState", awaitEngineTestProcessState(true).name)
+                    service.warmUp(method)
+                    assertTrue(service.warm.value)
+                    val reacquired = verifiedWarmEngine(service)
+                    assertNotSame("Released native engine must be recreated", first, reacquired)
+                    report.put("nativeEngineIdentityChanged", first !== reacquired)
+                        .put("afterReacquire", memory(service))
+                    verifyBlankPage(service, method)
+                    assertTrue("Inference must use the reacquired engine", reacquired === verifiedWarmEngine(service))
+                    report.put("blankPageSkipped", true).put("blankPageDetectedLines", 0)
                 }
-                report.put("backgroundCloseElapsedMs", SystemClock.elapsedRealtime() - stopObservedAt)
-                    .put("afterClose", memory(service))
-                scenario.moveToState(Lifecycle.State.RESUMED)
-                report.put("processResumedState", processStarted(true).name)
-                service.warmUp(method)
-                assertTrue(service.warm.value)
-                assertNotSame("Released native engine must be recreated", first, engine(service))
-                report.put("nativeEngineIdentityChanged", first !== engine(service))
-                    .put("afterReacquire", memory(service))
+            } finally {
+                withContext(NonCancellable) { service.shutdown() }
             }
-        } finally {
-            service.shutdown()
+            assertFalse(service.warm.value)
+            report.put("afterFinalShutdown", memory(service))
+            NativeDiagnosticIdleGuard.requireIdle(context)
         }
-        assertFalse(service.warm.value)
-        report.put("afterFinalShutdown", memory(service)).put("passed", true)
+        report.put("temporarySettingsRestored", true).put("passed", true)
         val output = File(context.getExternalFilesDir(null), "engine-lifecycle/result.json")
         check(output.parentFile!!.isDirectory || output.parentFile!!.mkdirs())
         output.writeText(report.toString(2))
@@ -248,15 +272,42 @@ class EngineLifecycleTest {
     private fun engine(service: TranslationEngineService): TranslationEngine? = field("engine").get(service)
         as TranslationEngine?
 
-    private fun skipped(reason: String) = PageResult.Skipped(reason, PageStats(0, 0, 0, 0, 0, 0, 0, 0))
-
-    private suspend fun processStarted(expected: Boolean) = withTimeout(10_000) {
-        withContext(Dispatchers.Main.immediate) {
-            ProcessLifecycleOwner.get().lifecycle.currentStateFlow.first {
-                it.isAtLeast(Lifecycle.State.STARTED) == expected
+    private suspend fun verifyBlankPage(service: TranslationEngineService, method: String) {
+        val page = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        try {
+            val result = service.translatePage(page, method)
+            try {
+                assertTrue("Blank page must run through the reacquired engine", result is PageResult.Skipped)
+                val skipped = result as PageResult.Skipped
+                assertEquals("Blank page must have no detected lines", 0, skipped.stats.lines)
+                assertEquals(true, skipped.analysis?.progress?.noTextDetected)
+                assertFalse("Input bitmap remains caller-owned", page.isRecycled)
+            } finally {
+                when (result) {
+                    is PageResult.Translated -> {
+                        result.page.recycle()
+                        result.analysis?.mask?.recycle()
+                    }
+                    is PageResult.Partial -> {
+                        result.page.recycle()
+                        result.analysis.mask.recycle()
+                    }
+                    is PageResult.Skipped -> result.analysis?.mask?.recycle()
+                    is PageResult.Failed -> Unit
+                }
             }
+        } finally {
+            page.recycle()
         }
     }
+
+    private suspend fun verifiedWarmEngine(service: TranslationEngineService): TranslationEngine =
+        (field("mutex").get(service) as Mutex).withLock {
+            check(field("warmedUp").getBoolean(service)) { "NATIVE_WARMUP_NOT_COMPLETED" }
+            checkNotNull(engine(service)) { "NATIVE_ENGINE_NOT_CREATED" }
+        }
+
+    private fun skipped(reason: String) = PageResult.Skipped(reason, PageStats(0, 0, 0, 0, 0, 0, 0, 0))
 
     private fun memory(service: TranslationEngineService): JSONObject {
         val info = Debug.MemoryInfo().also(Debug::getMemoryInfo)
@@ -284,5 +335,13 @@ class EngineLifecycleTest {
         (field("_warm").get(service) as MutableStateFlow<Boolean>).value = true
         service.onForeground()
         return service
+    }
+}
+
+internal suspend fun awaitEngineTestProcessState(expected: Boolean) = withTimeout(10_000) {
+    withContext(Dispatchers.Main.immediate) {
+        ProcessLifecycleOwner.get().lifecycle.currentStateFlow.first {
+            it.isAtLeast(Lifecycle.State.STARTED) == expected
+        }
     }
 }

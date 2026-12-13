@@ -69,4 +69,73 @@
     <plurals name="notification_update_error">
         <item quantity="other">%1$d개 업데이트 실패</item>
     </plurals>
+    <plurals name="queue_remaining_chapters">
+        <item quantity="other">남은 회차 %1$d개</item>
+    </plurals>
+    <plurals name="pref_translation_render_update_queued">
+        <item quantity="other">챕터 %d개를 다시 그리기 대기열에 추가했습니다.</item>
+    </plurals>
+    <plurals name="rerender_skipped_no_materials">
+        <item quantity="other">다시 그리기에 필요한 자료가 없는 챕터 %d개를 건너뛰었습니다.</item>
+    </plurals>
+    <plurals name="rerender_skipped_no_original">
+        <item quantity="other">복원할 원본을 읽을 수 없어 챕터 %d개를 건너뛰었습니다.</item>
+    </plurals>
+    <plurals name="translation_queue_summary">
+        <item quantity="other">%1$s개 남음</item>
+    </plurals>
+    <plurals name="pref_nightread_regen_outdated_count">
+        <item quantity="other">구버전 규칙으로 생성된 야간 페이지가 있는 회차가 %d개 있습니다. 탭하여 대기열에 추가하세요. 오래된 페이지만 다시 생성합니다.</item>
+    </plurals>
+    <plurals name="pref_nightread_regen_outdated_confirm">
+        <item quantity="other">구버전 야간 페이지를 다시 생성하도록 %d개 회차를 대기열에 추가할까요? 현재 밝기 설정으로 오래된 페이지만 다시 생성하며, 일시정지된 야간 읽기 대기열이 재개됩니다. 회차당 몇 분 정도 걸리며 진행 상황은 대기열에 표시됩니다.</item>
+    </plurals>
+    <plurals name="pref_nightread_regen_outdated_queued">
+        <item quantity="other">야간 페이지를 다시 생성하도록 %d개 회차를 대기열에 추가했습니다</item>
+    </plurals>
+    <plurals name="pref_nightread_storage_total">
+        <item quantity="other">%1$d개 회차, 총 %2$s. 탭하여 다시 계산하세요.</item>
+    </plurals>
+    <plurals name="pref_nightread_clear_amount">
+        <item quantity="other">%1$d개 회차, %2$s</item>
+    </plurals>
+    <plurals name="pref_nightread_clear_read_confirm">
+        <item quantity="other">읽은 회차 %1$d개(%2$s)의 야간 버전을 삭제할까요? 원본 페이지, 번역된 페이지 및 재식자 자료는 유지되며 현재 생성 중인 회차는 건드리지 않습니다.</item>
+    </plurals>
+    <plurals name="pref_nightread_clear_all_confirm">
+        <item quantity="other">모든 야간 버전(%1$d개 회차, %2$s)을 삭제할까요? 원본 페이지, 번역된 페이지 및 재식자 자료는 유지되며 현재 생성 중인 회차는 건드리지 않습니다.</item>
+    </plurals>
+    <plurals name="nightread_storage_cleared">
+        <item quantity="other">%1$d개 회차를 정리하여 %2$s를 확보했습니다</item>
+    </plurals>
+    <plurals name="nightread_storage_clear_failed">
+        <item quantity="other">%d개 회차의 일부 파일을 삭제하지 못했습니다</item>
+    </plurals>
+    <plurals name="nightread_storage_clear_skipped">
+        <item quantity="other">생성 중인 %d개 회차는 건너뛰었습니다</item>
+    </plurals>
+    <plurals name="snapshot_saved">
+        <item quantity="other">스냅샷을 저장했습니다 (%1$d개 항목)</item>
+    </plurals>
+    <plurals name="browse_anchor_load_progress">
+        <item quantity="other">%1$d페이지 · %2$d개</item>
+    </plurals>
+    <plurals name="browse_fetch_complete_ok">
+        <item quantity="other">%1$d개 작품 가져옴</item>
+    </plurals>
+    <plurals name="browse_anchor_load_complete_found">
+        <item quantity="other">기준점에 도달했습니다 — %1$d개 작품을 스냅샷으로 저장했습니다</item>
+    </plurals>
+    <plurals name="browse_anchor_load_complete_end">
+        <item quantity="other">%1$d개 작품을 스냅샷으로 저장했습니다</item>
+    </plurals>
+    <plurals name="browse_anchor_load_paused">
+        <item quantity="other">반복된 실패로 중지했습니다 (소스에서 차단했을 수 있음) — 지금까지 %1$d개 작품을 불러왔습니다. “기준점까지 계속 불러오기”를 탭해 다시 시도하세요.</item>
+    </plurals>
+    <plurals name="capture_review_discard_confirm">
+        <item quantity="other">이번 캡처의 페이지 %1$d장을 버릴까요? 이 작업은 되돌릴 수 없습니다.</item>
+    </plurals>
+    <plurals name="capture_review_delete_confirm">
+        <item quantity="other">선택한 페이지 %1$d장을 삭제할까요? 이 작업은 되돌릴 수 없습니다.</item>
+    </plurals>
 </resources>

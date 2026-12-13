@@ -1,10 +1,12 @@
 package eu.kanade.tachiyomi.ui.download
 
 import android.view.View
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.ItemTouchHelper
 import eu.davidea.viewholders.FlexibleViewHolder
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.download.model.formatDownloadFailure
 import eu.kanade.tachiyomi.databinding.DownloadItemBinding
 import eu.kanade.tachiyomi.util.view.popupMenu
 
@@ -23,6 +25,7 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
     init {
         setDragHandleView(binding.reorder)
         binding.menu.setOnClickListener { it.post { showPopupMenu(it) } }
+        binding.retry.setOnClickListener { adapter.downloadItemListener.onRetryClick(bindingAdapterPosition) }
     }
 
     private lateinit var download: Download
@@ -40,17 +43,30 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
         // Update the manga title
         binding.mangaFullTitle.text = download.manga.title
 
-        // Update the progress bar and the number of downloaded pages
-        val pages = download.pages
-        if (pages == null) {
-            binding.downloadProgress.progress = 0
-            binding.downloadProgress.max = 1
-            binding.downloadProgressText.text = ""
+        notifyStatus()
+    }
+
+    /**
+     * Updates visible failure hint / inline retry button / progress bar based on current status.
+     */
+    fun notifyStatus() {
+        val isError = download.status == Download.State.ERROR
+        binding.errorHint.isVisible = isError
+        binding.retry.isVisible = isError
+        binding.downloadProgress.isVisible = !isError
+        if (isError) {
+            binding.errorHint.text = formatDownloadFailure(itemView.context, download.failure)
         } else {
-            binding.downloadProgress.max = pages.size * 100
-            notifyProgress()
-            notifyDownloadedPages()
+            val pages = download.pages
+            if (pages == null) {
+                binding.downloadProgress.progress = 0
+                binding.downloadProgress.max = 1
+            } else {
+                binding.downloadProgress.max = pages.size * 100
+                notifyProgress()
+            }
         }
+        notifyDownloadedPages()
     }
 
     /**
@@ -68,8 +84,12 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
      * Updates the text field of the number of downloaded pages.
      */
     fun notifyDownloadedPages() {
-        val pages = download.pages ?: return
-        binding.downloadProgressText.text = "${download.downloadedImages}/${pages.size}"
+        val pages = download.pages
+        if (pages == null) {
+            binding.downloadProgressText.text = ""
+        } else {
+            binding.downloadProgressText.text = "${download.downloadedImages}/${pages.size}"
+        }
     }
 
     override fun onItemReleased(position: Int) {
@@ -89,6 +109,12 @@ class DownloadHolder(private val view: View, val adapter: DownloadAdapter) :
         view.popupMenu(
             menuRes = R.menu.download_single,
             initMenu = {
+                findItem(R.id.retry_download).isVisible = download.status == Download.State.ERROR
+                val hasSeriesErrors = (0 until adapter.itemCount)
+                    .asSequence()
+                    .mapNotNull { adapter.getItem(it) as? DownloadItem }
+                    .any { it.download.manga.id == download.manga.id && it.download.status == Download.State.ERROR }
+                findItem(R.id.retry_series).isVisible = hasSeriesErrors
                 findItem(R.id.move_to_top).isVisible = bindingAdapterPosition > 1
                 findItem(R.id.move_to_bottom).isVisible =
                     bindingAdapterPosition != adapter.itemCount - 1

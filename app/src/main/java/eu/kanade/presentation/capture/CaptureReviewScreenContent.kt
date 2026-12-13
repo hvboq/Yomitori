@@ -68,6 +68,7 @@ import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.LoadingScreen
+import java.util.Locale
 
 /**
  * Yakuyomi 擷取漫畫確認頁內容：3 欄縮圖網格、角落順序標號 + 勾選、底部動作列。
@@ -435,7 +436,7 @@ private fun ReviewGridItem(
         // 淺色主題下像一塊黑膠帶、完全不隨主題。改用 app 自家的 [Badge]（同 LibraryBadges 的封面徽章）：
         // 配色走 secondary/onSecondary ⇒ 明暗主題自動對；這裡是一般全螢幕（Scaffold + AppBar），沒有「必須硬寫黑白」的理由。
         Badge(
-            text = "%03d".format(number),
+            text = "%03d".format(Locale.US, number),
             shape = MaterialTheme.shapes.small,
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -462,22 +463,24 @@ private fun ReviewGridItem(
             )
         }
 
-        // 右下角單頁重截鈕（獨立於刪除勾選）：開該頁記錄的網址重截、覆蓋這一頁。
-        IconButton(
-            onClick = onReCapture,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(2.dp)
-                .clip(MaterialTheme.shapes.small)
-                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
-                .size(28.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Refresh,
-                contentDescription = stringResource(MR.strings.capture_recapture_action, number),
-                tint = LocalContentColor.current,
-                modifier = Modifier.size(18.dp),
-            )
+        // 右下角單頁重截鈕（獨立於刪除勾選）：僅 .png 頁支援無損重截覆蓋（PageTranslator.replaceCapturedSource 僅收 .png）。
+        if (page.name.endsWith(".png", ignoreCase = true)) {
+            IconButton(
+                onClick = onReCapture,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(2.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
+                    .size(28.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = stringResource(MR.strings.capture_recapture_action, number),
+                    tint = LocalContentColor.current,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
 
         // 插入選單（長按縮圖開）：在此頁前 / 在此頁後插入一張新截圖。

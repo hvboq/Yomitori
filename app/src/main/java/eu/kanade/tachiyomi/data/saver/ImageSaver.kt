@@ -1,8 +1,10 @@
 package eu.kanade.tachiyomi.data.saver
 
-import android.content.ContentUris
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -14,6 +16,7 @@ import androidx.core.net.toUri
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.cacheImageDir
 import eu.kanade.tachiyomi.util.storage.getUriCompat
+import kotlinx.coroutines.CancellationException
 import logcat.LogPriority
 import okio.IOException
 import tachiyomi.core.common.i18n.stringResource
@@ -24,35 +27,50 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import kotlin.time.Clock
 
 class ImageSaver(
     val context: Context,
 ) {
 
-    fun save(image: Image): Uri {
-        val data = image.data
+    fun save(image: Image): Uri = image.data().buffered().use { input ->
+        // A reader page can change between opens. Identify and export the same stream.
+        val type = ImageUtil.findImageType(input) ?: throw IllegalArgumentException("Not an image")
+        val filename = buildImageFilename(image.name, type.extension)
 
-        val type = ImageUtil.findImageType(data) ?: throw IllegalArgumentException("Not an image")
-        val filename = DiskUtil.buildValidFilename("${image.name}.${type.extension}")
-
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || image.location !is Location.Pictures) {
-            return save(data(), image.location.directory(context), filename)
+        when {
+            image.location == Location.Cache -> saveToCache(image, input, filename)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> saveApi29(image, type, filename, input)
+            else -> save(input, image.location.directory(context), filename)
         }
+    }
 
-        return saveApi29(image, type, filename, data)
+    private fun saveToCache(image: Image, input: InputStream, filename: String): Uri {
+        val directory = context.cacheImageDir
+        val previous = directory.listFiles().orEmpty().filter {
+            image is Image.Page || it.name == filename || File(it, filename).isFile
+        }
+        val staged = Files.createTempDirectory(context.cacheDir.toPath(), "share-").toFile()
+        try {
+            input.use { source -> File(staged, filename).outputStream().use { source.copyTo(it) } }
+            directory.mkdirs()
+            // Keep the display name, but never give an earlier recipient a URI to a later image.
+            val published = File(directory, staged.name)
+            val uri = File(published, filename).getUriCompat(context)
+            Files.move(staged.toPath(), published.toPath(), ATOMIC_MOVE)
+            previous.forEach { it.deleteRecursively() }
+            return uri
+        } finally {
+            staged.deleteRecursively()
+        }
     }
 
     private fun save(inputStream: InputStream, directory: File, filename: String): Uri {
-        directory.mkdirs()
-
-        val destFile = File(directory, filename)
-
-        inputStream.use { input ->
-            destFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
-        }
+        val destFile = saveStagedToDirectory(inputStream, directory, filename)
 
         DiskUtil.scanMedia(context, destFile.toUri())
 
@@ -64,7 +82,7 @@ class ImageSaver(
         image: Image,
         type: ImageUtil.ImageType,
         filename: String,
-        data: () -> InputStream,
+        inputStream: InputStream,
     ): Uri {
         val isMimeTypeSupported = MimeTypeMap.getSingleton().hasMimeType(type.mime)
 
@@ -83,63 +101,121 @@ class ImageSaver(
 
         val contentValues = contentValuesOf(
             MediaStore.MediaColumns.RELATIVE_PATH to relativePath,
-            MediaStore.MediaColumns.DISPLAY_NAME to if (isMimeTypeSupported) image.name else filename,
+            MediaStore.MediaColumns.DISPLAY_NAME to filename,
             MediaStore.MediaColumns.MIME_TYPE to type.mime,
             MediaStore.MediaColumns.DATE_MODIFIED to Clock.System.now().epochSeconds,
+            MediaStore.MediaColumns.IS_PENDING to 1,
         )
 
-        val picture = findUriOrDefault(relativePath, filename) {
-            context.contentResolver.insert(
-                pictureDir,
-                contentValues,
-            ) ?: throw IOException(context.stringResource(MR.strings.error_saving_picture))
-        }
+        // A new MediaStore row lets the provider resolve filename collisions without opening an
+        // existing saved image. Keep it pending until both streams have closed successfully.
+        val resolver = context.contentResolver
+        val picture = resolver.insert(pictureDir, contentValues)
+            ?: throw IOException(context.stringResource(MR.strings.error_saving_picture))
 
         try {
-            data().use { input ->
-                context.contentResolver.openOutputStream(picture, "w").use { output ->
-                    input.copyTo(output!!)
-                }
+            inputStream.use { input ->
+                val output = resolver.openOutputStream(picture, "w")
+                    ?: throw IOException(context.stringResource(MR.strings.error_saving_picture))
+                output.use { input.copyTo(it) }
             }
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e)
-            throw IOException(context.stringResource(MR.strings.error_saving_picture))
+            val published = resolver.update(
+                picture,
+                contentValuesOf(MediaStore.MediaColumns.IS_PENDING to 0),
+                null,
+                null,
+            )
+            if (published != 1) throw IOException(context.stringResource(MR.strings.error_saving_picture))
+        } catch (failure: Throwable) {
+            try {
+                if (resolver.delete(picture, null, null) != 1) {
+                    throw IOException("Unable to remove incomplete saved image")
+                }
+            } catch (cleanupFailure: Throwable) {
+                if (cleanupFailure !== failure) failure.addSuppressed(cleanupFailure)
+            }
+            if (failure is CancellationException || failure !is Exception) throw failure
+            logcat(LogPriority.ERROR, failure)
+            throw IOException(context.stringResource(MR.strings.error_saving_picture), failure)
         }
-
-        DiskUtil.scanMedia(context, picture)
 
         return picture
     }
 
-    @RequiresApi(Build.VERSION_CODES.Q)
-    private fun findUriOrDefault(path: String, filename: String, default: () -> Uri): Uri {
-        val projection = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.RELATIVE_PATH,
-        )
+    companion object {
+        private val LEGACY_SAVE_LOCK = Any()
 
-        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?"
+        internal fun buildImageFilename(name: String, extension: String): String {
+            val cleanExtension = extension.trim().trimStart('.')
+            val suffix = if (cleanExtension.isEmpty()) "" else ".$cleanExtension"
+            val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
+            val maxStemBytes = (DiskUtil.MAX_FILE_NAME_BYTES - suffixBytes).coerceAtLeast(1)
+            val stem = DiskUtil.buildValidFilename(name, maxBytes = maxStemBytes).trimEnd('.', ' ')
+            val safeStem = stem.ifEmpty { "(invalid)" }
+            return "$safeStem$suffix"
+        }
 
-        // Need to make sure it ends with the separator
-        val normalizedPath = "${path.removeSuffix(File.separator)}${File.separator}"
-
-        context.contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            arrayOf(normalizedPath, filename),
-            null,
-        ).use { cursor ->
-            if (cursor != null && cursor.count >= 1) {
-                if (cursor.moveToFirst()) {
-                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-                    return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        internal fun saveStagedToDirectory(inputStream: InputStream, directory: File, filename: String): File {
+            var staged: File? = null
+            try {
+                val tempFile = inputStream.use { input ->
+                    if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+                        throw IOException("Failed to create image directory: $directory")
+                    }
+                    File.createTempFile(".image-save-", ".tmp", directory).also { file ->
+                        staged = file
+                        file.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                }
+                return moveToUniqueDestination(tempFile, directory, filename)
+            } finally {
+                staged?.let { file ->
+                    if (file.exists()) {
+                        file.delete()
+                    }
                 }
             }
         }
 
-        return default()
+        private fun moveToUniqueDestination(staged: File, directory: File, filename: String): File {
+            val dotIndex = filename.lastIndexOf('.')
+            val hasExtension = dotIndex > 0 && dotIndex < filename.lastIndex
+            val stem = if (hasExtension) filename.substring(0, dotIndex) else filename
+            val suffix = if (hasExtension) filename.substring(dotIndex) else ""
+            val suffixBytes = suffix.toByteArray(Charsets.UTF_8).size
+            synchronized(LEGACY_SAVE_LOCK) {
+                var counter = 0
+                while (true) {
+                    val candidateName = if (counter == 0) {
+                        filename
+                    } else {
+                        val disambiguator = " ($counter)"
+                        val reserved = suffixBytes + disambiguator.toByteArray(Charsets.UTF_8).size
+                        val maxStemBytes = (DiskUtil.MAX_FILE_NAME_BYTES - reserved).coerceAtLeast(1)
+                        val truncatedStem = DiskUtil.truncateToLength(stem, maxStemBytes)
+                            .trimEnd('.', ' ')
+                            .ifEmpty { "(invalid)" }
+                        "$truncatedStem$disambiguator$suffix"
+                    }
+                    val candidate = File(directory, candidateName)
+                    if (!candidate.exists()) {
+                        try {
+                            try {
+                                Files.move(staged.toPath(), candidate.toPath(), ATOMIC_MOVE)
+                            } catch (_: AtomicMoveNotSupportedException) {
+                                Files.move(staged.toPath(), candidate.toPath())
+                            }
+                            return candidate
+                        } catch (_: FileAlreadyExistsException) {
+                            // Another writer created this name concurrently; try the next suffix.
+                        }
+                    }
+                    counter++
+                }
+            }
+        }
     }
 }
 
@@ -165,7 +241,39 @@ sealed class Image(
                 is Cover -> {
                     {
                         val baos = ByteArrayOutputStream()
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 100, baos)
+                        val readableBitmap = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                ?: throw IOException("Failed to copy hardware cover bitmap")
+                        } else {
+                            bitmap
+                        }
+                        val encoded = try {
+                            if (readableBitmap.hasAlpha()) {
+                                val bounds = Rect(0, 0, readableBitmap.width, readableBitmap.height)
+                                val flattened = Bitmap.createBitmap(
+                                    readableBitmap.width,
+                                    readableBitmap.height,
+                                    Bitmap.Config.ARGB_8888,
+                                )
+                                flattened.density = readableBitmap.density
+                                try {
+                                    Canvas(flattened).apply {
+                                        drawColor(Color.WHITE)
+                                        drawBitmap(readableBitmap, bounds, bounds, null)
+                                    }
+                                    flattened.compress(Bitmap.CompressFormat.JPEG, 100, baos)
+                                } finally {
+                                    flattened.recycle()
+                                }
+                            } else {
+                                readableBitmap.compress(Bitmap.CompressFormat.JPEG, 100, baos)
+                            }
+                        } finally {
+                            if (readableBitmap !== bitmap) {
+                                readableBitmap.recycle()
+                            }
+                        }
+                        if (!encoded) throw IOException("Failed to encode cover image")
                         ByteArrayInputStream(baos.toByteArray())
                     }
                 }

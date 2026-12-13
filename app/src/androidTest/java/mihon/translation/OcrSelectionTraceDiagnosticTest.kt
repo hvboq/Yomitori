@@ -57,6 +57,213 @@ class OcrSelectionTraceDiagnosticTest {
             }
     }
 
+    /** Generated neutral rasters exercise the actual null and explicit-geometry native paths. */
+    @Test
+    fun geometryObserverOffAndOnPreserveGeneratedPublicResults() {
+        Executors.newSingleThreadExecutor { task -> Thread(task, "ocr-input-geometry-parity") }
+            .asCoroutineDispatcher().use { dispatcher ->
+                runBlocking(dispatcher) {
+                    withTimeout(15 * 60 * 1000L) { collectGeneratedGeometryParity() }
+                }
+            }
+    }
+
+    private suspend fun collectGeneratedGeometryParity() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val arguments = InstrumentationRegistry.getArguments()
+        check(arguments.getString("ocrInputGeometryParity") == "true") {
+            "Explicit ocrInputGeometryParity=true is required"
+        }
+        val runId = checkNotNull(arguments.getString("ocrInputGeometryParityRunId"))
+        check(UUID.fromString(runId).toString() == runId) { "CANONICAL_GEOMETRY_PARITY_RUN_UUID_REQUIRED" }
+        val context = instrumentation.targetContext
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        check(Process.is64Bit() && "arm64-v8a" in Build.SUPPORTED_ABIS)
+        val shared = Injekt.get<TranslationEngineService>()
+        withTimeout(10_000) { Injekt.get<TranslationManager>().ensureRestored() }
+        requireIdle(shared)
+        val cases = rightContextGeneratedCases()
+        check(cases.size == 68 && cases.map { it.id }.distinct().size == 68)
+        val models = modelDirectory(context)
+        val beforeModels = fingerprintModels(models).toString()
+        val dictionaryBytes = context.assets.open("models/alphabet-all-v5.txt").use { it.readBytes() }
+        check(bytesSha(dictionaryBytes) == DICTIONARY_SHA)
+        val dictionary = dictionaryBytes.inputStream().bufferedReader().use { it.readLines() }
+        check(dictionary.size == 19_264)
+        val config = OcrConfig()
+        val trace = OcrSelectionDiagnostics(128, 4096, captureInputGeometry = true)
+        val packet = JSONObject().put("schemaVersion", 1).put("runId", runId).put("passed", false)
+            .put("collectionComplete", false).put("observerParityGatePassed", false)
+            .put("expectedSamples", 68).put("expectedPublicRecognizeCalls", 136)
+            .put("inputScope", "Generated neutral Android rasters; no historical model-output identity claim")
+            .put("sameConfigForObserverOffAndOn", true).put("sameBorrowedBitmapPerPair", true)
+            .put("sourcePixelsAndGeometryUnchanged", false).put("privateInstancesClosed", false)
+            .put("existingSevenModelsUnchanged", false).put("sharedEngineStillAbsentAndQueuesIdle", false)
+            .put("settingsWritesRequestedByTest", 0).put("filesWrittenByTest", 0)
+            .put("llmOrNetworkRequestedByTest", false).put("qualityImprovementClaimed", false)
+            .put("speedBenchmark", false).put("signedRelease", false)
+        var offOcr: Ocr? = null
+        var onOcr: Ocr? = null
+        var offCalls = 0
+        var onCalls = 0
+        var validatedSamples = 0
+        var warmUpCalls = 0
+        var failure: Throwable? = null
+        try {
+            val param = File(models, "ocr_48px_ctc.ncnn.param")
+            Ocr(param.path, dictionary, config).use { off ->
+                offOcr = off
+                Ocr(param.path, dictionary, config, diagnostics = trace).use { on ->
+                    onOcr = on
+                    check(off.backend == on.backend)
+                    packet.put("actualBackend", off.backend)
+                    val diagnosticsField = Ocr::class.java.getDeclaredField("diagnostics").apply { isAccessible = true }
+                    check(diagnosticsField.get(off) == null && diagnosticsField.get(on) === trace)
+                    off.warmUp()
+                    warmUpCalls++
+                    on.warmUp()
+                    warmUpCalls++
+                    check(trace.snapshot().callCount == 0L && trace.snapshot().events.isEmpty())
+                    packet.put("warmUpExcludedFromTrace", true)
+                    for ((index, case) in cases.withIndex()) {
+                        currentCoroutineContext().ensureActive()
+                        requireIdle(shared)
+                        val drawing = case.open()
+                        try {
+                            val pixels = diagnosticPixels(drawing.page)
+                            val density = drawing.page.density
+                            val originalBits = originalGeometryBits(drawing.quad)
+                            val score = 0.5f + index / 256f
+                            fun freshLine() = TextLine(drawing.quad.map { Pt(it.x, it.y) }, score)
+                            val offLine = freshLine()
+                            val onLine = freshLine()
+                            val offKept = off.recognize(drawing.page, listOf(offLine))
+                            offCalls++
+                            check(!drawing.page.isRecycled && density == drawing.page.density)
+                            check(pixels.contentEquals(diagnosticPixels(drawing.page)))
+                            val onKept = on.recognize(drawing.page, listOf(onLine))
+                            onCalls++
+                            check(offLine.text == onLine.text && offLine.direction == onLine.direction)
+                            check((offLine in offKept) == (onLine in onKept))
+                            check(
+                                listOf(offLine, onLine).all {
+                                    val bits = originalGeometryBits(it.quad)
+                                    bits == originalBits && it.score.toRawBits() == score.toRawBits()
+                                },
+                            )
+                            check(!drawing.page.isRecycled && density == drawing.page.density)
+                            check(pixels.contentEquals(diagnosticPixels(drawing.page)))
+                            val snapshot = trace.snapshot()
+                            requireCompleteTrace(snapshot, onCalls)
+                            val events = snapshot.events.filter { it.callOrdinal == onCalls.toLong() }
+                            check(events.first().type.name == "CALL_START" && events.last().type.name == "CALL_END")
+                            check(events.count { it.type.name == "CALL_START" } == 1)
+                            check(events.count { it.type.name == "CALL_END" } == 1)
+                            check(events.none { it.errorClass != null })
+                            val end = events.single { it.type.name == "LINE_END" }
+                            val geometry = checkNotNull(end.inputGeometry)
+                            check(geometry.orderedQuadFloatBits == originalBits)
+                            check(geometry.detectorScoreBits == score.toRawBits())
+                            check(events.filter { it.type.name != "LINE_END" }.all { it.inputGeometry == null })
+                            check(end.lineIndex == 0 && end.text == onLine.text && end.direction == onLine.direction)
+                            check(end.accepted == onLine.text.isNotBlank())
+                            check(end.intentionallyKept == (onLine in onKept))
+                            val inferred = events.filter { it.type.name == "INFER" }
+                            check(inferred.isNotEmpty() && inferred.size <= 9)
+                            inferred.forEachIndexed { inferIndex, event ->
+                                check(event.role != null && event.inputHeight == config.textHeight)
+                                check((event.inputWidth ?: 0) > 0)
+                                check(event.probabilityBits != null && event.actualMargin in listOf(16, 32))
+                                check(event.chwSha256?.matches(Regex("[a-f0-9]{64}")) == true)
+                                check(event.nativeCallsStarted == inferIndex + 1L)
+                                check(event.nativeCallsCompleted == inferIndex + 1L)
+                            }
+                            check(end.nativeCallsStarted == inferred.size.toLong())
+                            check(end.nativeCallsCompleted == inferred.size.toLong())
+                            val attempts = events.filter { it.type.name == "ATTEMPT_START" }.map { it.attemptIndex }
+                            check(attempts.isNotEmpty() && attempts.size <= 3 && attempts == attempts.indices.toList())
+                            check(events.filter { it.type.name == "ATTEMPT_END" }.map { it.attemptIndex } == attempts)
+                            val lineSteps = events.filter { it.type.name !in listOf("CALL_START", "CALL_END") }
+                            check(lineSteps.all { it.lineIndex == 0 })
+                            for (attempt in attempts) {
+                                val steps = events.filter {
+                                    it.attemptIndex == attempt &&
+                                        it.type.name !in listOf("CALL_START", "CALL_END", "LINE_END")
+                                }
+                                val crop = steps.single { it.type.name == "CROP" }
+                                check(crop.reason == "warped" && (crop.stripWidth ?: 0) > 0)
+                                check(crop.stripHeight == config.textHeight)
+                                check(crop.quadSha256?.matches(Regex("[a-f0-9]{64}")) == true)
+                                val contextEvent = steps.single { it.type.name == "CONTEXT" }
+                                check(contextEvent.selectedMargin in listOf(16, 32))
+                                check(contextEvent.probabilityBits != null)
+                                val terminal = steps.single { it.type.name == "TERMINAL" }
+                                check(terminal.reason != null && terminal.text != null)
+                                check(terminal.probabilityBits != null)
+                                val attemptInferences = steps.filter { it.type.name == "INFER" }
+                                check(attemptInferences.first().role?.name == "PRIMARY")
+                                check(attemptInferences.count { it.role?.name == "PRIMARY" } == 1)
+                                check(attemptInferences.count { it.role?.name == "LEGACY_FALLBACK" } <= 1)
+                                check(attemptInferences.count { it.role?.name == "BODY" } <= 1)
+                                val expectedOrder = mutableListOf("ATTEMPT_START", "CROP", "INFER")
+                                if (attemptInferences.any { it.role?.name == "LEGACY_FALLBACK" }) {
+                                    expectedOrder += "INFER"
+                                }
+                                expectedOrder += "CONTEXT"
+                                if (attemptInferences.any { it.role?.name == "BODY" }) expectedOrder += "INFER"
+                                expectedOrder += listOf("TERMINAL", "ATTEMPT_END")
+                                check(steps.map { it.type.name } == expectedOrder)
+                            }
+                            validatedSamples++
+                        } finally {
+                            drawing.page.recycle()
+                        }
+                    }
+                    check(offCalls == 68 && onCalls == 68 && validatedSamples == 68)
+                    requireCompleteTrace(trace.snapshot(), 68)
+                    packet.put("collectionComplete", true).put("observerParityGatePassed", true)
+                        .put("sourcePixelsAndGeometryUnchanged", true)
+                }
+            }
+        } catch (error: Throwable) {
+            failure = error
+        } finally {
+            fun cleanup(key: String, action: () -> Unit) {
+                try {
+                    action()
+                    packet.put(key, true)
+                } catch (error: Throwable) {
+                    packet.put(key, false)
+                    failure?.addSuppressed(error) ?: run { failure = error }
+                }
+            }
+            cleanup("privateInstancesClosed") {
+                val handle = Ocr::class.java.getDeclaredField("ncnnHandle").apply { isAccessible = true }
+                for (ocr in listOfNotNull(offOcr, onOcr)) check(handle.getLong(ocr) == 0L)
+            }
+            cleanup("existingSevenModelsUnchanged") { check(fingerprintModels(models).toString() == beforeModels) }
+            cleanup("sharedEngineStillAbsentAndQueuesIdle") { requireIdle(shared) }
+            val snapshot = trace.snapshot()
+            packet.put("publicObserverOffCallsCompleted", offCalls).put("publicObserverOnCallsCompleted", onCalls)
+                .put("validatedSamples", validatedSamples).put("explicitWarmUpCallsCompleted", warmUpCalls)
+                .put("recordedLines", snapshot.recordedLines).put("traceEventCount", snapshot.events.size)
+                .put("droppedLines", snapshot.droppedLines).put("droppedEvents", snapshot.droppedEvents)
+                .put("recordingFailureCount", snapshot.recordingFailureCount).put("truncated", snapshot.truncated)
+                .put("passed", failure == null)
+            if (failure != null) {
+                packet.put("collectionComplete", false).put("observerParityGatePassed", false)
+                    .put("failureClass", checkNotNull(failure).javaClass.name)
+            }
+            instrumentation.sendStatus(
+                2,
+                Bundle().apply { putString("ocrInputGeometryParityEvidence", packet.toString()) },
+            )
+        }
+        failure?.let { throw it }
+    }
+
+    private fun originalGeometryBits(quad: List<Pt>) = quad.flatMap { listOf(it.x.toRawBits(), it.y.toRawBits()) }
+
     private suspend fun collect() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val arguments = InstrumentationRegistry.getArguments()

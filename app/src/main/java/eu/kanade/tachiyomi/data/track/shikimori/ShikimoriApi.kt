@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.core.net.toUri
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.database.models.Track
+import eu.kanade.tachiyomi.data.track.OAuthState
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.data.track.shikimori.dto.SMAddMangaResponse
 import eu.kanade.tachiyomi.data.track.shikimori.dto.SMOAuth
@@ -173,28 +174,42 @@ class ShikimoriApi(
         }
     }
 
-    suspend fun getCurrentUser(): SMUser {
-        return with(json) {
-            val query = """
-            |{
-                |currentUser {
-                    |id
-                    |nickname
+    suspend fun getCurrentUser(accessToken: String? = null): SMUser {
+        return withIOContext {
+            with(json) {
+                val query = """
+                |{
+                    |currentUser {
+                        |id
+                        |nickname
+                    |}
                 |}
-            |}
-            """.trimMargin()
-            val payload = buildJsonObject {
-                put("query", query)
-            }
-            authClient.newCall(
-                POST(
+                """.trimMargin()
+                val payload = buildJsonObject {
+                    put("query", query)
+                }
+                val request = POST(
                     GRAPHQL_API_URL,
                     body = payload.toString().toRequestBody(jsonMime),
-                ),
-            )
-                .awaitSuccess()
-                .parseAs<SMUserResult>()
-                .data.currentUser
+                ).let { base ->
+                    if (accessToken != null) {
+                        base.newBuilder()
+                            .header("Authorization", "Bearer $accessToken")
+                            .header(
+                                "User-Agent",
+                                "Yakuyomi v${BuildConfig.VERSION_NAME} (${BuildConfig.APPLICATION_ID})",
+                            )
+                            .build()
+                    } else {
+                        base
+                    }
+                }
+                val callClient = if (accessToken != null) client else authClient
+                callClient.newCall(request)
+                    .awaitSuccess()
+                    .parseAs<SMUserResult>()
+                    .data.currentUser
+            }
         }
     }
 
@@ -219,6 +234,8 @@ class ShikimoriApi(
             .build(),
     )
 
+    fun consumeOAuthState(state: String?): Boolean = oauthState.consume(state)
+
     companion object {
         private const val BASE_URL = "https://shikimori.io"
         private const val API_URL = "$BASE_URL/api"
@@ -231,11 +248,22 @@ class ShikimoriApi(
         private const val CLIENT_ID = BuildConfig.SHIKIMORI_CLIENT_ID
         private const val CLIENT_SECRET = BuildConfig.SHIKIMORI_CLIENT_SECRET
 
-        fun authUrl(): Uri = LOGIN_URL.toUri().buildUpon()
-            .appendQueryParameter("client_id", CLIENT_ID)
-            .appendQueryParameter("redirect_uri", REDIRECT_URL)
-            .appendQueryParameter("response_type", "code")
-            .build()
+        private val oauthState = OAuthState()
+
+        internal fun authUrlParameters(): Map<String, String> = linkedMapOf(
+            "client_id" to CLIENT_ID,
+            "redirect_uri" to REDIRECT_URL,
+            "response_type" to "code",
+            "state" to oauthState.issue(),
+        )
+
+        internal fun consumePendingOAuthState(state: String?): Boolean = oauthState.consume(state)
+
+        internal fun clearPendingOAuthState() = oauthState.clear()
+
+        fun authUrl(): Uri = LOGIN_URL.toUri().buildUpon().apply {
+            authUrlParameters().forEach { (key, value) -> appendQueryParameter(key, value) }
+        }.build()
 
         fun refreshTokenRequest(token: String) = POST(
             OAUTH_URL,

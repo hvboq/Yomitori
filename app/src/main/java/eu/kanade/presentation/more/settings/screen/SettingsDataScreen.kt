@@ -49,6 +49,7 @@ import eu.kanade.presentation.more.settings.screen.data.StorageInfo
 import eu.kanade.presentation.more.settings.widget.BasePreferenceWidget
 import eu.kanade.presentation.more.settings.widget.PrefsHorizontalPadding
 import eu.kanade.presentation.util.relativeTimeSpanString
+import eu.kanade.tachiyomi.data.backup.ExternalBackupUriPolicy
 import eu.kanade.tachiyomi.data.backup.create.BackupCreateJob
 import eu.kanade.tachiyomi.data.backup.restore.BackupRestoreJob
 import eu.kanade.tachiyomi.data.cache.ChapterCache
@@ -197,6 +198,10 @@ object SettingsDataScreen : SearchableSettings {
         ) {
             if (it == null) {
                 context.toast(MR.strings.file_null_uri_error)
+                return@rememberLauncherForActivityResult
+            }
+            if (!ExternalBackupUriPolicy.isAllowedRestoreSourceUri(context, it)) {
+                context.toast(MR.strings.invalid_backup_file_unknown)
                 return@rememberLauncherForActivityResult
             }
 

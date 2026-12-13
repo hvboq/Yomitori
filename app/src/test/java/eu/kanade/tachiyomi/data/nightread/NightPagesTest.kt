@@ -18,6 +18,70 @@ class NightPagesTest {
     private fun resolveBoth(names: Set<String>) = NightLevel.entries.map { NightPages.resolveName(names, page, it) }
 
     @Test
+    fun `only current source pages contribute to the chapter and its migration flag`() {
+        val longPage = "長".repeat(81) + ".png"
+        val current = setOf(NightPages.levelName(longPage, NightLevel.STANDARD)) +
+            NightPolicy.names(longPage, "a".repeat(32), moreDistinct = false)
+        val old = "old.png"
+        val orphan = "orphan.png"
+        val names = current + NightPages.legacyName(old) + NightPages.tierName(orphan, NightTier.L2)
+        fun summary(vararg pages: String) = NightPages.summarize(names, sourcePages = pages.asList())
+        summary() shouldBe NightPages.ChapterSummary(NightPages.ChapterState.NONE, false)
+        summary(orphan, "new.png") shouldBe NightPages.ChapterSummary(NightPages.ChapterState.NONE, false)
+        summary(old) shouldBe NightPages.ChapterSummary(NightPages.ChapterState.LEGACY, true)
+        summary(longPage) shouldBe NightPages.ChapterSummary(NightPages.ChapterState.READY, false)
+        summary(longPage, old) shouldBe NightPages.ChapterSummary(NightPages.ChapterState.READY, true)
+    }
+
+    @Test
+    fun `summary recognizes literal hash-shaped page names and retained long-name legacy images`() {
+        for (page in listOf("night-" + "a".repeat(64), "x".repeat(225))) {
+            val names = setOf(NightPages.levelName(page, NightLevel.STANDARD), NightPages.legacyName(page)) +
+                NightPolicy.names(page, "c".repeat(32), moreDistinct = false)
+            NightPages.resolveName(names, page, NightLevel.MORE) shouldBe
+                NightPages.levelName(page, NightLevel.STANDARD)
+            NightPages.summarize(names) shouldBe NightPages.ChapterSummary(NightPages.ChapterState.READY, false)
+        }
+    }
+
+    @Test
+    fun `chapter summary visits the inventory a bounded number of times`() {
+        val visitsPerFile = listOf(16, 64, 256).map { pageCount ->
+            val files = buildSet {
+                repeat(pageCount) { index ->
+                    val pageName = if (index % 2 == 0) "$index.png" else index.toString()
+                    addAll(NightPages.currentNames(pageName))
+                    addAll(NightPolicy.names(pageName, "b".repeat(32), moreDistinct = true))
+                    add("$index.json")
+                }
+            }
+            var visits = 0L
+            val counted = object : Set<String> by files {
+                override fun iterator(): Iterator<String> = files.iterator().let { source ->
+                    object : Iterator<String> by source {
+                        override fun next() = source.next().also { visits++ }
+                    }
+                }
+            }
+            NightPages.summarize(counted) shouldBe NightPages.ChapterSummary(NightPages.ChapterState.READY, false)
+            val summaryVisits = visits
+            val recipes = NightPolicy.Recipes(counted)
+            repeat(pageCount) { index ->
+                val pageName = if (index % 2 == 0) "$index.png" else index.toString()
+                val recipe = checkNotNull(recipes.forPage(pageName, NightLevel.MORE))
+                recipe.imageName shouldBe NightPages.levelName(pageName, NightLevel.MORE)
+            }
+            val recipeVisits = visits - summaryVisits
+            println(
+                "nightSummary pages=$pageCount files=${files.size} visits=$summaryVisits recipeVisits=$recipeVisits",
+            )
+            recipeVisits shouldBe files.size.toLong()
+            summaryVisits.toDouble() / files.size
+        }
+        check(visitsPerFile.all { it <= 5 }) { "Chapter summary inventory visits per file: $visitsPerFile" }
+    }
+
+    @Test
     fun `檔名規則：完整頁檔名加尾綴、暫存＝最終名加 tmp`() {
         NightPages.levelName(page, NightLevel.STANDARD) shouldBe std
         NightPages.levelName(page, NightLevel.MORE) shouldBe more

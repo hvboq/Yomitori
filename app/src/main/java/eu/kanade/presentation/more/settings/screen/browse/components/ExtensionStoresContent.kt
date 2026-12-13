@@ -17,6 +17,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +36,7 @@ fun ExtensionStoresContent(
     onCopy: (ExtensionStore) -> Unit,
     onOpenWebsite: (ExtensionStore) -> Unit,
     onOpenDiscord: (ExtensionStore) -> Unit,
+    onClickTrust: (ExtensionStore) -> Unit,
     onClickDelete: (ExtensionStore) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -52,6 +54,7 @@ fun ExtensionStoresContent(
                     onOpenWebsite = { onOpenWebsite(it) },
                     onOpenDiscord = { onOpenDiscord(it) },
                     onCopy = { onCopy(it) },
+                    onTrust = { onClickTrust(it) },
                     onDelete = { onClickDelete(it) },
                 )
             }
@@ -65,6 +68,7 @@ private fun ExtensionStoresListItem(
     onOpenWebsite: () -> Unit,
     onOpenDiscord: () -> Unit,
     onCopy: () -> Unit,
+    onTrust: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -89,10 +93,35 @@ private fun ExtensionStoresListItem(
             )
         }
 
+        val trustStatusRes = when {
+            !store.isSigningKeyTrusted -> MR.strings.extensionStoresScreen_trustStatus_untrusted
+            store.hasPendingSigningKey -> MR.strings.extensionStoresScreen_trustStatus_changed
+            else -> null
+        }
+        if (trustStatusRes != null) {
+            Text(
+                text = stringResource(trustStatusRes),
+                modifier = Modifier.padding(
+                    start = MaterialTheme.padding.medium,
+                    top = MaterialTheme.padding.extraSmall,
+                    end = MaterialTheme.padding.medium,
+                ),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (store.approvableSigningKey != null) {
+                TextButton(onClick = onTrust) {
+                    Text(text = stringResource(MR.strings.ext_trust))
+                }
+            }
+
             IconButton(onClick = onOpenWebsite) {
                 Icon(
                     imageVector = Icons.Outlined.Public,

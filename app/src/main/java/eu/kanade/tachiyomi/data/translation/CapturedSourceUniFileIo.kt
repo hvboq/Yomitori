@@ -2,8 +2,8 @@ package eu.kanade.tachiyomi.data.translation
 
 import android.content.Context
 import com.hippo.unifile.UniFile
+import tachiyomi.source.local.io.LocalSourcePath
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.IOException
 
 /** Exact-name, bounded and truncating storage for the page-lock-owned capture transaction. */
@@ -11,46 +11,91 @@ internal class CapturedSourceUniFileIo(
     private val context: Context,
     private val chapter: UniFile,
     private val materials: UniFile,
-) : CapturedSourceStore.Io {
-    override fun materialNames(): Set<String> = materials.listFiles()?.map { file ->
-        file.name ?: throw IOException("Capture material has no name")
-    }?.toSet() ?: throw IOException("Cannot list capture materials")
+) : CapturedSourceStore.PrefixListingIo {
+    override fun materialNames(): Set<String> {
+        requireStorageRoots()
+        return LocalChapterStorage.listContainedFileNames(
+            materials,
+            allowDotFile = true,
+            onUnnamed = { throw IOException("Capture material has no name") },
+        ) ?: throw IOException("Cannot list capture materials")
+    }
 
-    override fun readMaterial(name: String, maxBytes: Int): ByteArray? = read(materials, name, maxBytes)
-    override fun readPage(pageName: String, maxBytes: Int): ByteArray? = read(chapter, pageName, maxBytes)
+    override fun materialNamesWithPrefix(prefix: String): Set<String> {
+        requireStorageRoots()
+        return LocalChapterStorage.listContainedFileNames(
+            materials,
+            allowDotFile = true,
+            nameFilter = { it.startsWith(prefix) },
+            onUnnamed = { throw IOException("Capture material has no name") },
+        ) ?: throw IOException("Cannot list capture materials")
+    }
+
+    override fun readMaterial(name: String, maxBytes: Int): ByteArray? = read(materials, name, maxBytes, true)
+    override fun readPage(pageName: String, maxBytes: Int): ByteArray? = read(chapter, pageName, maxBytes, false)
 
     override fun createMaterial(name: String, bytes: ByteArray): Boolean {
-        requireName(name)
-        if (materials.findFile(name) != null) return false
-        return materials.createFile(name)?.let { write(materials, it, name, bytes) } ?: false
+        requireName(name, allowDotFile = true)
+        requireStorageRoots()
+        val file = LocalChapterStorage.createNewContainedFile(materials, name, allowDotFile = true) ?: return false
+        return write(materials, file, name, bytes, allowDotFile = true)
     }
 
     override fun replaceMaterial(name: String, bytes: ByteArray): Boolean {
-        requireName(name)
-        val file = materials.findFile(name) ?: materials.createFile(name) ?: return false
-        return write(materials, file, name, bytes)
+        requireName(name, allowDotFile = true)
+        requireStorageRoots()
+        val file = LocalChapterStorage.findOrCreateContainedFile(materials, name, allowDotFile = true) ?: return false
+        return write(materials, file, name, bytes, allowDotFile = true)
     }
 
     override fun deleteMaterial(name: String): Boolean {
-        requireName(name)
-        val file = materials.findFile(name) ?: return true
-        exactFile(materials, file, name)
-        return file.delete() && materials.findFile(name) == null
+        requireName(name, allowDotFile = true)
+        requireStorageRoots()
+        val file = LocalChapterStorage.findExistingFileStrict(
+            materials,
+            name,
+            allowDotFile = true,
+            message = "Capture file is not an exact contained file",
+        ) ?: return true
+        return LocalChapterStorage.deleteContainedFile(materials, file, name, allowDotFile = true) &&
+            materials.findFile(name) == null
     }
 
     override fun replacePage(pageName: String, bytes: ByteArray): Boolean {
-        requireName(pageName)
-        val file = chapter.findFile(pageName) ?: return false
-        return write(chapter, file, pageName, bytes)
+        requireName(pageName, allowDotFile = false)
+        requireStorageRoots()
+        val file = LocalChapterStorage.findContainedFile(chapter, pageName, allowDotFile = false) ?: return false
+        return write(chapter, file, pageName, bytes, allowDotFile = false)
     }
 
-    private fun read(directory: UniFile, name: String, maxBytes: Int): ByteArray? {
-        requireName(name)
-        val file = directory.findFile(name) ?: return null
-        exactFile(directory, file, name)
-        if (maxBytes < 0 || file.length() > maxBytes) throw IOException("Capture file exceeds size limit")
-        val input = context.contentResolver.openInputStream(file.uri) ?: throw IOException("Cannot read capture file")
+    private fun requireStorageRoots() {
+        LocalChapterStorage.requireContainedDirectory(
+            chapter,
+            materials,
+            expectedName = materials.name,
+            allowDotFile = true,
+            message = "Invalid capture materials directory",
+        )
+    }
+
+    private fun read(directory: UniFile, name: String, maxBytes: Int, allowDotFile: Boolean): ByteArray? {
+        requireName(name, allowDotFile)
+        requireStorageRoots()
+        val file = LocalChapterStorage.findExistingFileStrict(
+            directory,
+            name,
+            allowDotFile = allowDotFile,
+            message = "Capture file is not an exact contained file",
+        ) ?: return null
+        val input = LocalChapterStorage.openInputStream(
+            context,
+            directory,
+            file,
+            expectedName = name,
+            allowDotFile = allowDotFile,
+        ) ?: throw IOException("Cannot read capture file")
         return input.use {
+            if (maxBytes < 0 || file.length() > maxBytes) throw IOException("Capture file exceeds size limit")
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(8192)
             while (true) {
@@ -63,29 +108,26 @@ internal class CapturedSourceUniFileIo(
         }
     }
 
-    private fun write(directory: UniFile, file: UniFile, name: String, bytes: ByteArray): Boolean {
-        exactFile(directory, file, name)
-        val output = if (file.uri.scheme == "file") {
-            file.openOutputStream()
-        } else {
-            context.contentResolver.openOutputStream(file.uri, "wt")
-        } ?: return false
+    private fun write(
+        directory: UniFile,
+        file: UniFile,
+        name: String,
+        bytes: ByteArray,
+        allowDotFile: Boolean,
+    ): Boolean {
+        val output = LocalChapterStorage.openTruncatingOutputStream(
+            context,
+            directory,
+            file,
+            expectedName = name,
+            allowDotFile = allowDotFile,
+        ) ?: return false
         output.use { it.write(bytes) }
         return file.length() == bytes.size.toLong()
     }
 
-    private fun exactFile(directory: UniFile, file: UniFile, name: String) {
-        if (!file.isFile || file.name != name) throw IOException("Capture file is not an exact named file")
-        if (directory.uri.scheme == "file" && file.uri.scheme == "file") {
-            val parent = File(requireNotNull(directory.uri.path)).canonicalFile
-            if (File(requireNotNull(file.uri.path)).canonicalFile != File(parent, name)) {
-                throw IOException("Capture file resolves outside its exact storage entry")
-            }
-        }
-    }
-
-    private fun requireName(name: String) {
-        require(name.isNotBlank() && name != "." && name != ".." && name.toByteArray().size <= 1024)
-        require(name.none { it == '/' || it == '\\' || it.code < 32 || it.code == 127 })
+    private fun requireName(name: String, allowDotFile: Boolean) {
+        require(name.toByteArray(Charsets.UTF_8).size <= 1024)
+        require(LocalSourcePath.isValidSegment(name, allowDotFile))
     }
 }

@@ -8,6 +8,8 @@ import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -58,6 +60,7 @@ class DownloaderPublicationCancellationTest {
             val provider = field(fixture, "provider") as DownloadProvider
             val manga = field(fixture, "manga") as Manga
             val chapter = field(fixture, "chapter") as Chapter
+            val translations = field(fixture, "privateTranslations") as TranslationManager
             val server = field(fixture, "server")
             val source = field(server, "source") as HttpSource
             val originalPages = (field(server, "pages") as List<*>).map { it as ByteArray }
@@ -67,6 +70,10 @@ class DownloaderPublicationCancellationTest {
             val published = File(mangaDirectory, canonical.name + "_dl")
             val staged = File(mangaDirectory, canonical.name + "_tmp")
 
+            translations.ensureRestored()
+            translations.markForTranslate(chapter.id)
+            assertTrue("PUBLICATION_PENDING_BEFORE_DOWNLOAD", translations.isPendingTranslate(chapter.id))
+            assertTrue(translations.queueState.value.isEmpty())
             manager.downloadChapters(manga, listOf(chapter), autoStart = false)
             val queued = manager.queueState.value.single()
             assertEquals("PUBLICATION_QUEUED", Download.State.QUEUE, queued.status)
@@ -157,6 +164,12 @@ class DownloaderPublicationCancellationTest {
                 )
             }
             assertEquals("PUBLICATION_SINGLE_CACHED_CHAPTER", 1, cache.getDownloadCount(manga))
+            assertFalse("PUBLICATION_CONSUMED_TRANSLATION_INTENT", translations.isPendingTranslate(chapter.id))
+            val translation = translations.queueState.value.single()
+            assertEquals(chapter.id, translation.chapter.id)
+            assertEquals(TranslationItem.Kind.TRANSLATE, translation.kind)
+            assertEquals(TranslationItem.Status.QUEUE, translation.status)
+            assertFalse("PUBLICATION_MASTER_OFF_HOLDS_TRANSLATION", translations.hasPendingWork())
             check(nullableField(server, "failure") == null) { "Neutral loopback server failed" }
             report.put("oldGenerationJoined", firstGeneration.isCompleted)
                 .put("successorJoined", successor.isCompleted).put("queueEmpty", true)

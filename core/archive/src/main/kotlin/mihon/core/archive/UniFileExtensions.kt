@@ -9,4 +9,12 @@ internal fun UniFile.openFileDescriptor(context: Context, mode: String): ParcelF
 
 fun UniFile.archiveReader(context: Context) = openFileDescriptor(context, "r").use { ArchiveReader(it) }
 
-fun UniFile.epubReader(context: Context) = EpubReader(archiveReader(context))
+fun UniFile.epubReader(context: Context): EpubReader {
+    val reader = archiveReader(context)
+    return try {
+        EpubReader(reader)
+    } catch (failure: Throwable) {
+        runCatching(reader::close).exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
+    }
+}

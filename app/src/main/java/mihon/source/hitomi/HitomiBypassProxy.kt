@@ -12,9 +12,9 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
-import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -94,7 +94,7 @@ internal class HitomiSocksProxy(
             try {
                 workers.execute { serve(connection) }
             } catch (_: java.util.concurrent.RejectedExecutionException) {
-                finish(connection) // No queue: slow clients cannot grow memory or worker count.
+                finish(connection) // Pool shutting down or full: never grow memory or worker count.
             }
         }
     }
@@ -168,13 +168,17 @@ internal class HitomiSocksProxy(
             client.soTimeout = minOf(idleTimeoutMillis, READ_TICK_MS)
             connection.touch()
             returns.execute {
+                var downstreamCompleted = false
                 try {
                     pump(remote.getInputStream(), client.getOutputStream(), connection)
                     client.shutdownOutput()
+                    downstreamCompleted = true
                     if (connection.directionCompleted()) finish(connection)
                 } catch (_: IOException) {
                     // A real I/O error closes both directions; a clean EOF only half-closes its peer.
                     finish(connection)
+                } finally {
+                    if (!downstreamCompleted) finish(connection)
                 }
             }
             pump(transportInput, upstream, connection)
@@ -226,7 +230,11 @@ internal class HitomiSocksProxy(
 
     private fun readFirstFlight(input: DataInputStream): ByteArray {
         val flight = ByteArrayOutputStream()
+        var recordCount = 0
         do {
+            if (++recordCount > MAX_FIRST_FLIGHT_RECORDS) {
+                throw IOException("TLS ClientHello exceeds record limit")
+            }
             val header = ByteArray(5).also(input::readFully)
             if (header[0] != 22.toByte() || header[1] != 3.toByte()) throw IOException("Expected TLS ClientHello")
             val size = ((header[3].toInt() and 255) shl 8) or (header[4].toInt() and 255)
@@ -341,13 +349,22 @@ internal class HitomiSocksProxy(
         private const val MAX_ADDRESSES = 6
         private const val MAX_RECORD_BYTES = 18_432
         private const val MAX_CLIENT_HELLO_BYTES = 128 * 1024
+        internal const val MAX_FIRST_FLIGHT_RECORDS = 32
         private const val READ_TICK_MS = 1_000
 
         private fun pool(name: String, size: Int): ThreadPoolExecutor {
             require(size in 1..16)
             val sequence = AtomicInteger()
-            return ThreadPoolExecutor(0, size, 30, TimeUnit.SECONDS, SynchronousQueue<Runnable>()) { task ->
+            return ThreadPoolExecutor(
+                size,
+                size,
+                30L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue<Runnable>(size),
+            ) { task ->
                 Thread(task, "$name-${sequence.incrementAndGet()}").apply { isDaemon = true }
+            }.apply {
+                allowCoreThreadTimeOut(true)
             }
         }
     }

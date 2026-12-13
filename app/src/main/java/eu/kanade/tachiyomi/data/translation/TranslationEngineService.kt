@@ -3,11 +3,14 @@ package eu.kanade.tachiyomi.data.translation
 import android.content.Context
 import android.graphics.Bitmap
 import eu.kanade.tachiyomi.crash.TraceLog
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,10 +18,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import li.joye.yakuyomi.engine.EngineRuntimeDiagnosticsApi
+import li.joye.yakuyomi.engine.InternalEngineApi
+import li.joye.yakuyomi.engine.OcrSelectionDiagnostics
 import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageResult
+import li.joye.yakuyomi.engine.Pipeline
 import li.joye.yakuyomi.engine.TranslationEngine
+import li.joye.yakuyomi.engine.TranslationPromptOptions
 import li.joye.yakuyomi.engine.Yakuyomi
+import li.joye.yakuyomi.engine.promptoptions.resumePage
+import li.joye.yakuyomi.engine.promptoptions.translatePage
+import li.joye.yakuyomi.engine.promptoptions.translationContext
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
@@ -52,6 +63,95 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class TranslationEngineService(private val context: Context) {
 
+    private var scopedGlossaryStore: MangaTranslationGlossaryStore? = null
+    private val glossaryStore by lazy { scopedGlossaryStore ?: Injekt.get<MangaTranslationGlossaryStore>() }
+
+    internal constructor(
+        context: Context,
+        store: MangaTranslationGlossaryStore,
+        capture: DiagnosticCapture? = null,
+    ) : this(context) {
+        scopedGlossaryStore = store
+        diagnosticCapture = capture
+    }
+
+    // Shared only by pages in one chapter attempt. The service mutex guards access.
+    internal class ChapterModelSetup {
+        var failure: TranslationFailureCode? = null
+    }
+
+    // Only an explicitly constructed private diagnostic service receives this option.
+    // The ordinary public Context constructor and its factory path remain unchanged.
+    private var diagnosticCapture: DiagnosticCapture? = null
+
+    internal constructor(context: Context, diagnosticCapture: DiagnosticCapture) : this(context) {
+        this.diagnosticCapture = diagnosticCapture
+    }
+
+    @OptIn(InternalEngineApi::class)
+    internal class DiagnosticCapture private constructor(
+        val ocrSelection: OcrSelectionDiagnostics?,
+        private val onStoredPageInput: ((Bitmap, Boolean) -> Unit)?,
+        private val onEngineCreated: ((TranslationEngine) -> Unit)?,
+        private val onStoredResult: ((StoredPageResult) -> Unit)? = null,
+    ) {
+        constructor(
+            ocrSelection: OcrSelectionDiagnostics,
+            onStoredPageInput: ((Bitmap, Boolean) -> Unit)? = null,
+        ) : this(ocrSelection, onStoredPageInput, null)
+
+        @Volatile
+        var inputObservationFailureClass: String? = null
+            private set
+
+        @Volatile
+        var engineObservationFailureClass: String? = null
+            private set
+
+        fun observeStoredResult(result: StoredPageResult) {
+            try {
+                onStoredResult?.invoke(result)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                inputObservationFailureClass = failure.javaClass.name
+            }
+        }
+
+        fun observeCreatedEngine(engine: TranslationEngine) {
+            try {
+                onEngineCreated?.invoke(engine)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // Diagnostic observers cannot turn an ordinary page into an inference failure.
+                engineObservationFailureClass = failure.javaClass.name
+            }
+        }
+
+        fun observeStoredPageInput(src: Bitmap, resume: Boolean) {
+            try {
+                onStoredPageInput?.invoke(src, resume)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // Observation must not turn an otherwise valid page into an inference failure.
+                inputObservationFailureClass = failure.javaClass.name
+            }
+        }
+
+        companion object {
+            fun storedPages(
+                created: (TranslationEngine) -> Unit,
+                input: (Bitmap, Boolean) -> Unit,
+                result: (StoredPageResult) -> Unit,
+            ) = DiagnosticCapture(null, input, created, result)
+
+            fun transportOnly(onEngineCreated: (TranslationEngine) -> Unit): DiagnosticCapture =
+                DiagnosticCapture(null, null, onEngineCreated)
+        }
+    }
+
     private val translationPreferences: TranslationPreferences = Injekt.get()
 
     /**
@@ -64,12 +164,16 @@ class TranslationEngineService(private val context: Context) {
     private val inFlight = AtomicInteger(0)
 
     /**
-     * 目前這個 build 是否已完成過**至少一次**推論（各原生 session 的首次 lazy 初始化都在單緒跑過了）。
-     * false＝冷引擎（剛建好、還沒推論過）→ 第一頁**持鎖單緒**跑完再放行併發，避免多頁同時打進未初始化的
-     * NCNN session → 原生 SIGSEGV（「開 app 後第一本翻譯就閃退」的真凶）。重建（[closeEngine]）會重置成 false。
-     * 只在 [mutex] 下讀寫。
+     * True only after every required component completes the serialized warm-up successfully.
+     * A Failed/Skipped/returned page cannot prove that unused native sessions were initialized.
+     * Failed attempts keep inference under mutex; a later operation can retry warm-up once.
+     * Read and written only under mutex, and reset with the engine generation.
      */
     private var warmedUp = false
+
+    @Volatile
+    // A failed concurrent call must block reuse before the next registration acquires mutex.
+    private var engineInvalidated = false
 
     /** Warmup/release always use IO; main-thread lifecycle callbacks never close native models. */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -78,11 +182,13 @@ class TranslationEngineService(private val context: Context) {
         scope.launch { releaseRequestedEngine(request) }
     })
 
-    /** 常駐引擎（lazy 建、跨頁/章復用）。null＝還沒建或已 [shutdown]。只在 [mutex] 下讀寫。 */
+    /** Model checks may snapshot the reference. Registration, replacement and close use [mutex]. */
+    @Volatile
     private var engine: TranslationEngine? = null
 
     /** 上次建引擎時的設定簽章（含去字法）；與當前簽章不同 → 設定/去字法改過 → 重建。只在 [mutex] 下讀寫。 */
     private var builtSignature: String? = null
+    private var builtSafTree: String? = null
 
     /** 引擎是否正在建構：給 reader 角落指示器顯示「引擎載入中…」。建構期間 true、完成/失敗轉 false。 */
     private val _loading = MutableStateFlow(false)
@@ -91,6 +197,28 @@ class TranslationEngineService(private val context: Context) {
     /** 引擎是否已預載（warm，建好常駐中）：給書庫工具列圖示顯示「有/無預載」。建好＝true、釋放＝false。 */
     private val _warm = MutableStateFlow(false)
     val warm: StateFlow<Boolean> = _warm.asStateFlow()
+
+    /**
+     * Explicit read-only owner lease. Does not build/warm an engine, hash settings, refresh idle
+     * lifetime, or borrow handles beyond this lock. A detached engine may still be closing elsewhere.
+     */
+    @OptIn(EngineRuntimeDiagnosticsApi::class)
+    internal suspend fun captureRuntimeDiagnostics(): EngineDiagnosticObservation = withContext(Dispatchers.IO) {
+        if (_loading.value) return@withContext EngineDiagnosticObservation(EngineDiagnosticAvailability.BUSY)
+        mutex.withLock {
+            val current = engine?.takeUnless { engineInvalidated }
+                ?: return@withLock EngineDiagnosticObservation(EngineDiagnosticAvailability.NO_OWNED_ENGINE)
+            if (inFlight.get() != 0) {
+                return@withLock EngineDiagnosticObservation(EngineDiagnosticAvailability.BUSY)
+            }
+            val snapshot = current.runtimeDiagnostics()
+            if (snapshot == null) {
+                EngineDiagnosticObservation(EngineDiagnosticAvailability.UNSUPPORTED)
+            } else {
+                EngineDiagnosticObservation(EngineDiagnosticAvailability.AVAILABLE, snapshot)
+            }
+        }
+    }
 
     /**
      * 引擎是否就緒：key 有設 + 3 顆模型齊。給 [ChapterLoader] 決定要不要包 [TranslatingPageLoader]。
@@ -103,6 +231,22 @@ class TranslationEngineService(private val context: Context) {
         if (!translationPreferences.hasCredentials()) return false
         if (TranslationEngineConfig.isProviderBaseMissing(translationPreferences)) return false
         return TranslationEngineConfig.modelsResolvable(context)
+    }
+
+    internal suspend fun ensureModelsResolvable(modelContext: Context): Boolean {
+        val owner = engine
+        if (TranslationEngineConfig.modelsResolvable(modelContext)) return true
+        if (owner != null) {
+            withContext(Dispatchers.IO) {
+                mutex.withLock {
+                    // A slow provider failure belongs to the owner observed before the lookup.
+                    if (engine === owner && builtSafTree != null) {
+                        if (inFlight.get() == 0) closeEngine() else engineInvalidated = true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     /**
@@ -118,11 +262,18 @@ class TranslationEngineService(private val context: Context) {
      * 隨即放鎖去跑 `engine.translatePage`——所以多頁可同時在引擎內（跨頁流水線）。關閉會等 [inFlight] 歸零。
      *
      * @param methodRaw 去字法原始字串（boxfill / auto_whole / auto_tile）；與 warm 引擎當前去字法不同 → 重建引擎。
-     *   同一章逐頁去字法相同 → 首頁後 [ensureEngine] 是 no-op、不重建（重建只在章邊界、此時 [inFlight]=0）。
+     *   Successful warm-up is reused. A cold generation retries warm-up once before the next operation.
      */
     suspend fun translatePage(src: Bitmap, methodRaw: String): PageResult =
-        executePage(src, methodRaw, "translatePage") { engine ->
-            PageRequest.Run(null, false) { engine.translatePage(src) }
+        translatePage(src, methodRaw, null)
+
+    internal suspend fun translatePage(src: Bitmap, methodRaw: String, key: MangaGlossaryKey?): PageResult =
+        executePage(src, methodRaw, "translatePage", key) { engine, options ->
+            if (!options.isEmpty() && engine.translationContext(options) == null) {
+                PageRequest.unavailable()
+            } else {
+                PageRequest.Run(null, false, options, engine) { engine.translatePage(src, options) }
+            }
         }.result
 
     /**
@@ -131,8 +282,20 @@ class TranslationEngineService(private val context: Context) {
      * idle-release protection as a new page; it never creates a separate unmanaged engine.
      */
     suspend fun resumePage(src: Bitmap, analysis: PageAnalysis, methodRaw: String): PageResult =
-        executePage(src, methodRaw, "resumePage") { engine ->
-            PageRequest.Run(null, false) { engine.resumePage(src, analysis) }
+        resumePage(src, analysis, methodRaw, null)
+
+    internal suspend fun resumePage(
+        src: Bitmap,
+        analysis: PageAnalysis,
+        methodRaw: String,
+        key: MangaGlossaryKey?,
+    ): PageResult =
+        executePage(src, methodRaw, "resumePage", key) { engine, options ->
+            if (options.isEmpty()) {
+                PageRequest.Run(null, false, options, engine) { engine.resumePage(src, analysis) }
+            } else {
+                PageRequest.unavailable()
+            }
         }.result
 
     /**
@@ -146,6 +309,16 @@ class TranslationEngineService(private val context: Context) {
         savedAnalysis: PageAnalysis?,
         savedContextPayload: String?,
         methodRaw: String,
+        chapterSetup: ChapterModelSetup? = null,
+    ): StoredPageResult = translateStoredPage(src, savedAnalysis, savedContextPayload, methodRaw, chapterSetup, null)
+
+    internal suspend fun translateStoredPage(
+        src: Bitmap,
+        savedAnalysis: PageAnalysis?,
+        savedContextPayload: String?,
+        methodRaw: String,
+        chapterSetup: ChapterModelSetup? = null,
+        key: MangaGlossaryKey?,
     ): StoredPageResult {
         // Validate before ensureEngine's native warm-up, without reading preferences separately.
         val savedContext = try {
@@ -157,18 +330,25 @@ class TranslationEngineService(private val context: Context) {
                 false,
             )
         }
-        return executePage(src, methodRaw, "translateStoredPage") { engine ->
-            val context = engine.translationContext
+        return executePage(src, methodRaw, "translateStoredPage", key, chapterSetup) { engine, options ->
+            val context = engine.translationContext(options)
             if (context == null) {
-                PageRequest.Rejected("Translation engine context is unknown; previous output retained")
+                if (options.isEmpty()) {
+                    PageRequest.Rejected(
+                        "Translation engine context is unknown; previous output retained",
+                    )
+                } else {
+                    PageRequest.unavailable()
+                }
             } else {
                 val payload = StoredTranslationContext.encode(context)
                 val restarted = savedAnalysis != null && savedContext != context
-                PageRequest.Run(payload, restarted) {
+                PageRequest.Run(payload, restarted, options, engine) {
+                    diagnosticCapture?.observeStoredPageInput(src, savedAnalysis != null && !restarted)
                     if (savedAnalysis != null && !restarted) {
-                        engine.resumePage(src, savedAnalysis)
+                        engine.resumePage(src, savedAnalysis, options)
                     } else {
-                        engine.translatePage(src)
+                        engine.translatePage(src, options)
                     }
                 }
             }
@@ -179,49 +359,94 @@ class TranslationEngineService(private val context: Context) {
         data class Run(
             val contextPayload: String?,
             val restarted: Boolean,
+            val options: TranslationPromptOptions,
+            val engine: TranslationEngine,
             val infer: suspend () -> PageResult,
         ) : PageRequest
 
-        data class Rejected(val reason: String) : PageRequest
+        data class Rejected(val reason: String, val code: TranslationFailureCode? = null) : PageRequest
+
+        companion object {
+            fun unavailable() = Rejected(
+                "Translation preferences unavailable",
+                TranslationFailureCode.GLOSSARY_CONTEXT_UNAVAILABLE,
+            )
+        }
     }
 
     private suspend fun executePage(
         src: Bitmap,
         methodRaw: String,
         operation: String,
-        prepare: (TranslationEngine) -> PageRequest,
+        key: MangaGlossaryKey?,
+        chapterSetup: ChapterModelSetup? = null,
+        prepare: (TranslationEngine, TranslationPromptOptions) -> PageRequest,
     ): StoredPageResult = withEngineWork {
-        // 在鎖下：確保引擎已建、註冊在飛頁，並判定「這是不是這個 build 的第一次推論」（[warmedUp]，鎖下讀無 TOCTOU）。
-        // 冷引擎的第一頁 → **持鎖單緒**跑完（讓 NCNN 各 session 首次 lazy 初始化在單緒完成），之後才放行併發。
-        // 修「開 app 後第一本翻譯（下載/即時皆是），多頁同時打進剛載好、還沒推論過的原生 session → SIGSEGV 閃退」。
+        // Only a successful component warm-up permits parallel page registration.
+        // An incomplete attempt keeps this page under the lifecycle mutex, including its network
+        // wait, so another cold operation cannot race native initialization.
         TraceLog.log(
             "svc",
             "$operation.enter ${src.width}x${src.height} method=$methodRaw warm=$warmedUp if=${inFlight.get()}",
         )
         var requestForConcurrent: PageRequest.Run? = null
         val handled: StoredPageResult? = mutex.withLock {
-            val e = ensureEngine(methodRaw)
-                ?: return@withLock StoredPageResult(
-                    PageResult.Failed(context.stringResource(MR.strings.engine_unavailable)),
+            var setupFailure = chapterSetup?.failure
+            val e = if (setupFailure == null) {
+                ensureEngine(methodRaw) {
+                    setupFailure = it
+                    chapterSetup?.failure = it
+                }
+            } else {
+                null
+            }
+            if (e == null) {
+                val message = when (setupFailure) {
+                    TranslationFailureCode.MODEL_UNAVAILABLE -> MR.strings.translation_failure_model_unavailable
+                    TranslationFailureCode.STORAGE -> MR.strings.translation_failure_storage
+                    else -> MR.strings.engine_unavailable
+                }
+                return@withLock StoredPageResult(
+                    PageResult.Failed(context.stringResource(message)),
                     null,
                     false,
+                    setupFailure,
                 )
+            }
             // prepare captures e.translationContext while the same lifecycle mutex still protects
             // registration. A later settings change cannot relabel this result as a newer engine.
-            val request = when (val prepared = prepare(e)) {
+            val prepared = try {
+                val options = glossaryStore.effective(key?.mangaId, key?.ownerSha256)
+                try {
+                    prepare(e, options)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (options.isEmpty()) throw error
+                    PageRequest.unavailable()
+                }
+            } catch (error: GlossaryStoreException) {
+                if (error.error == GlossaryError.STORAGE) {
+                    PageRequest.Rejected("Cannot read translation preferences", TranslationFailureCode.STORAGE)
+                } else {
+                    PageRequest.unavailable()
+                }
+            }
+            val request = when (prepared) {
                 is PageRequest.Rejected -> return@withLock StoredPageResult(
                     PageResult.Failed(prepared.reason),
                     null,
                     false,
+                    prepared.code,
                 )
                 is PageRequest.Run -> prepared
             }
             inFlight.incrementAndGet() // 在鎖下註冊 → 關閉不會在註冊中途插入而漏算在飛頁
             if (!warmedUp) {
-                // 冷引擎首次推論：整段持鎖跑（其他頁在 mutex.withLock 上等），暖完設 warmedUp=true 才放行併發。
-                // 代價＝只有冷啟動後第一本的第一頁不被跨頁重疊（含一次網路往返）；換得不再撞冷 session。
+                // Incomplete warm-up keeps the whole page serialized. Its result does not
+                // authorize concurrency; the next registration may retry component warm-up.
                 try {
-                    inferPage(request) { warmedUp = true }
+                    inferPage(request)
                 } finally {
                     inFlight.decrementAndGet()
                 }
@@ -242,20 +467,44 @@ class TranslationEngineService(private val context: Context) {
         }
     }
 
-    private suspend fun inferPage(request: PageRequest.Run, onReturned: () -> Unit = {}): StoredPageResult {
+    internal suspend fun observeQuiescentWarmEngine(inspect: (TranslationEngine) -> Unit) = mutex.withLock {
+        check(diagnosticCapture != null && warmedUp && inFlight.get() == 0)
+        inspect(checkNotNull(engine))
+    }
+
+    private suspend fun inferPage(request: PageRequest.Run): StoredPageResult {
         val result = try {
-            request.infer().also { onReturned() }
+            val page = request.infer()
+            if (!request.options.isEmpty() && request.engine !is Pipeline && page is PageResult.Failed) {
+                page.copy(reason = "Page translation failed")
+            } else {
+                page
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
-            logcat(LogPriority.ERROR, failure) { "warm 引擎翻譯單頁失敗" }
-            PageResult.Failed(failure.message ?: context.stringResource(MR.strings.translate_exception))
+            if (failure !is Exception) {
+                engineInvalidated = true
+                if (failure is OutOfMemoryError) {
+                    idleRelease.request(IdleModelReleaseController.Reason.MEMORY_PRESSURE)
+                }
+                throw failure
+            }
+            if (request.options.isEmpty()) {
+                logcat(LogPriority.ERROR, failure) { "warm 引擎翻譯單頁失敗" }
+                PageResult.Failed(PageTranslator.safeExceptionSummary(failure))
+            } else {
+                logcat(LogPriority.ERROR) { "Page translation failed" }
+                PageResult.Failed("Page translation failed")
+            }
         }
-        return StoredPageResult(result, request.contextPayload, request.restarted)
+        return StoredPageResult(result, request.contextPayload, request.restarted).also { outcome ->
+            if (request.contextPayload != null) diagnosticCapture?.observeStoredResult(outcome)
+        }
     }
 
     /**
-     * 預暖機：先把引擎建好（不翻任何頁），讓第一章/第一頁瞬間就緒。best-effort，建不起來只記 log、不丟例外。
+     * Preload without translating a page. Ordinary failures are best-effort; cancellation and Error propagate.
      * 由即時翻譯開關打開時呼叫（見 [SettingsTranslationScreen]）；不呼叫也無妨——首次 [translatePage] 會 lazy 建。
      *
      * @param methodRaw 預暖用的去字法（預設＝目前全域去字偏好；為即時翻譯預暖走 [warmUpAsync] 的 forLive，用即時翻譯的去字法）；
@@ -289,20 +538,33 @@ class TranslationEngineService(private val context: Context) {
      * reuse an engine with stale endpoint/key settings. Cancellation releases the lock without closing
      * sessions that are still in use.
      */
-    private suspend fun ensureEngine(methodRaw: String): TranslationEngine? {
+    @OptIn(InternalEngineApi::class)
+    private suspend fun ensureEngine(
+        methodRaw: String,
+        onSetupFailure: (TranslationFailureCode) -> Unit = {},
+    ): TranslationEngine? {
         var preferences = translationPreferences.snapshot()
         var signature = configSignature(methodRaw, preferences)
         val current = engine
-        if (current != null && signature == builtSignature) return current
+        fun canReuse() = signature == builtSignature && !engineInvalidated &&
+            TranslationEngineConfig.isCurrentModelStorage(builtSafTree)
 
-        // Configuration changed: drain old calls before replacing their native sessions.
+        if (current != null && canReuse()) {
+            warmEngineIfNeeded(current)
+            return current
+        }
+
+        // A changed configuration or invalidated engine must drain before native replacement.
         if (current != null) {
             // Existing calls decrement without this mutex. Keep registration locked while waiting,
             // so a new request can never be sent using the previous endpoint, key or language.
             while (inFlight.get() > 0) delay(20)
             preferences = translationPreferences.snapshot()
             signature = configSignature(methodRaw, preferences)
-            if (signature == builtSignature) return current
+            if (canReuse()) {
+                warmEngineIfNeeded(current)
+                return current
+            }
         }
         // inFlight==0（或還沒建過）→ 安全關舊重建，舊 native sessions 釋放後才建立新模型。
         // ★ 診斷紀錄是給使用者分享的：簽章含 API key，只能記遮蔽版（0.16.8–0.22.0 曾整串明文寫進紀錄）
@@ -314,27 +576,76 @@ class TranslationEngineService(private val context: Context) {
         return try {
             // 模型解析 + 字元表（SAF→filesDir 複製在此；缺模型回 null）。與離線翻共用同一份解析。
             TraceLog.log("svc", "ensureEngine.resolveModels")
-            val bundle = TranslationEngineConfig.resolveModelSet(context) ?: return null
+            var selectedTree: String? = null
+            var unavailable = TranslationFailureCode.MODEL_UNAVAILABLE
+            val bundle = try {
+                TranslationEngineConfig.resolveModelSet(context) { selectedTree = it }
+            } catch (_: ModelSourceException) {
+                null
+            } catch (_: ModelCacheStorageException) {
+                unavailable = TranslationFailureCode.STORAGE
+                null
+            }
+            if (bundle == null) {
+                currentCoroutineContext().ensureActive()
+                onSetupFailure(unavailable)
+                return null
+            }
             // 去字法照呼叫端傳入（佇列逐章帶來的去字法），其餘參數（語言/緒數/排版…）照使用者設定。
             val cfg = TranslationEngineConfig.buildEngineConfig(preferences, methodRaw)
             TraceLog.log("svc", "ensureEngine.create.start")
-            val built = Yakuyomi.create(bundle.models, bundle.alphabet, preferences.activeApiKey(), cfg)
+            val built = diagnosticCapture?.ocrSelection?.let { selection ->
+                Yakuyomi.createWithOcrSelectionDiagnostics(
+                    bundle.models,
+                    bundle.alphabet,
+                    preferences.activeApiKey(),
+                    selection,
+                    cfg,
+                )
+            } ?: Yakuyomi.create(bundle.models, bundle.alphabet, preferences.activeApiKey(), cfg)
             TraceLog.log("svc", "ensureEngine.create.done")
             engine = built
+            // The owner is already registered so cancellation/fatal observer signals close it
+            // through the existing catch path. The default path has no observer or payload work.
+            diagnosticCapture?.observeCreatedEngine(built)
             builtSignature = signature
+            builtSafTree = selectedTree
             _warm.value = true
-            // 建構後**單緒**暖各原生 session（detector/OCR/去字 各空跑一次推論）→ 首次真推論不再撞冷 session。
-            // 成功 → warmedUp=true：第一頁即可全併發、零損失。失敗 → 留 false，退回 translatePage 的第一頁序列化保險。
-            runCatching { built.warmUp() }
-                .onSuccess { warmedUp = true }
-                .onFailure { logcat(LogPriority.WARN, it) { "引擎暖機失敗，退回第一頁序列化保險" } }
+            warmEngineIfNeeded(built)
             built
-        } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e) { "建翻譯引擎失敗" }
+        } catch (cancelled: CancellationException) {
             closeEngine()
+            throw cancelled
+        } catch (failure: Throwable) {
+            logcat(LogPriority.ERROR, failure) { "建翻譯引擎失敗" }
+            closeEngine()
+            if (failure !is Exception) throw failure
             null
         } finally {
             _loading.value = false
+        }
+    }
+
+    /** Called under mutex, before registering a page against this engine generation. */
+    private suspend fun warmEngineIfNeeded(current: TranslationEngine) {
+        if (warmedUp) return
+        try {
+            currentCoroutineContext().ensureActive()
+            current.warmUp()
+            currentCoroutineContext().ensureActive()
+            warmedUp = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (failure !is Exception) {
+                engineInvalidated = true
+                if (failure is OutOfMemoryError) {
+                    idleRelease.request(IdleModelReleaseController.Reason.MEMORY_PRESSURE)
+                }
+                throw failure
+            }
+            currentCoroutineContext().ensureActive()
+            logcat(LogPriority.WARN, failure) { "引擎暖機失敗，維持序列化推論" }
         }
     }
 
@@ -381,8 +692,10 @@ class TranslationEngineService(private val context: Context) {
         val detached = engine
         engine = null
         builtSignature = null
+        builtSafTree = null
         _warm.value = false
         warmedUp = false
+        engineInvalidated = false
         return detached
     }
 
@@ -458,7 +771,15 @@ class TranslationEngineService(private val context: Context) {
         } else {
             translationPreferences.inpaintMethod.get()
         }
-        scope.launch { runCatching { warmUp(method) } }
+        scope.launch {
+            try {
+                warmUp(method)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                logcat(LogPriority.WARN, failure) { "背景引擎預暖失敗" }
+            }
+        }
     }
 
     /** [shutdown] 的 fire-and-forget 版（背景 IO、不阻塞呼叫端）：給 UI 即時翻開關用，避免在主執行緒上等鎖/關閉 → ANR/crash。 */

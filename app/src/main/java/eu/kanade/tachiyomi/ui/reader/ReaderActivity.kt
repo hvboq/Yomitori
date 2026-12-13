@@ -20,16 +20,27 @@ import android.view.View.LAYER_TYPE_HARDWARE
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,6 +51,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.getSystemService
 import androidx.core.graphics.Insets
@@ -67,12 +80,14 @@ import eu.kanade.presentation.reader.ReadingModeSelectDialog
 import eu.kanade.presentation.reader.appbars.ReaderAppBars
 import eu.kanade.presentation.reader.components.ChapterNavigatorType
 import eu.kanade.presentation.reader.components.ReaderNightFloatingControl
+import eu.kanade.presentation.reader.readerMessage
 import eu.kanade.presentation.reader.settings.ReaderSettingsDialog
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.coil.TachiyomiImageDecoder
 import eu.kanade.tachiyomi.data.nightread.NightAvailability
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.data.translation.PageProcessingReason
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.databinding.ReaderActivityBinding
 import eu.kanade.tachiyomi.source.model.Page
@@ -82,12 +97,13 @@ import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.ReaderViewModel.SetAsCoverResult.AddToLibraryFirst
 import eu.kanade.tachiyomi.ui.reader.ReaderViewModel.SetAsCoverResult.Error
 import eu.kanade.tachiyomi.ui.reader.ReaderViewModel.SetAsCoverResult.Success
+import eu.kanade.tachiyomi.ui.reader.loader.ArchivePageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.DirectoryPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.HttpPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.OnlineTranslatedPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.TranslatingPageLoader
-import eu.kanade.tachiyomi.ui.reader.model.InsertPage
+import eu.kanade.tachiyomi.ui.reader.loader.selectedPageTranslationController
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
@@ -97,14 +113,17 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerViewer
+import eu.kanade.tachiyomi.ui.translation.translationFailureBadgeText
 import eu.kanade.tachiyomi.ui.translation.translationFailureMessage
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
 import eu.kanade.tachiyomi.util.system.isNightMode
 import eu.kanade.tachiyomi.util.system.isTabletUiMode
 import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toShareIntent
+import eu.kanade.tachiyomi.util.system.toWebLinkShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.view.setComposeContent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -118,7 +137,6 @@ import logcat.LogPriority
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
-import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.translation.service.TranslationPreferences
 import tachiyomi.i18n.MR
@@ -131,6 +149,8 @@ import kotlin.time.Duration.Companion.seconds
 class ReaderActivity : BaseActivity() {
 
     companion object {
+        private const val DIAGNOSTIC_PICKER_TOKEN = "reader_diagnostic_picker_token"
+
         fun newIntent(context: Context, mangaId: Long?, chapterId: Long?): Intent {
             return Intent(context, ReaderActivity::class.java).apply {
                 putExtra("manga", mangaId)
@@ -153,6 +173,15 @@ class ReaderActivity : BaseActivity() {
 
     val viewModel by viewModels<ReaderViewModel>()
     private var assistUrl: String? = null
+
+    private var diagnosticPickerToken: String? = null
+    private val diagnosticDocumentPicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val token = diagnosticPickerToken
+        diagnosticPickerToken = null
+        viewModel.onDiagnosticDocumentResult(token, uri)
+    }
 
     /**
      * Configuration at reader level, like background color or forced orientation.
@@ -193,6 +222,7 @@ class ReaderActivity : BaseActivity() {
         windowInsetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
 
         super.onCreate(savedInstanceState)
+        diagnosticPickerToken = savedInstanceState?.getString(DIAGNOSTIC_PICKER_TOKEN)
 
         binding = ReaderActivityBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -254,6 +284,9 @@ class ReaderActivity : BaseActivity() {
                     ReaderViewModel.Event.ReloadViewerChapters -> {
                         viewModel.state.value.viewerChapters?.let(::setChapters)
                     }
+                    is ReaderViewModel.Event.ChapterLoadFailed -> {
+                        toast(stringResource(MR.strings.transition_pages_error, event.error.message.orEmpty()))
+                    }
                     ReaderViewModel.Event.RebuildViewer -> {
                         // Yakuyomi：自動偵測 webtoon 切模式後重建 viewer——updateViewer 依新模式換 viewer、
                         // setChapters 把章節頁重新塞進去（停在 requestedPage）。
@@ -278,6 +311,29 @@ class ReaderActivity : BaseActivity() {
                     is ReaderViewModel.Event.SetCoverResult -> {
                         onSetAsCoverResult(event.result)
                     }
+                    is ReaderViewModel.Event.PrepareDiagnosticPicker -> {
+                        if (diagnosticPickerToken == null && viewModel.markDiagnosticPickerLaunched(event.token)) {
+                            diagnosticPickerToken = event.token
+                            try {
+                                diagnosticDocumentPicker.launch(event.suggestedFileName)
+                            } catch (error: Exception) {
+                                if (error is CancellationException) throw error
+                                diagnosticPickerToken = null
+                                viewModel.onDiagnosticPickerLaunchFailed(event.token)
+                            }
+                        }
+                    }
+                    is ReaderViewModel.Event.DiagnosticSaved -> {
+                        toast(
+                            stringResource(
+                                if (event.success) {
+                                    MR.strings.reader_diagnostic_saved
+                                } else {
+                                    MR.strings.reader_diagnostic_failed
+                                },
+                            ),
+                        )
+                    }
                     ReaderViewModel.Event.ReRenderStarted -> {
                         // 開始重繪提示：頁面同時顯示 per-page 轉圈圈（「重繪中」指示）；IO 約 2–8s。
                         toast(stringResource(MR.strings.reader_rerendering))
@@ -287,7 +343,7 @@ class ReaderActivity : BaseActivity() {
                         val res = if (event.success) {
                             MR.strings.reader_rerender_done
                         } else {
-                            MR.strings.reader_rerender_failed
+                            event.failureCode?.let(::translationFailureMessage) ?: MR.strings.reader_rerender_failed
                         }
                         toast(stringResource(res))
                     }
@@ -308,7 +364,6 @@ class ReaderActivity : BaseActivity() {
                         toast(stringResource(MR.strings.reader_translate_page_too_large))
                     }
                     ReaderViewModel.Event.TranslatePageStarted -> {
-                        // 開始翻譯當頁提示：頁面同時顯示 per-page 轉圈圈；IO 約數秒。
                         toast(stringResource(MR.strings.reader_translating_page))
                     }
                     is ReaderViewModel.Event.TranslatePageResult -> {
@@ -324,8 +379,10 @@ class ReaderActivity : BaseActivity() {
                     ReaderViewModel.Event.TranslatePagePartial -> {
                         toast(stringResource(MR.strings.reader_translate_page_partial))
                     }
-                    ReaderViewModel.Event.TranslatePageSkipped -> {
-                        toast(stringResource(MR.strings.reader_translate_page_skipped))
+                    is ReaderViewModel.Event.TranslatePageSkipped -> {
+                        val message = event.reason?.takeUnless { it == PageProcessingReason.UNKNOWN }?.readerMessage()
+                            ?: MR.strings.reader_translate_page_skipped
+                        toast(stringResource(message))
                     }
                     ReaderViewModel.Event.ChapterTranslateStarted -> {
                         toast(stringResource(MR.strings.reader_translate_chapter_started))
@@ -437,16 +494,29 @@ class ReaderActivity : BaseActivity() {
             ContentOverlay(state = state)
 
             // 即時翻譯指示器：當前章正在翻譯/排隊時，左上角（狀態列下方）顯示小藥丸。
-            // 進度為 null（當前章不在佇列）→ 整個不組合、不顯示。
+            // Keep the selected page's incomplete OCR status after active progress has ended.
             // 選單開啟時隱藏，避免疊到頂部 app bar 的返回鈕／章名（選單開著時章資訊已在 app bar）；
             // 這是「選單收起」狀態下的常駐進度。Surface 不可點 ⇒ 觸控穿透、不影響點擊切換選單。
             if (!state.menuVisible) {
-                (state.onlinePageProgress ?: state.liveTranslateProgress)?.let { progress ->
+                val progress = state.onlinePageProgress ?: state.liveTranslateProgress
+                val chapterPages = state.currentChapter?.pages
+                val visiblePages = if (state.visiblePageIndices.isNotEmpty() && chapterPages != null) {
+                    state.visiblePageIndices.mapNotNull { chapterPages.getOrNull(it) }
+                } else {
+                    listOfNotNull(chapterPages?.getOrNull(state.currentPage - 1))
+                }
+                val manual = visiblePages.any { it in state.manuallyTranslatingPages }
+                val reRendering = visiblePages.any { it in state.reRenderingPages }
+                if (manual || reRendering || progress != null || state.onlinePagePartial) {
                     ReaderLiveTranslateIndicator(
-                        translating = !progress.queued,
-                        done = progress.done,
-                        total = progress.total,
+                        translating = progress?.queued == false,
+                        done = progress?.done ?: 0,
+                        total = progress?.total ?: 0,
                         loading = state.engineLoading,
+                        partial = state.onlinePagePartial,
+                        manualPage = manual,
+                        reRendering = reRendering,
+                        paused = progress?.paused == true,
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .statusBarsPadding()
@@ -456,6 +526,22 @@ class ReaderActivity : BaseActivity() {
             }
 
             AppBars(state = state)
+
+            state.failureBanner?.let { banner ->
+                ReaderFailureBannerOverlay(
+                    banner = banner,
+                    onRetry = viewModel::retryFailureBanner,
+                    onDismiss = viewModel::dismissFailureBanner,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            bottom = if (state.menuVisible) 96.dp else 48.dp,
+                        ),
+                )
+            }
         }
 
         val onDismissRequest = viewModel::closeDialog
@@ -507,8 +593,11 @@ class ReaderActivity : BaseActivity() {
             }
             is ReaderViewModel.Dialog.PageActions -> {
                 val page = dialog.page
-                val actualPage = (page as? InsertPage)?.parent ?: page
+                val actualPage = page.sourcePage
+                val pageStatus by actualPage.statusFlow.collectAsState()
+                val originalPreview by actualPage.originalPreview.collectAsState()
                 val online = actualPage.chapter.pageLoader as? OnlineTranslatedPageLoader
+                val selectedController = actualPage.chapter.pageLoader?.selectedPageTranslationController()
                 // Single-page operations require the exact loose-file URI, including local sources.
                 // Archive entries have no such URI and must use safe whole-chapter translation.
                 val pageOnDisk = actualPage.uri != null &&
@@ -545,18 +634,26 @@ class ReaderActivity : BaseActivity() {
                     onSetAsCover = viewModel::setAsCover,
                     onShare = viewModel::shareImage,
                     onSave = viewModel::saveImage,
+                    imageActionsEnabled = state.canReadPageForAction(actualPage, pageStatus),
                     // 只有已下載章（頁圖在磁碟、可能留有重繪素材）才顯示「重繪」鈕；線上/封存頁無素材，不給此選項。
-                    onReRender = { viewModel.openReRenderDialog(page) }.takeIf { pageOnDisk },
+                    onReRender = { viewModel.openReRenderDialog(page) }.takeIf {
+                        pageOnDisk &&
+                            actualPage !in state.reRenderingPages &&
+                            actualPage !in state.manuallyTranslatingPages
+                    },
                     // 「翻譯這頁」：只在已下載章提供（單頁進引擎翻、就地覆蓋）；線上章本里程碑先不給。
                     onTranslatePage = viewModel::translateThisPage.takeIf {
-                        pageOnDisk || (online != null && actualPage.status == Page.State.Ready)
+                        actualPage !in state.manuallyTranslatingPages &&
+                            (pageOnDisk || (online != null && pageStatus == Page.State.Ready))
                     },
-                    onStopPageTranslate = viewModel::stopPageTranslate.takeIf { online != null },
-                    isPageTranslating = online != null && actualPage.chapter === state.currentChapter &&
+                    onStopPageTranslate = viewModel::stopPageTranslate.takeIf { selectedController != null },
+                    isPageTranslating = selectedController != null && actualPage.chapter === state.currentChapter &&
                         state.onlinePageProgress != null && state.onlinePageIndex == actualPage.index,
-                    onToggleOriginal = viewModel::toggleOriginalPreview.takeIf { pageOnDisk },
+                    onToggleOriginal = viewModel::toggleOriginalPreview.takeIf {
+                        pageOnDisk || actualPage is ArchivePageLoader.PageWithOriginal
+                    },
                     onShowProcessingRecord = viewModel::openPageProcessingRecord.takeIf { pageOnDisk },
-                    isOriginalPreview = page.isOriginalPreview,
+                    isOriginalPreview = originalPreview != null,
                     // Stop also applies while downloading for translation; download state is not page progress.
                     onStartChapterTranslate = viewModel::startChapterTranslate,
                     onStopChapterTranslate = viewModel::stopChapterTranslate,
@@ -575,12 +672,14 @@ class ReaderActivity : BaseActivity() {
                     onDismissRequest = onDismissRequest,
                     details = dialog.details,
                     isLoading = dialog.isLoading,
+                    onSaveDiagnostic = viewModel::preparePageDiagnosticExport.takeIf { dialog.anchor != null },
+                    isPreparingDiagnostic = dialog.isPreparingExport,
                 )
             }
             is ReaderViewModel.Dialog.ReRenderMethod -> {
                 ReRenderMethodDialog(
                     onDismissRequest = onDismissRequest,
-                    onSelect = { method -> viewModel.reRenderPage(method) },
+                    onSelect = { method -> viewModel.reRenderPage(method, dialog) },
                     allowReRender = dialog.allowReRender,
                 )
             }
@@ -640,6 +739,60 @@ class ReaderActivity : BaseActivity() {
         }
     }
 
+    @Composable
+    private fun ReaderFailureBannerOverlay(
+        banner: ReaderViewModel.ReaderFailureBanner,
+        onRetry: () -> Unit,
+        onDismiss: () -> Unit,
+        modifier: Modifier = Modifier,
+    ) {
+        Surface(
+            modifier = modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            tonalElevation = 4.dp,
+            shadowElevation = 4.dp,
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = translationFailureBadgeText(banner.failureCode, banner.failureHttpCode),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = stringResource(translationFailureMessage(banner.failureCode)),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(onClick = onRetry) {
+                    Text(text = stringResource(MR.strings.reader_retry_failed_action))
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = stringResource(MR.strings.action_close),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        diagnosticPickerToken?.let { outState.putString(DIAGNOSTIC_PICKER_TOKEN, it) }
+        super.onSaveInstanceState(outState)
+    }
+
     /**
      * Called when the activity is destroyed. Cleans up the viewer, configuration and any view.
      */
@@ -652,9 +805,7 @@ class ReaderActivity : BaseActivity() {
     }
 
     override fun onPause() {
-        lifecycleScope.launchNonCancellable {
-            viewModel.updateHistory()
-        }
+        viewModel.updateHistory()
         super.onPause()
     }
 
@@ -913,8 +1064,7 @@ class ReaderActivity : BaseActivity() {
     }
 
     private fun shareChapter() {
-        assistUrl?.let {
-            val intent = it.toUri().toShareIntent(this, type = "text/plain")
+        assistUrl?.toWebLinkShareIntent(this)?.let { intent ->
             startActivity(intent)
         }
     }
@@ -987,7 +1137,6 @@ class ReaderActivity : BaseActivity() {
     private fun loadNextChapter() {
         lifecycleScope.launch {
             viewModel.loadNextChapter()
-            moveToPageIndex(0)
         }
     }
 
@@ -998,7 +1147,6 @@ class ReaderActivity : BaseActivity() {
     private fun loadPreviousChapter() {
         lifecycleScope.launch {
             viewModel.loadPreviousChapter()
-            moveToPageIndex(0)
         }
     }
 
@@ -1007,8 +1155,12 @@ class ReaderActivity : BaseActivity() {
      * bottom menu and delegates the change to the presenter.
      * Yakuyomi：[visible]＝畫面上看得到的頁（雙頁對開＝兩頁；條漫傳 null＝不確定），給夜讀換檔位的「沒有差異」提示用。
      */
-    fun onPageSelected(page: ReaderPage, visible: List<ReaderPage>? = listOf(page)) {
-        viewModel.onPageSelected(page, visible)
+    fun onPageSelected(
+        page: ReaderPage,
+        visible: List<ReaderPage>? = listOf(page),
+        allowComplete: Boolean = true,
+    ) {
+        viewModel.onPageSelected(page, visible, allowComplete)
     }
 
     /**

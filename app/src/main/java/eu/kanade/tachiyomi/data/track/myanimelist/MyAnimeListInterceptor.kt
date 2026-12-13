@@ -11,7 +11,9 @@ import java.io.IOException
 class MyAnimeListInterceptor(private val myanimelist: MyAnimeList) : Interceptor {
 
     private val json: Json by injectLazy()
+    private val refreshLock = Any()
 
+    @Volatile
     private var oauth: MALOAuth? = myanimelist.loadOAuth()
     private val tokenExpired get() = myanimelist.getIfAuthExpired()
 
@@ -21,22 +23,32 @@ class MyAnimeListInterceptor(private val myanimelist: MyAnimeList) : Interceptor
         }
         val originalRequest = chain.request()
 
-        if (oauth?.isExpired() == true) {
-            refreshToken(chain)
+        var currentOAuth = oauth
+        if (currentOAuth?.isExpired() == true) {
+            currentOAuth = refreshToken(chain)
         }
 
-        if (oauth == null) {
+        if (currentOAuth == null) {
             throw IOException("MAL: User is not authenticated")
         }
 
         // Add the authorization header to the original request
         val authRequest = originalRequest.newBuilder()
-            .addHeader("Authorization", "Bearer ${oauth!!.accessToken}")
+            .addHeader("Authorization", "Bearer ${currentOAuth.accessToken}")
             // TODO(antsy): Add back custom user agent when they stop blocking us for no apparent reason
             // .header("User-Agent", "Yakuyomi v${BuildConfig.VERSION_NAME} (${BuildConfig.APPLICATION_ID})")
             .build()
 
-        return chain.proceed(authRequest)
+        val response = chain.proceed(authRequest)
+        if (response.code == 401) {
+            response.close()
+            val refreshedOAuth = refreshToken(chain, failedAccessToken = currentOAuth.accessToken)
+            val retryRequest = originalRequest.newBuilder()
+                .addHeader("Authorization", "Bearer ${refreshedOAuth.accessToken}")
+                .build()
+            return chain.proceed(retryRequest)
+        }
+        return response
     }
 
     /**
@@ -44,40 +56,50 @@ class MyAnimeListInterceptor(private val myanimelist: MyAnimeList) : Interceptor
      * and the oauth object.
      */
     fun setAuth(oauth: MALOAuth?) {
-        this.oauth = oauth
-        myanimelist.saveOAuth(oauth)
+        synchronized(refreshLock) {
+            this.oauth = oauth
+            myanimelist.saveOAuth(oauth)
+        }
     }
 
-    private fun refreshToken(chain: Interceptor.Chain): MALOAuth = synchronized(this) {
-        if (tokenExpired) throw MALTokenExpired()
-        oauth?.takeUnless { it.isExpired() }?.let { return@synchronized it }
+    private fun refreshToken(chain: Interceptor.Chain, failedAccessToken: String? = null): MALOAuth =
+        synchronized(refreshLock) {
+            if (tokenExpired) throw MALTokenExpired()
+            val current = oauth ?: throw IOException("MAL: User is not authenticated")
+            if (failedAccessToken == null && !current.isExpired()) {
+                return@synchronized current
+            }
+            if (failedAccessToken != null && current.accessToken != failedAccessToken && !current.isExpired()) {
+                return@synchronized current
+            }
 
-        val response = try {
-            chain.proceed(MyAnimeListApi.refreshTokenRequest(oauth!!))
-        } catch (_: Throwable) {
-            throw MALTokenRefreshFailed()
-        }
+            val response = try {
+                chain.proceed(MyAnimeListApi.refreshTokenRequest(current))
+            } catch (_: Throwable) {
+                throw MALTokenRefreshFailed()
+            }
 
-        if (response.code == 401) {
-            myanimelist.setAuthExpired()
-            throw MALTokenExpired()
-        }
+            return response.use { res ->
+                if (res.code == 401) {
+                    myanimelist.setAuthExpired()
+                    throw MALTokenExpired()
+                }
 
-        return runCatching {
-            if (response.isSuccessful) {
-                with(json) { response.parseAs<MALOAuth>() }
-            } else {
-                response.close()
-                null
+                runCatching {
+                    if (res.isSuccessful) {
+                        with(json) { res.parseAs<MALOAuth>() }
+                    } else {
+                        null
+                    }
+                }
+                    .getOrNull()
+                    ?.also {
+                        this.oauth = it
+                        myanimelist.saveOAuth(it)
+                    }
+                    ?: throw MALTokenRefreshFailed()
             }
         }
-            .getOrNull()
-            ?.also {
-                this.oauth = it
-                myanimelist.saveOAuth(it)
-            }
-            ?: throw MALTokenRefreshFailed()
-    }
 }
 
 class MALTitleNotApproved : IOException("MAL: This title can't be added because it is waiting for approval.")

@@ -8,7 +8,9 @@ CREATE TABLE extension_store(
     contact_website TEXT NOT NULL,
     contact_discord TEXT,
     is_legacy INTEGER AS Boolean NOT NULL,
-    extension_list_url TEXT
+    extension_list_url TEXT,
+    is_signing_key_trusted INTEGER AS Boolean DEFAULT 0 NOT NULL,
+    pending_signing_key TEXT
 );
 
 get:
@@ -24,20 +26,52 @@ getCount:
 SELECT COUNT(*)
 FROM extension_store;
 
-upsert:
-INSERT INTO extension_store(index_url, name, badge_label, signing_key, contact_website, contact_discord, is_legacy, extension_list_url)
-VALUES (:indexUrl, :name, :badgeLabel, :signingKey, :contactWebsite, :contactDiscord, :isLegacy, :extensionListUrl)
+save:
+INSERT INTO extension_store(
+    index_url, name, badge_label, signing_key, contact_website, contact_discord,
+    is_legacy, extension_list_url, is_signing_key_trusted, pending_signing_key
+)
+VALUES (
+    :indexUrl, :name, :badgeLabel, :signingKey, :contactWebsite, :contactDiscord,
+    :isLegacy, :extensionListUrl, :isSigningKeyTrusted, :pendingSigningKey
+)
 ON CONFLICT(index_url)
 DO UPDATE
 SET
     name = :name,
     badge_label = :badgeLabel,
-    signing_key =: signingKey,
+    signing_key = :signingKey,
     contact_website = :contactWebsite,
     contact_discord = :contactDiscord,
     is_legacy = :isLegacy,
-    extension_list_url = :extensionListUrl
+    extension_list_url = :extensionListUrl,
+    is_signing_key_trusted = :isSigningKeyTrusted,
+    pending_signing_key = :pendingSigningKey
 WHERE index_url = :indexUrl;
+
+upsertUntrustedFromBackup:
+INSERT INTO extension_store(
+    index_url, name, badge_label, signing_key, contact_website, contact_discord,
+    is_legacy, extension_list_url, is_signing_key_trusted, pending_signing_key
+)
+VALUES (
+    :indexUrl, :name, :badgeLabel, :signingKey, :contactWebsite, :contactDiscord,
+    :isLegacy, :extensionListUrl, 0, NULL
+)
+ON CONFLICT(index_url)
+DO UPDATE
+SET
+    name = :name,
+    badge_label = :badgeLabel,
+    signing_key = :signingKey,
+    contact_website = :contactWebsite,
+    contact_discord = :contactDiscord,
+    is_legacy = :isLegacy,
+    extension_list_url = :extensionListUrl,
+    is_signing_key_trusted = 0,
+    pending_signing_key = NULL
+WHERE index_url = :indexUrl
+    AND is_signing_key_trusted = 0;
 
 delete:
 DELETE FROM extension_store

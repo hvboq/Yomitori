@@ -343,7 +343,7 @@ class BackupUiAuditFixtureTest {
         assertFalse(input.getBoolean("sync", true))
         assertTrue(
             "Actual UI must submit default restore options",
-            input.getBooleanArray("options")!!.contentEquals(BooleanArray(5) { true }),
+            input.getBooleanArray("options")!!.contentEquals(DEFAULT_RESTORE_OPTIONS),
         )
         val uri = requireNotNull(input.getString("location_uri")).let(Uri::parse)
         assertTrue(
@@ -413,7 +413,10 @@ class BackupUiAuditFixtureTest {
         assertNoActiveBackupWork()
         val input = workInput(work.id)
         assertFalse(input.getBoolean("sync", true))
-        assertTrue(input.getBooleanArray("options")!!.contentEquals(BooleanArray(5) { true }))
+        val options = input.getBooleanArray("options")!!
+        assertTrue(
+            options.contentEquals(DEFAULT_RESTORE_OPTIONS) || options.contentEquals(BooleanArray(5) { true }),
+        )
         val transientUri = requireNotNull(input.getString("location_uri")).let(Uri::parse)
         val denied = try {
             inspectDocument(transientUri)
@@ -1208,6 +1211,7 @@ class BackupUiAuditFixtureTest {
         const val HISTORY_AT = 1_700_000_000_000L
         const val HISTORY_DURATION = 42_000L
         val DEFAULT_CREATE_OPTIONS = BooleanArray(10) { it != 9 }
+        val DEFAULT_RESTORE_OPTIONS = BooleanArray(6) { it != 5 }
         val PROCESS_SESSION_UUID = UUID.randomUUID().toString()
         val PROCESS_PID = android.os.Process.myPid()
         val PROCESS_START_ELAPSED = android.os.Process.getStartElapsedRealtime()

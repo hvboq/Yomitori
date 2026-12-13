@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.data.nightread.NightConcurrency.MB
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Delay
 import kotlinx.coroutines.InternalCoroutinesApi
@@ -13,6 +14,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -23,6 +25,13 @@ import kotlinx.coroutines.withContext
 import li.joye.yakuyomi.engine.NcnnForwardAbortedException
 import li.joye.yakuyomi.engine.NightReadRenderer
 import org.junit.jupiter.api.Test
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 
 class NightGovernorTest {
@@ -33,7 +42,7 @@ class NightGovernorTest {
         var free = 1024 * MB
         var cap = 2
         var tid = 1
-        val nices = HashMap<Int, Int>()
+        val nices = ConcurrentHashMap<Int, Int>()
         var gcs = 0
         var onGc: () -> Unit = {}
         val governor = NightGovernor(
@@ -915,5 +924,325 @@ class NightGovernorTest {
         NightConcurrency.estBytes(px, inpaintMask = false) shouldBe NightConcurrency.estBytes(px)
         // 譯後章的參考頁（2.6 MPx）在 512 MB heap 上仍是兩頁並行（靜態預算）
         (2 * NightConcurrency.estBytes(px, inpaintMask = true) <= NightConcurrency.heapBudget(512 * MB)) shouldBe true
+    }
+
+    @Test
+    fun `contended lockedForward serializes night workers without boosting waiter and aborts on yield`() = runTest {
+        val env = Env(this)
+        env.cap = 2
+        runCurrent()
+        val gate = env.governor.openChapter()
+        val a1 = gate.admit(10 * MB) { false }!!
+        val a2 = gate.admit(10 * MB) { false }!!
+        val slot1 = env.enter(31)
+        val slot2 = env.enter(32)
+        val w1 = env.governor.newWork { !gate.keep(a1) }.also { it.slot = slot1 }
+        val w2 = env.governor.newWork { !gate.keep(a2) }.also { it.slot = slot2 }
+
+        val worker1InBlock = CountDownLatch(1)
+        val releaseWorker1 = CountDownLatch(1)
+        val worker2Started = CountDownLatch(1)
+        val concurrentInBlock = AtomicInteger(0)
+        val maxConcurrent = AtomicInteger(0)
+        val worker2EnteredBlock = AtomicBoolean(false)
+        val worker1Failure = AtomicReference<Throwable?>(null)
+        val worker2Failure = AtomicReference<Throwable?>(null)
+
+        val t1 = thread(name = "test-night-1") {
+            try {
+                runBlocking(env.governor.workElement(w1)) {
+                    env.governor.forwardHook.aroundLockedForward {
+                        val c = concurrentInBlock.incrementAndGet()
+                        maxConcurrent.accumulateAndGet(c, ::maxOf)
+                        worker1InBlock.countDown()
+                        try {
+                            releaseWorker1.await(5, TimeUnit.SECONDS) shouldBe true
+                        } finally {
+                            concurrentInBlock.decrementAndGet()
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                worker1Failure.set(t)
+            }
+        }
+        worker1InBlock.await(5, TimeUnit.SECONDS) shouldBe true
+
+        val t2 = thread(name = "test-night-2") {
+            runBlocking(env.governor.workElement(w2)) {
+                worker2Started.countDown()
+                try {
+                    env.governor.forwardHook.aroundLockedForward {
+                        worker2EnteredBlock.set(true)
+                        val c = concurrentInBlock.incrementAndGet()
+                        maxConcurrent.accumulateAndGet(c, ::maxOf)
+                        concurrentInBlock.decrementAndGet()
+                    }
+                } catch (t: Throwable) {
+                    worker2Failure.set(t)
+                }
+            }
+        }
+        worker2Started.await(5, TimeUnit.SECONDS) shouldBe true
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (t2.state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+            Thread.sleep(5)
+        }
+
+        worker2EnteredBlock.get() shouldBe false
+        slot1.inInference shouldBe true
+        slot2.inInference shouldBe false
+        slot2.ceil shouldBe 0
+
+        env.busy.value = true
+        runCurrent()
+        env.governor.mode.value shouldBe NightGovernor.Mode.YIELD
+        env.nices[32] shouldBe NightGovernor.YIELD_NICE
+        env.nices[31] shouldBe 0
+
+        t2.join(1_500)
+        t2.isAlive shouldBe false
+        (worker2Failure.get() is NcnnForwardAbortedException) shouldBe true
+        worker2EnteredBlock.get() shouldBe false
+        slot2.inInference shouldBe false
+        slot2.ceil shouldBe 0
+
+        releaseWorker1.countDown()
+        t1.join(5_000)
+        t1.isAlive shouldBe false
+        worker1Failure.get() shouldBe null
+        maxConcurrent.get() shouldBe 1
+        slot1.inInference shouldBe false
+        env.nices[31] shouldBe NightGovernor.YIELD_NICE
+
+        env.governor.exit(slot1)
+        env.governor.exit(slot2)
+        gate.release(a1)
+        gate.release(a2)
+    }
+
+    @Test
+    fun `contended lockedForward aborts after lock acquisition before raising nice`() = runTest {
+        val env = Env(this)
+        runCurrent()
+        env.busy.value = true
+        runCurrent()
+
+        val slot1 = env.enter(35)
+        val slot2 = env.enter(36)
+        val abort2 = AtomicBoolean(false)
+        val w1 = env.governor.newWork { false }.also { it.slot = slot1 }
+        val w2 = env.governor.newWork { abort2.get() }.also { it.slot = slot2 }
+
+        val worker1InBlock = CountDownLatch(1)
+        val releaseWorker1 = CountDownLatch(1)
+        val worker2Started = CountDownLatch(1)
+        val worker2EnteredBlock = AtomicBoolean(false)
+        val worker2Failure = AtomicReference<Throwable?>(null)
+
+        val t1 = thread(name = "test-night-post-acquire-1") {
+            runBlocking(env.governor.workElement(w1)) {
+                env.governor.forwardHook.aroundLockedForward {
+                    worker1InBlock.countDown()
+                    releaseWorker1.await(5, TimeUnit.SECONDS)
+                    abort2.set(true)
+                }
+            }
+        }
+        worker1InBlock.await(5, TimeUnit.SECONDS) shouldBe true
+
+        val t2 = thread(name = "test-night-post-acquire-2") {
+            runBlocking(env.governor.workElement(w2)) {
+                worker2Started.countDown()
+                try {
+                    env.governor.forwardHook.aroundLockedForward {
+                        worker2EnteredBlock.set(true)
+                    }
+                } catch (t: Throwable) {
+                    worker2Failure.set(t)
+                }
+            }
+        }
+        worker2Started.await(5, TimeUnit.SECONDS) shouldBe true
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (t2.state != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+            Thread.sleep(5)
+        }
+
+        releaseWorker1.countDown()
+        t1.join(5_000)
+        t2.join(5_000)
+        t1.isAlive shouldBe false
+        t2.isAlive shouldBe false
+
+        (worker2Failure.get() is NcnnForwardAbortedException) shouldBe true
+        worker2EnteredBlock.get() shouldBe false
+        slot2.inInference shouldBe false
+        slot2.ceil shouldBe 0
+        env.nices[36] shouldBe NightGovernor.YIELD_NICE
+
+        // Lock must be cleanly unlocked so subsequent uncontended calls still succeed.
+        env.governor.lockedForward(slot1) { 99 } shouldBe 99
+        env.governor.exit(slot1)
+        env.governor.exit(slot2)
+    }
+
+    @Test
+    fun `nested lockedForward keeps inInference until outermost exit`() = runTest {
+        val env = Env(this)
+        runCurrent()
+        env.busy.value = true
+        runCurrent()
+        val slot = env.enter(41)
+        env.nices[41] shouldBe NightGovernor.YIELD_NICE
+        slot.inInference shouldBe false
+
+        env.governor.lockedForward(slot) {
+            slot.inInference shouldBe true
+            env.nices[41] shouldBe 0
+            slot.ceil shouldBe 1
+            env.governor.lockedForward(slot) {
+                slot.inInference shouldBe true
+                env.nices[41] shouldBe 0
+                slot.ceil shouldBe 1
+            }
+            slot.inInference shouldBe true
+            env.nices[41] shouldBe 0
+        }
+
+        slot.inInference shouldBe false
+        env.nices[41] shouldBe NightGovernor.YIELD_NICE
+        env.governor.exit(slot)
+    }
+
+    @Test
+    fun `NightPump propagates CancellationException and Error while routing direct OOM to retry`() = runTest {
+        val env = Env(this)
+        runCurrent()
+        val workers = StandardTestDispatcher(testScheduler)
+
+        // 1. CancellationException from estimate propagates and closes opened nets.
+        run {
+            val opened = ArrayList<FakeNets>()
+            val errors = ArrayList<Int>()
+            shouldThrow<CancellationException> {
+                NightPump<Int, FakeNets>(env.governor, workers).run(
+                    pages = listOf(1),
+                    open = { FakeNets(it).also { n -> opened += n } },
+                    estimate = { throw CancellationException("estimate-cancel") },
+                    page = { _, _ -> NightPageOutcome.DONE },
+                    onError = { p, _ -> errors += p },
+                    onOomFinal = { throw AssertionError("unexpected oom") },
+                    shouldStop = { false },
+                )
+            }
+            errors shouldBe emptyList()
+            opened.single().closed shouldBe 1
+        }
+
+        // 2. Fatal Error from estimate propagates without calling onError.
+        run {
+            val opened = ArrayList<FakeNets>()
+            val errors = ArrayList<Int>()
+            shouldThrow<AssertionError> {
+                NightPump<Int, FakeNets>(env.governor, workers).run(
+                    pages = listOf(1),
+                    open = { FakeNets(it).also { n -> opened += n } },
+                    estimate = { throw AssertionError("estimate-fatal") },
+                    page = { _, _ -> NightPageOutcome.DONE },
+                    onError = { p, _ -> errors += p },
+                    onOomFinal = { throw AssertionError("unexpected oom") },
+                    shouldStop = { false },
+                )
+            }
+            errors shouldBe emptyList()
+            opened.single().closed shouldBe 1
+        }
+
+        // 3. Direct OutOfMemoryError from page routes into single-threaded OOM retry.
+        run {
+            val attempts = HashMap<Int, Int>()
+            val errors = ArrayList<Int>()
+            val pump = NightPump<Int, FakeNets>(env.governor, workers)
+            pump.run(
+                pages = listOf(1),
+                open = { FakeNets(it) },
+                estimate = { 10 * MB },
+                page = { p, _ ->
+                    val count = (attempts[p] ?: 0) + 1
+                    attempts[p] = count
+                    if (count == 1) throw OutOfMemoryError("direct-page-oom")
+                    NightPageOutcome.DONE
+                },
+                onError = { p, _ -> errors += p },
+                onOomFinal = { throw AssertionError("unexpected final oom") },
+                shouldStop = { false },
+            )
+            attempts[1] shouldBe 2
+            pump.gate.oomCapped shouldBe true
+            errors shouldBe emptyList()
+        }
+
+        // 4. Non-OOM fatal Error from page propagates without calling onError.
+        run {
+            val opened = ArrayList<FakeNets>()
+            val errors = ArrayList<Int>()
+            shouldThrow<AssertionError> {
+                NightPump<Int, FakeNets>(env.governor, workers).run(
+                    pages = listOf(1),
+                    open = { FakeNets(it).also { n -> opened += n } },
+                    estimate = { 10 * MB },
+                    page = { _, _ -> throw AssertionError("page-fatal") },
+                    onError = { p, _ -> errors += p },
+                    onOomFinal = { throw AssertionError("unexpected oom") },
+                    shouldStop = { false },
+                )
+            }
+            errors shouldBe emptyList()
+            opened.single().closed shouldBe 1
+        }
+
+        // 5. Non-OOM fatal Error from open propagates without fallback to other NetKind.
+        run {
+            val openCalls = ArrayList<NetKind>()
+            shouldThrow<AssertionError> {
+                NightPump<Int, FakeNets>(env.governor, workers).run(
+                    pages = listOf(1),
+                    open = { kind ->
+                        openCalls += kind
+                        throw AssertionError("open-fatal")
+                    },
+                    estimate = { 10 * MB },
+                    page = { _, _ -> NightPageOutcome.DONE },
+                    onError = { _, _ -> throw AssertionError("unexpected onError") },
+                    onOomFinal = { throw AssertionError("unexpected oom") },
+                    shouldStop = { false },
+                )
+            }
+            openCalls shouldBe listOf(NetKind.LOCKED)
+        }
+
+        // 6. Singleton OutOfMemoryError thrown on both primary and fallback open does not self-suppress.
+        run {
+            val singletonOom = OutOfMemoryError("singleton-oom")
+            val openCalls = ArrayList<NetKind>()
+            val thrown = shouldThrow<OutOfMemoryError> {
+                NightPump<Int, FakeNets>(env.governor, workers).run(
+                    pages = listOf(1),
+                    open = { kind ->
+                        openCalls += kind
+                        throw singletonOom
+                    },
+                    estimate = { 10 * MB },
+                    page = { _, _ -> NightPageOutcome.DONE },
+                    onError = { _, _ -> throw AssertionError("unexpected onError") },
+                    onOomFinal = { throw AssertionError("unexpected oom") },
+                    shouldStop = { false },
+                )
+            }
+            (thrown === singletonOom || thrown.cause === singletonOom) shouldBe true
+            thrown.suppressed.all { it === singletonOom || it.cause === singletonOom } shouldBe true
+            openCalls shouldBe listOf(NetKind.LOCKED, NetKind.FREE)
+        }
     }
 }

@@ -12,7 +12,12 @@ class TrustExtension(
 ) {
 
     suspend fun isTrusted(pkgInfo: PackageInfo, fingerprints: List<String>): Boolean {
-        val trustedFingerprints = repository.getAll().map { it.signingKey }.toHashSet()
+        if (fingerprints.isEmpty()) return false
+        val trustedFingerprints = repository.getAll()
+            .asSequence()
+            .filter { it.isSigningKeyTrusted && it.hasValidSigningKey }
+            .map { it.signingKey }
+            .toHashSet()
         val key = "${pkgInfo.packageName}:${PackageInfoCompat.getLongVersionCode(pkgInfo)}:${fingerprints.last()}"
         return trustedFingerprints.any { fingerprints.contains(it) } || key in preferences.trustedExtensions.get()
     }

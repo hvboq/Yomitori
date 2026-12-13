@@ -32,11 +32,13 @@ open class Pager(
      */
     private val gestureListener = object : GestureDetectorWithLongTap.Listener() {
         override fun onSingleTapConfirmed(ev: MotionEvent): Boolean {
+            if (!isAttachedToWindow) return false
             tapListener?.invoke(ev)
             return true
         }
 
         override fun onLongTapConfirmed(ev: MotionEvent) {
+            if (!isAttachedToWindow) return
             val listener = longTapListener
             if (listener != null && listener.invoke(ev)) {
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -48,6 +50,11 @@ open class Pager(
      * Gesture detector which handles motion events.
      */
     private val gestureDetector = GestureDetectorWithLongTap(context, gestureListener)
+
+    override fun onDetachedFromWindow() {
+        gestureDetector.cancel()
+        super.onDetachedFromWindow()
+    }
 
     /**
      * Whether the gesture detector is currently enabled.

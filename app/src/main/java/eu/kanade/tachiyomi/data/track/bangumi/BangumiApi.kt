@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.core.net.toUri
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.database.models.Track
+import eu.kanade.tachiyomi.data.track.OAuthState
 import eu.kanade.tachiyomi.data.track.bangumi.dto.BGMCollectionResponse
 import eu.kanade.tachiyomi.data.track.bangumi.dto.BGMOAuth
 import eu.kanade.tachiyomi.data.track.bangumi.dto.BGMSearchResult
@@ -154,15 +155,28 @@ class BangumiApi(
         }
     }
 
-    suspend fun getCurrentUser(): BGMUser {
+    suspend fun getCurrentUser(accessToken: String? = null): BGMUser {
         return withIOContext {
+            val request = GET("$API_URL/v0/me").let { base ->
+                if (accessToken != null) {
+                    base.newBuilder()
+                        .header("User-Agent", userAgent)
+                        .header("Authorization", "Bearer $accessToken")
+                        .build()
+                } else {
+                    base
+                }
+            }
+            val callClient = if (accessToken != null) client else authClient
             with(json) {
-                authClient.newCall(GET("$API_URL/v0/me"))
+                callClient.newCall(request)
                     .awaitSuccess()
                     .parseAs<BGMUser>()
             }
         }
     }
+
+    fun consumeOAuthState(state: String?): Boolean = oauthState.consume(state)
 
     companion object {
         private const val CLIENT_ID = BuildConfig.BANGUMI_CLIENT_ID
@@ -175,13 +189,25 @@ class BangumiApi(
         private const val REDIRECT_URL = "mihon://bangumi-auth"
 
         private const val APP_JSON = "application/json"
+        private val userAgent =
+            "joyeli/Yakuyomi/v${BuildConfig.VERSION_NAME} (Android) (http://github.com/joyeli/Yakuyomi)"
 
-        fun authUrl(): Uri =
-            LOGIN_URL.toUri().buildUpon()
-                .appendQueryParameter("client_id", CLIENT_ID)
-                .appendQueryParameter("response_type", "code")
-                .appendQueryParameter("redirect_uri", REDIRECT_URL)
-                .build()
+        private val oauthState = OAuthState()
+
+        internal fun authUrlParameters(): Map<String, String> = linkedMapOf(
+            "client_id" to CLIENT_ID,
+            "response_type" to "code",
+            "redirect_uri" to REDIRECT_URL,
+            "state" to oauthState.issue(),
+        )
+
+        internal fun consumePendingOAuthState(state: String?): Boolean = oauthState.consume(state)
+
+        internal fun clearPendingOAuthState() = oauthState.clear()
+
+        fun authUrl(): Uri = LOGIN_URL.toUri().buildUpon().apply {
+            authUrlParameters().forEach { (key, value) -> appendQueryParameter(key, value) }
+        }.build()
 
         fun refreshTokenRequest(token: String) = POST(
             OAUTH_URL,

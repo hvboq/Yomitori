@@ -3,10 +3,22 @@ package eu.kanade.tachiyomi.data.translation
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
 import li.joye.yakuyomi.engine.TranslationContext
+import li.joye.yakuyomi.engine.TranslationPromptOptions
 import li.joye.yakuyomi.engine.TranslatorConfig
+import li.joye.yakuyomi.engine.promptoptions.fromTranslator
 import org.junit.jupiter.api.Test
 
 class StoredTranslationContextTest {
+    @Test
+    fun optionsJournalContainsOnlyCanonicalDigest() {
+        val options = TranslationPromptOptions(styleNote = "unique-style-canary")
+        val digest = TranslationContext.fromTranslator(TranslatorConfig(), options)
+        val payload = StoredTranslationContext.encode(digest)
+        StoredTranslationContext.decode(payload) shouldBe digest
+        payload.contains("canary") shouldBe false
+        payload.contains(digest.semanticFingerprint) shouldBe true
+    }
+
     @Test
     fun `semantic context round trips without raw language prompt or route values`() {
         val config = TranslatorConfig(

@@ -17,7 +17,11 @@ import li.joye.yakuyomi.engine.EngineTrace
 import li.joye.yakuyomi.engine.Grouping
 import li.joye.yakuyomi.engine.Inpainter
 import li.joye.yakuyomi.engine.InpainterConfig
+import li.joye.yakuyomi.engine.InternalEngineApi
 import li.joye.yakuyomi.engine.Pt
+import li.joye.yakuyomi.engine.RenderConfig
+import li.joye.yakuyomi.engine.Renderer
+import li.joye.yakuyomi.engine.RotRect
 import li.joye.yakuyomi.engine.TextLine
 import li.joye.yakuyomi.engine.TextRegion
 import org.json.JSONObject
@@ -40,6 +44,7 @@ class FlatBackgroundInpaintTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private fun model(name: String) = File(context.filesDir, "models/$name.ncnn.param").path
 
+    @OptIn(InternalEngineApi::class)
     @Test
     fun detectedWhiteBubblesStayWhiteAndPersistedSegmentationReRendersWithoutAot() = runBlocking<Unit> {
         Injekt.get<TranslationEngineService>().shutdown()
@@ -47,60 +52,65 @@ class FlatBackgroundInpaintTest {
         val before = page.pixels()
         val output = File(context.getExternalFilesDir(null), "flat-inpaint-white").apply { mkdirs() }
         try {
-            Detector(model("dbnet_detect")).use { detector ->
+            Detector(model("manga_det_v03")).use { detector ->
                 val detection = detector.detect(page)
-                val tightBefore = detection.textMask.pixels()
                 try {
                     val regions = Grouping.group(detection.lines)
                     assertEquals("Use the same four-region fixture that exposed the release artifact", 4, regions.size)
-                    Inpainter(model("mit_aot_fixed512"), InpainterConfig(method = "aot")).use { inpainter ->
-                        val removal = inpainter.buildMask(page, regions, detection.textMask)
+                    Inpainter(model("aot_1024"), InpainterConfig(method = "aot")).use { inpainter ->
+                        val segmentation = inpainter.buildSegmentationMask(page, regions)
                         try {
-                            val (cleaned, calls) = traceInpaint { inpainter.inpaint(page, regions, detection.textMask) }
+                            val tightBefore = segmentation.pixels()
+                            val removal = inpainter.buildMask(page, regions, segmentation)
                             try {
-                                assertEquals("A confidently flat page must not enter AOT", 0, calls)
-                                assertTrue(regions.all { !it.onArt })
-                                assertWhiteRemovalAndUntouchedContext(before, removal.pixels(), cleaned)
-                                assertEquals(
-                                    "Monochrome input must not acquire reconstruction chroma",
-                                    0,
-                                    chroma(cleaned),
-                                )
-                                save(page, File(output, "source.png"))
-                                save(cleaned, File(output, "cleaned.png"))
-                                val maskFile = File(output, "segmentation.png")
-                                save(detection.textMask, maskFile)
-                                val persisted = checkNotNull(BitmapFactory.decodeFile(maskFile.path))
+                                val (cleaned, calls) = traceInpaint { inpainter.inpaint(page, regions, segmentation) }
                                 try {
-                                    // Older materials record onArt=true. Classification must be
-                                    // recomputed from the immutable original and saved tight mask.
-                                    regions.forEach { it.onArt = true }
-                                    val (again, repeatCalls) = traceInpaint {
-                                        inpainter.inpaint(page, regions, persisted)
-                                    }
+                                    assertEquals("A confidently flat page must not enter AOT", 0, calls)
+                                    assertTrue(regions.all { !it.onArt })
+                                    assertWhiteRemovalAndUntouchedContext(before, removal.pixels(), cleaned)
+                                    assertEquals(
+                                        "Monochrome input must not acquire reconstruction chroma",
+                                        0,
+                                        chroma(cleaned),
+                                    )
+                                    save(page, File(output, "source.png"))
+                                    save(cleaned, File(output, "cleaned.png"))
+                                    val maskFile = File(output, "segmentation.png")
+                                    save(segmentation, maskFile)
+                                    val persisted = checkNotNull(BitmapFactory.decodeFile(maskFile.path))
                                     try {
-                                        assertEquals(0, repeatCalls)
-                                        assertTrue(regions.all { !it.onArt })
-                                        assertArrayEquals(cleaned.pixels(), again.pixels())
+                                        // Older materials record onArt=true. Classification must be
+                                        // recomputed from the immutable original and saved tight mask.
+                                        regions.forEach { it.onArt = true }
+                                        val (again, repeatCalls) = traceInpaint {
+                                            inpainter.inpaint(page, regions, persisted)
+                                        }
+                                        try {
+                                            assertEquals(0, repeatCalls)
+                                            assertTrue(regions.all { !it.onArt })
+                                            assertArrayEquals(cleaned.pixels(), again.pixels())
+                                        } finally {
+                                            again.recycle()
+                                        }
                                     } finally {
-                                        again.recycle()
+                                        persisted.recycle()
                                     }
+                                    File(output, "result.json").writeText(
+                                        JSONObject().put("regions", regions.size).put("aotCalls", calls)
+                                            .put("introducedChromaPixels", chroma(cleaned))
+                                            .put("savedSegmentationRepeatMatches", true).toString(2),
+                                    )
                                 } finally {
-                                    persisted.recycle()
+                                    cleaned.recycle()
                                 }
-                                File(output, "result.json").writeText(
-                                    JSONObject().put("regions", regions.size).put("aotCalls", calls)
-                                        .put("introducedChromaPixels", chroma(cleaned))
-                                        .put("savedSegmentationRepeatMatches", true).toString(2),
-                                )
                             } finally {
-                                cleaned.recycle()
+                                removal.recycle()
                             }
+                            assertArrayEquals(tightBefore, segmentation.pixels())
                         } finally {
-                            removal.recycle()
+                            segmentation.recycle()
                         }
                     }
-                    assertArrayEquals(tightBefore, detection.textMask.pixels())
                     assertArrayEquals(before, page.pixels())
                 } finally {
                     detection.textMask.recycle()
@@ -145,7 +155,7 @@ class FlatBackgroundInpaintTest {
                 ),
             )
             val firstRegion = frozenHorizontalRegion()
-            Inpainter(model("mit_aot_fixed512"), InpainterConfig(method = "aot")).use { inpainter ->
+            Inpainter(model("aot_1024"), InpainterConfig(method = "aot", maskDilate = 24f)).use { inpainter ->
                 val removal = inpainter.buildMask(page, listOf(firstRegion), segmentation)
                 try {
                     assertArrayEquals(
@@ -236,7 +246,7 @@ class FlatBackgroundInpaintTest {
         val before = page.pixels()
         val tightBefore = mask.pixels()
         try {
-            Inpainter(model("mit_aot_fixed512"), InpainterConfig(method = "aot", tileSize = 256)).use { inpainter ->
+            Inpainter(model("aot_1024"), InpainterConfig(method = "aot", tileSize = 256)).use { inpainter ->
                 val removal = inpainter.buildMask(page, listOf(flat, art, protected), mask)
                 try {
                     val pixels = removal.pixels()
@@ -309,7 +319,7 @@ class FlatBackgroundInpaintTest {
         }
         val before = page.pixels()
         try {
-            Inpainter(model("mit_aot_fixed512"), InpainterConfig(method = "aot", tileSize = 256)).use { inpainter ->
+            Inpainter(model("aot_1024"), InpainterConfig(method = "aot", tileSize = 256)).use { inpainter ->
                 val (cleaned, calls) = traceInpaint { inpainter.inpaint(page, listOf(clipped, covered), mask) }
                 try {
                     assertTrue("Missing spatial support must stay uncertain", clipped.onArt)
@@ -323,6 +333,295 @@ class FlatBackgroundInpaintTest {
         } finally {
             page.recycle()
             mask.recycle()
+        }
+    }
+
+    @Test
+    fun disjointObliqueRegionsKeepTheirOwnBoxfillColors() = runBlocking<Unit> {
+        val regions = listOf(diagonalRegion(150f, 180f, 28f), diagonalRegion(206f, 180f, 28f))
+        assertDiagonalBoxfillColors(regions, boundary = 356, halfInkWidth = 74f, halfInkHeight = 5f)
+    }
+
+    @Test
+    fun obliqueBoxfillRejectsNeighborSeedsAcrossBothPaletteBoundaries() = runBlocking<Unit> {
+        val regions = listOf(diagonalRegion(150f, 180f, 24f), diagonalRegion(174f, 180f, 24f))
+        for (boundary in listOf(324, 330)) {
+            assertDiagonalBoxfillColors(regions, boundary, halfInkWidth = 74f, halfInkHeight = 3f, inwardShift = 7f)
+        }
+    }
+
+    @Test
+    fun obliqueBoxfillDilationCannotWriteIntoNeighborCore() = runBlocking<Unit> {
+        val regions = listOf(diagonalRegion(112f, 128f, 24f), diagonalRegion(140f, 128f, 24f))
+        // The padded frames admit none of the other region's ink, but square dilation reaches it.
+        assertDiagonalBoxfillColors(regions, boundary = 252, halfInkWidth = 52f, halfInkHeight = 11.8f)
+    }
+
+    @Test
+    fun uprightBoxfillRejectsNeighborSeeds() = runBlocking<Unit> {
+        val regions = listOf(region(40f, 52f, 120f, 76f), region(40f, 84f, 120f, 108f))
+        assertBoxfillColors(
+            side = 160,
+            regions = regions,
+            onFirstPalette = { _, y -> y < 80 },
+            onInk = { x, y -> x in 48..111 && (y in 64..71 || y in 88..95) },
+        )
+    }
+
+    private fun diagonalRegion(center: Float, width: Float, height: Float): TextRegion {
+        val axis = 0.70710677f
+        return TextRegion(
+            listOf(TextLine(RotRect(center, center, axis, -axis, width, height).corners(), 1f)),
+            "h",
+            -45f,
+            center,
+            center,
+            width,
+            height,
+        )
+    }
+
+    private suspend fun assertDiagonalBoxfillColors(
+        regions: List<TextRegion>,
+        boundary: Int,
+        halfInkWidth: Float,
+        halfInkHeight: Float,
+        inwardShift: Float = 0f,
+    ) {
+        val axis = 0.70710677f
+        assertBoxfillColors(360, regions, onFirstPalette = { x, y -> x + y < boundary }) { x, y ->
+            val onLongAxis = kotlin.math.abs((x - y) * axis) < halfInkWidth
+            val offset = (x + y + 1 - 2 * regions[0].cx) * axis
+            val secondOffset = (x + y + 1 - 2 * regions[1].cx) * axis
+            onLongAxis && (
+                kotlin.math.abs(offset - inwardShift) < halfInkHeight ||
+                    kotlin.math.abs(secondOffset + inwardShift) < halfInkHeight
+                )
+        }
+    }
+
+    private suspend fun assertBoxfillColors(
+        side: Int,
+        regions: List<TextRegion>,
+        onFirstPalette: (Int, Int) -> Boolean,
+        onInk: (Int, Int) -> Boolean,
+    ) {
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        check(Process.is64Bit())
+        val yellow = Color.rgb(250, 232, 160)
+        val cyan = Color.rgb(168, 224, 248)
+        val background = IntArray(side * side) { if (onFirstPalette(it % side, it / side)) yellow else cyan }
+        val maskPixels = IntArray(background.size) {
+            if (onInk(it % side, it / side)) Color.WHITE else Color.BLACK
+        }
+        val source = IntArray(background.size) { if (maskPixels[it] == Color.WHITE) Color.BLACK else background[it] }
+        val page = Bitmap.createBitmap(source, side, side, Bitmap.Config.ARGB_8888)
+        val mask = Bitmap.createBitmap(maskPixels, side, side, Bitmap.Config.ARGB_8888)
+        try {
+            Inpainter(model("aot_1024"), InpainterConfig(method = "boxfill")).use { inpainter ->
+                for (order in listOf(regions, regions.asReversed())) {
+                    val cleaned = inpainter.inpaint(page, order, mask)
+                    try {
+                        assertArrayEquals("Region order ${order.map { it.x0 to it.y0 }}", background, cleaned.pixels())
+                    } finally {
+                        cleaned.recycle()
+                    }
+                }
+            }
+            assertArrayEquals(source, page.pixels())
+            assertArrayEquals(maskPixels, mask.pixels())
+        } finally {
+            mask.recycle()
+            page.recycle()
+        }
+    }
+
+    @Test
+    fun obliqueNeighborSurvivesRemovalAndRendering() = runBlocking<Unit> {
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        check(Process.is64Bit())
+        val side = 320
+        val axis = 0.70710677f
+        fun regionAt(center: Float) = TextRegion(
+            listOf(TextLine(RotRect(center, center, axis, -axis, 144f, 32f).corners(), 1f)),
+            "h",
+            -45f,
+            center,
+            center,
+            144f,
+            32f,
+        )
+        val translated = regionAt(118f).apply { translatedText = "번역" }
+        val neighbor = regionAt(152f).apply { preserveOriginal = true }
+        val regions = listOf(translated, neighbor)
+
+        fun inStrip(index: Int, center: Float, halfWidth: Float, halfHeight: Float): Boolean {
+            val x = index % side + 0.5f - center
+            val y = index / side + 0.5f - center
+            return kotlin.math.abs((x - y) * axis) < halfWidth && kotlin.math.abs((x + y) * axis) < halfHeight
+        }
+
+        val source = IntArray(side * side) { index ->
+            when {
+                inStrip(index, 118f, 58f, 5f) -> Color.BLACK
+                inStrip(index, 152f, 58f, 5f) -> Color.BLUE
+                else -> Color.WHITE
+            }
+        }
+        val maskPixels = IntArray(source.size) { if (source[it] == Color.WHITE) Color.BLACK else Color.WHITE }
+        val page = Bitmap.createBitmap(source, side, side, Bitmap.Config.ARGB_8888)
+        val mask = Bitmap.createBitmap(maskPixels, side, side, Bitmap.Config.ARGB_8888)
+        try {
+            Inpainter(model("aot_1024"), InpainterConfig(method = "boxfill")).use { inpainter ->
+                val cleaned = inpainter.inpaint(page, regions, mask)
+                try {
+                    val cleanedPixels = cleaned.pixels()
+                    assertTrue(source.indices.all { source[it] != Color.BLACK || cleanedPixels[it] == Color.WHITE })
+                    val rendered = Renderer.render(cleaned, regions, RenderConfig(fontSizeMin = 18, fontSizeMax = 18))
+                    try {
+                        val renderedPixels = rendered.pixels()
+                        assertTrue(
+                            source.indices.any {
+                                inStrip(it, 118f, 72f, 16f) && renderedPixels[it] != Color.WHITE
+                            },
+                        )
+                        assertTrue(
+                            source.indices.all {
+                                !inStrip(it, 152f, 72f, 16f) ||
+                                    (source[it] == cleanedPixels[it] && source[it] == renderedPixels[it])
+                            },
+                        )
+                    } finally {
+                        rendered.recycle()
+                    }
+                } finally {
+                    cleaned.recycle()
+                }
+            }
+            assertArrayEquals(source, page.pixels())
+            assertArrayEquals(maskPixels, mask.pixels())
+        } finally {
+            mask.recycle()
+            page.recycle()
+        }
+    }
+
+    @Test
+    fun overhangingExclamationAndBoxfillDilatedHaloAreErasedWhileProtectedCaptionSurvives() = runBlocking<Unit> {
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        check(Process.is64Bit())
+        Injekt.get<TranslationEngineService>().shutdown()
+        val side = 512
+        val page = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val mask = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLACK) }
+        val verticalLine = TextLine(
+            listOf(Pt(160f, 100f), Pt(200f, 100f), Pt(200f, 260f), Pt(160f, 260f)),
+            1f,
+        ).apply { direction = "v" }
+        val bubble = TextRegion(listOf(verticalLine), "v")
+        val caption = region(260f, 250f, 360f, 310f).apply { preserveOriginal = true }
+
+        val paint = Paint()
+        Canvas(page).apply {
+            paint.color = Color.BLACK
+            // Body strokes inside bbox + 16px allow (x in 144..216, y in 84..276).
+            drawRect(172f, 120f, 188f, 268f, paint)
+            // Stroke near left allow boundary so radius=12 dilation reaches x=138..143 (outside bbox ± pad).
+            drawRect(148f, 180f, 156f, 196f, paint)
+            // Overhanging '!' protruding 8px below y1 + pad (276): stem (274..281) + detached dot (283..286).
+            drawRect(177f, 274f, 183f, 281f, paint)
+            drawRect(177f, 283f, 183f, 287f, paint)
+            // Protected caption must remain bit-for-bit untouched.
+            paint.color = Color.BLUE
+            drawRect(270f, 260f, 350f, 300f, paint)
+        }
+        Canvas(mask).apply {
+            paint.color = Color.WHITE
+            drawRect(172f, 120f, 188f, 268f, paint)
+            drawRect(148f, 180f, 156f, 196f, paint)
+            drawRect(177f, 274f, 183f, 281f, paint)
+            drawRect(177f, 283f, 183f, 287f, paint)
+            drawRect(270f, 260f, 350f, 300f, paint)
+        }
+        val before = page.pixels()
+        try {
+            Inpainter(model("aot_1024"), InpainterConfig(method = "aot", maskDilate = 24f)).use { inpainter ->
+                val (cleaned, calls) = traceInpaint { inpainter.inpaint(page, listOf(bubble, caption), mask) }
+                try {
+                    assertEquals("Flat white bubble with overhanging '!' must stay on flat shortcut", 0, calls)
+                    assertFalse(bubble.onArt)
+                    val after = cleaned.pixels()
+                    for (y in 274 until 287) {
+                        for (x in 177 until 183) {
+                            assertEquals(
+                                "AOT flat shortcut missed overhang at ($x,$y)",
+                                Color.WHITE,
+                                after[y * side + x],
+                            )
+                        }
+                    }
+                    for (y in 250 until 310) {
+                        for (x in 260 until 360) {
+                            assertEquals(
+                                "Protected caption changed in AOT",
+                                before[y * side + x],
+                                after[y * side + x],
+                            )
+                        }
+                    }
+                } finally {
+                    cleaned.recycle()
+                }
+            }
+            val boxfillPage = page.copy(Bitmap.Config.ARGB_8888, true)
+            try {
+                // Gray halo at x=140..143 (outside bbox ± pad, inside bbox ± (pad + radius)).
+                paint.color = Color.DKGRAY
+                Canvas(boxfillPage).drawRect(140f, 180f, 144f, 196f, paint)
+                val boxfillBefore = boxfillPage.pixels()
+                Inpainter(null, InpainterConfig(method = "boxfill", maskDilate = 24f)).use { inpainter ->
+                    val cleaned = inpainter.inpaint(boxfillPage, listOf(bubble, caption), mask)
+                    try {
+                        val after = cleaned.pixels()
+                        for (y in 274 until 287) {
+                            for (x in 177 until 183) {
+                                assertEquals(
+                                    "Boxfill missed overhang at ($x,$y)",
+                                    Color.WHITE,
+                                    after[y * side + x],
+                                )
+                            }
+                        }
+                        for (y in 180 until 196) {
+                            for (x in 140 until 144) {
+                                assertEquals(
+                                    "Boxfill clipped dilated halo at ($x,$y)",
+                                    Color.WHITE,
+                                    after[y * side + x],
+                                )
+                            }
+                        }
+                        for (y in 250 until 310) {
+                            for (x in 260 until 360) {
+                                assertEquals(
+                                    "Protected caption changed in boxfill",
+                                    boxfillBefore[y * side + x],
+                                    after[y * side + x],
+                                )
+                            }
+                        }
+                    } finally {
+                        cleaned.recycle()
+                    }
+                }
+                assertArrayEquals(boxfillBefore, boxfillPage.pixels())
+            } finally {
+                boxfillPage.recycle()
+            }
+            assertArrayEquals(before, page.pixels())
+        } finally {
+            mask.recycle()
+            page.recycle()
         }
     }
 

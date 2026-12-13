@@ -2,7 +2,11 @@ package eu.kanade.tachiyomi.ui.manga
 
 import eu.kanade.presentation.manga.components.ChapterNightStatus
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.ui.translation.canRetryMangaGroup
+import eu.kanade.tachiyomi.ui.translation.canRetryQueueItem
+import eu.kanade.tachiyomi.ui.translation.hasRetryableFailedItems
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import tachiyomi.domain.chapter.model.Chapter
@@ -40,7 +44,18 @@ class ChapterListTranslationStateTest {
         kind: TranslationItem.Kind,
         done: Int = 0,
         total: Int = 0,
-    ) = TranslationItem(manga = manga, chapter = chapter(id), status = status, done = done, total = total, kind = kind)
+        failureCode: TranslationFailureCode? = null,
+        failureHttpCode: Int? = null,
+    ) = TranslationItem(
+        manga = manga,
+        chapter = chapter(id),
+        status = status,
+        done = done,
+        total = total,
+        kind = kind,
+        failureCode = failureCode,
+        failureHttpCode = failureHttpCode,
+    )
 
     private fun obs(
         queue: List<TranslationItem> = emptyList(),
@@ -131,5 +146,110 @@ class ChapterListTranslationStateTest {
         r.nightStatus shouldBe ChapterNightStatus.HIDDEN
         r.isTranslated shouldBe true
         r.hasNightPages shouldBe true
+    }
+
+    @Test
+    fun `coexisting TRANSLATE and RERENDER fold by priority TRANSLATING over ERROR over QUEUE in both orders`() {
+        val failedTranslate = queued(
+            id = 1L,
+            status = TranslationItem.Status.ERROR,
+            kind = TranslationItem.Kind.TRANSLATE,
+            failureCode = TranslationFailureCode.SERVER_HTTP,
+            failureHttpCode = 503,
+        )
+        val queuedRerender = queued(
+            id = 1L,
+            status = TranslationItem.Status.QUEUE,
+            kind = TranslationItem.Kind.RERENDER,
+        )
+        val runningRerender = queued(
+            id = 1L,
+            status = TranslationItem.Status.TRANSLATING,
+            kind = TranslationItem.Kind.RERENDER,
+            done = 3,
+            total = 6,
+        )
+        val queuedTranslate = queued(
+            id = 1L,
+            status = TranslationItem.Status.QUEUE,
+            kind = TranslationItem.Kind.TRANSLATE,
+        )
+
+        // ERROR > QUEUE in both orders, preserving failureCode and failureHttpCode of the winning entry.
+        for (queue in listOf(listOf(failedTranslate, queuedRerender), listOf(queuedRerender, failedTranslate))) {
+            val resolved = listOf(item(1L)).withTranslationState(obs(queue = queue)).single()
+            resolved.translationStatus shouldBe TranslationItem.Status.ERROR
+            resolved.translationFailureKind shouldBe TranslationItem.Kind.TRANSLATE
+            resolved.translationFailureCode shouldBe TranslationFailureCode.SERVER_HTTP
+            resolved.translationFailureHttpCode shouldBe 503
+        }
+
+        // TRANSLATING > ERROR in both orders, preserving progress and clearing error metadata.
+        for (queue in listOf(listOf(failedTranslate, runningRerender), listOf(runningRerender, failedTranslate))) {
+            val resolved = listOf(item(1L)).withTranslationState(obs(queue = queue)).single()
+            resolved.translationStatus shouldBe TranslationItem.Status.TRANSLATING
+            resolved.translationProgress shouldBe 50
+            resolved.translationFailureKind shouldBe null
+            resolved.translationFailureCode shouldBe null
+            resolved.translationFailureHttpCode shouldBe null
+        }
+
+        // TRANSLATING > QUEUE in both orders.
+        for (queue in listOf(listOf(queuedTranslate, runningRerender), listOf(runningRerender, queuedTranslate))) {
+            val resolved = listOf(item(1L)).withTranslationState(obs(queue = queue)).single()
+            resolved.translationStatus shouldBe TranslationItem.Status.TRANSLATING
+            resolved.translationProgress shouldBe 50
+        }
+    }
+
+    @Test
+    fun `TranslationQueueScreen retry actions are gated by active pool switches`() {
+        val translateErr = queued(1L, TranslationItem.Status.ERROR, TranslationItem.Kind.TRANSLATE)
+        val rerenderErr = queued(2L, TranslationItem.Status.ERROR, TranslationItem.Kind.RERENDER)
+        val nightErr = queued(3L, TranslationItem.Status.ERROR, TranslationItem.Kind.NIGHT)
+        val queuedTranslate = queued(4L, TranslationItem.Status.QUEUE, TranslationItem.Kind.TRANSLATE)
+
+        // Both switches off -> no dead retry buttons anywhere.
+        canRetryQueueItem(translateErr, masterEnabled = false, nightEnabled = false) shouldBe false
+        canRetryQueueItem(rerenderErr, masterEnabled = false, nightEnabled = false) shouldBe false
+        canRetryQueueItem(nightErr, masterEnabled = false, nightEnabled = false) shouldBe false
+        canRetryMangaGroup(night = false, errorCount = 2, masterEnabled = false, nightEnabled = false) shouldBe false
+        canRetryMangaGroup(night = true, errorCount = 1, masterEnabled = false, nightEnabled = false) shouldBe false
+        hasRetryableFailedItems(
+            listOf(translateErr, rerenderErr, nightErr),
+            masterEnabled = false,
+            nightEnabled = false,
+        ) shouldBe false
+
+        // Master off, night on -> only night retries enabled.
+        canRetryQueueItem(translateErr, masterEnabled = false, nightEnabled = true) shouldBe false
+        canRetryQueueItem(rerenderErr, masterEnabled = false, nightEnabled = true) shouldBe false
+        canRetryQueueItem(nightErr, masterEnabled = false, nightEnabled = true) shouldBe true
+        canRetryMangaGroup(night = false, errorCount = 2, masterEnabled = false, nightEnabled = true) shouldBe false
+        canRetryMangaGroup(night = true, errorCount = 1, masterEnabled = false, nightEnabled = true) shouldBe true
+        hasRetryableFailedItems(
+            listOf(translateErr, rerenderErr),
+            masterEnabled = false,
+            nightEnabled = true,
+        ) shouldBe false
+        hasRetryableFailedItems(
+            listOf(translateErr, nightErr),
+            masterEnabled = false,
+            nightEnabled = true,
+        ) shouldBe true
+
+        // Master on, night off -> only translate/rerender retries enabled; QUEUE item is never retryable.
+        canRetryQueueItem(translateErr, masterEnabled = true, nightEnabled = false) shouldBe true
+        canRetryQueueItem(rerenderErr, masterEnabled = true, nightEnabled = false) shouldBe true
+        canRetryQueueItem(nightErr, masterEnabled = true, nightEnabled = false) shouldBe false
+        canRetryQueueItem(queuedTranslate, masterEnabled = true, nightEnabled = false) shouldBe false
+        canRetryMangaGroup(night = false, errorCount = 1, masterEnabled = true, nightEnabled = false) shouldBe true
+        canRetryMangaGroup(night = true, errorCount = 1, masterEnabled = true, nightEnabled = false) shouldBe false
+        hasRetryableFailedItems(listOf(nightErr), masterEnabled = true, nightEnabled = false) shouldBe false
+        hasRetryableFailedItems(
+            listOf(translateErr, nightErr),
+            masterEnabled = true,
+            nightEnabled = false,
+        ) shouldBe true
     }
 }

@@ -30,7 +30,8 @@ class HitomiSearchSuggestionsTest {
     fun `noncontrol editor whitespace in remote names becomes one canonical tag`() {
         for (separator in listOf(' ', '\u00A0', '\u2007', '\u202F', '\u3000')) {
             separator.isWhitespace() shouldBe true
-            HitomiSuggestionProtocol.parse("""[["Neutral${separator}${separator}Name",1,"artist"]]""") shouldBe
+            val paddedName = "${separator}Neutral${separator}${separator}Name$separator"
+            HitomiSuggestionProtocol.parse("""[["$paddedName",1,"artist"]]""") shouldBe
                 listOf(HitomiSearchSuggestion("artist:neutral_name", "artist:Neutral${separator}${separator}Name", 1))
         }
     }
@@ -50,6 +51,8 @@ class HitomiSearchSuggestionsTest {
             HitomiSuggestionProtocol.url("artist:neutral${control}name") shouldBe null
             val escaped = "\\u${code.toString(16).padStart(4, '0')}"
             HitomiSuggestionProtocol.parse("""[["neutral${escaped}name",1,"artist"]]""") shouldBe emptyList()
+            HitomiSuggestionProtocol.parse("""[["${escaped}name",1,"artist"],["name$escaped",1,"artist"]]""") shouldBe
+                emptyList()
         }
     }
 

@@ -26,6 +26,7 @@ import app.cash.sqldelight.db.SqlDriver
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
 import eu.kanade.tachiyomi.data.translation.CompletionManifestCodec
 import eu.kanade.tachiyomi.data.translation.PageMaterials
 import eu.kanade.tachiyomi.data.translation.PageTranslator
@@ -58,6 +59,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -318,7 +320,15 @@ class ReRenderRollbackUiTest {
                     File(chapterDirectory, "002.png").readBytes(),
                 )
                 val afterFiles = fileHashes(chapterDirectory)
-                assertEquals(beforeFiles.keys, afterFiles.keys)
+                val revisionPath = ".yakuyomi/${NightSourceRevision.fileName(PAGE)}"
+                assertFalse(revisionPath in beforeFiles)
+                assertEquals(beforeFiles.keys + revisionPath, afterFiles.keys)
+                val revisionBytes = File(chapterDirectory, revisionPath).readBytes()
+                val revision = NightSourceRevision.decode(revisionBytes)
+                assertArrayEquals(revisionBytes, NightSourceRevision.encode(revision))
+                assertTrue("Restored source must have a committed Night revision", revision.committed)
+                assertEquals(NightSourceRevision.Kind.SOURCE, revision.kind)
+                assertNull(revision.capturedEpoch)
                 beforeFiles.filterKeys { it != PAGE }.forEach { (name, hash) ->
                     assertEquals("Unrelated completion/material bytes changed: $name", hash, afterFiles[name])
                 }

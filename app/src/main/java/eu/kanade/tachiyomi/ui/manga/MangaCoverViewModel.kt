@@ -9,16 +9,22 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import coil3.asDrawable
 import coil3.imageLoader
+import coil3.request.ErrorResult
 import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.request.allowHardware
 import coil3.size.Size
+import dev.icerock.moko.resources.StringResource
 import eu.kanade.domain.manga.interactor.UpdateManga
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.saver.Image
 import eu.kanade.tachiyomi.data.saver.ImageSaver
 import eu.kanade.tachiyomi.data.saver.Location
+import eu.kanade.tachiyomi.util.canEditCover
 import eu.kanade.tachiyomi.util.editCover
 import eu.kanade.tachiyomi.util.system.getBitmapOrNull
 import eu.kanade.tachiyomi.util.system.toShareIntent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import logcat.LogPriority
@@ -71,6 +77,8 @@ class MangaCoverViewModel(
                     context.stringResource(MR.strings.cover_saved),
                     withDismissAction = true,
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 logcat(LogPriority.ERROR, e)
                 snackbarHostState.showSnackbar(
@@ -84,10 +92,12 @@ class MangaCoverViewModel(
     fun shareCover(context: Context) {
         viewModelScope.launch {
             try {
-                val uri = saveCoverInternal(context, temp = true) ?: return@launch
+                val uri = saveCoverInternal(context, temp = true)
                 withUIContext {
                     context.startActivity(uri.toShareIntent(context))
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
                 logcat(LogPriority.ERROR, e)
                 snackbarHostState.showSnackbar(
@@ -104,18 +114,22 @@ class MangaCoverViewModel(
      * @param context The context for building and executing the ImageRequest
      * @return the uri to saved file
      */
-    private suspend fun saveCoverInternal(context: Context, temp: Boolean): Uri? {
-        val manga = state.value ?: return null
+    private suspend fun saveCoverInternal(context: Context, temp: Boolean): Uri {
+        val manga = checkNotNull(state.value) { "Cover is not loaded" }
         val req = ImageRequest.Builder(context)
             .data(manga)
             .size(Size.ORIGINAL)
+            .allowHardware(false)
             .build()
 
         return withIOContext {
-            val result = context.imageLoader.execute(req).image?.asDrawable(context.resources)
+            val image = when (val result = context.imageLoader.execute(req)) {
+                is SuccessResult -> result.image
+                is ErrorResult -> throw result.throwable
+            }
 
             // TODO: Handle animated cover
-            val bitmap = result?.getBitmapOrNull() ?: return@withIOContext null
+            val bitmap = checkNotNull(image.asDrawable(context.resources).getBitmapOrNull()) { "Cover has no bitmap" }
             imageSaver.save(
                 Image.Cover(
                     bitmap = bitmap,
@@ -126,22 +140,35 @@ class MangaCoverViewModel(
         }
     }
 
+    fun requestCoverEdit(context: Context, onAllowed: (Manga) -> Unit) {
+        val manga = state.value ?: return
+        if (manga.canEditCover) {
+            onAllowed(manga)
+        } else {
+            showCoverMessage(context, MR.strings.notification_first_add_to_library)
+        }
+    }
+
     /**
      * Update cover with local file.
      *
      * @param context Context.
      * @param data uri of the cover resource.
      */
-    fun editCover(context: Context, data: Uri) {
-        val manga = state.value ?: return
+    fun editCover(context: Context, data: Uri) = requestCoverEdit(context) { manga ->
         viewModelScope.launchIO {
-            context.contentResolver.openInputStream(data)?.use {
-                try {
-                    manga.editCover(Injekt.get(), it, updateManga, coverCache)
-                    notifyCoverUpdated(context)
-                } catch (e: Exception) {
-                    notifyFailedCoverUpdate(context, e)
-                }
+            try {
+                manga.editCover(
+                    Injekt.get(),
+                    checkNotNull(context.contentResolver.openInputStream(data)) { "Cannot open selected cover" },
+                    updateManga,
+                    coverCache,
+                )
+                showCoverMessage(context, MR.strings.cover_updated)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                notifyFailedCoverUpdate(context, e)
             }
         }
     }
@@ -152,29 +179,24 @@ class MangaCoverViewModel(
             try {
                 coverCache.deleteCustomCover(mangaId)
                 updateManga.awaitUpdateCoverLastModified(mangaId)
-                notifyCoverUpdated(context)
+                showCoverMessage(context, MR.strings.cover_updated)
             } catch (e: Exception) {
                 notifyFailedCoverUpdate(context, e)
             }
         }
     }
 
-    private fun notifyCoverUpdated(context: Context) {
+    private fun showCoverMessage(context: Context, message: StringResource) {
         viewModelScope.launch {
             snackbarHostState.showSnackbar(
-                context.stringResource(MR.strings.cover_updated),
+                context.stringResource(message),
                 withDismissAction = true,
             )
         }
     }
 
     private fun notifyFailedCoverUpdate(context: Context, e: Throwable) {
-        viewModelScope.launch {
-            snackbarHostState.showSnackbar(
-                context.stringResource(MR.strings.notification_cover_update_failed),
-                withDismissAction = true,
-            )
-            logcat(LogPriority.ERROR, e)
-        }
+        logcat(LogPriority.ERROR, e)
+        showCoverMessage(context, MR.strings.notification_cover_update_failed)
     }
 }

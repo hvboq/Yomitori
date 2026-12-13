@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.BuildConfig
+import eu.kanade.tachiyomi.crash.TraceLog
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.util.storage.getUriCompat
@@ -18,6 +19,7 @@ import tachiyomi.core.common.util.lang.withNonCancellableContext
 import tachiyomi.core.common.util.lang.withUIContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.FileOutputStream
 import kotlin.time.Clock
 
 class CrashLogUtil(
@@ -33,10 +35,33 @@ class CrashLogUtil(
 
             file.appendText(getDebugInfo() + "\n\n")
             getExtensionsInfo()?.let { file.appendText("$it\n\n") }
-            exception?.let { file.appendText("$it\n\n") }
+            exception?.let { file.appendText("${TraceLog.redactSecrets(it.stackTraceToString())}\n\n") }
 
             val logPriority = if (networkPreferences.verboseLogging.get()) "V" else "E"
-            Runtime.getRuntime().exec("logcat *:$logPriority -d -v year -v zone -f ${file.absolutePath}").waitFor()
+            val process = ProcessBuilder(
+                "logcat",
+                "-d",
+                "-v",
+                "year",
+                "-v",
+                "zone",
+                "*:$logPriority",
+            )
+                .redirectErrorStream(true)
+                .start()
+            try {
+                process.inputStream.bufferedReader().use { reader ->
+                    FileOutputStream(file, true).bufferedWriter().use { writer ->
+                        reader.forEachLine { line ->
+                            writer.write(TraceLog.redactSecrets(line))
+                            writer.write("\n")
+                        }
+                    }
+                }
+                process.waitFor()
+            } finally {
+                process.destroy()
+            }
 
             val uri = file.getUriCompat(context)
             context.startActivity(uri.toShareIntent(context, "text/plain"))

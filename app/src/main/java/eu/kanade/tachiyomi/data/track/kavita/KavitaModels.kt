@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.track.kavita
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import kotlinx.serialization.Serializable
+import okhttp3.HttpUrl
 
 @Serializable
 data class SeriesDto(
@@ -70,9 +71,23 @@ class OAuth(
     ),
 ) {
     fun getToken(apiUrl: String): String? {
+        val canonicalTarget = KavitaApi.canonicalKavitaApiBase(apiUrl) ?: return null
         for (authentication in authentications) {
-            if (authentication.apiUrl == apiUrl) {
-                return authentication.jwtToken
+            if (KavitaApi.canonicalKavitaApiBase(authentication.apiUrl) == canonicalTarget) {
+                authentication.jwtToken.takeIf { it.isNotBlank() }?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun getTokenForRequestUrl(requestUrl: HttpUrl): String? {
+        val canonicalRequestBase = KavitaApi.canonicalKavitaApiBase(
+            rawUrl = requestUrl.toString(),
+            requireApiSegment = true,
+        ) ?: return null
+        for (authentication in authentications) {
+            if (KavitaApi.canonicalKavitaApiBase(authentication.apiUrl) == canonicalRequestBase) {
+                authentication.jwtToken.takeIf { it.isNotBlank() }?.let { return it }
             }
         }
         return null

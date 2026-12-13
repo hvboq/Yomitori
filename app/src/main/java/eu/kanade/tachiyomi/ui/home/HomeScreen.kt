@@ -189,7 +189,7 @@ object HomeScreen : Screen() {
     }
 
     @Composable
-    private fun RowScope.NavigationBarItem(tab: eu.kanade.presentation.util.Tab, compact: Boolean = false) {
+    internal fun RowScope.NavigationBarItem(tab: eu.kanade.presentation.util.Tab, compact: Boolean = false) {
         val tabNavigator = LocalTabNavigator.current
         val navigator = LocalNavigator.currentOrThrow
         val scope = rememberCoroutineScope()

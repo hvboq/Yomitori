@@ -9,6 +9,8 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import eu.kanade.tachiyomi.network.AndroidCookieJar
+import eu.kanade.tachiyomi.network.WebViewNavigationDecision
+import eu.kanade.tachiyomi.network.WebViewRequestPolicy
 import eu.kanade.tachiyomi.util.system.isOutdated
 import eu.kanade.tachiyomi.util.system.toast
 import okhttp3.Cookie
@@ -20,7 +22,9 @@ import org.jsoup.Jsoup
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CloudflareInterceptor(
     private val context: Context,
@@ -32,7 +36,7 @@ class CloudflareInterceptor(
 
     override fun shouldIntercept(response: Response): Boolean {
         // Check if Cloudflare anti-bot is on
-        return if (response.code in ERROR_CODES && response.header("Server") in SERVER_CHECK) {
+        return if (response.code in ERROR_CODES && response.header("Server")?.lowercase(Locale.US) in SERVER_CHECK) {
             val document = Jsoup.parse(
                 response.peekBody(MAX_CHALLENGE_BODY_BYTES).string(),
                 response.request.url.toString(),
@@ -78,74 +82,129 @@ class CloudflareInterceptor(
         var webview: WebView? = null
 
         var challengeFound = false
-        var cloudflareBypassed = false
-        var isWebViewOutdated = false
+        val cloudflareBypassed = AtomicBoolean(false)
+        val finished = AtomicBoolean(false)
+        var interrupted = false
 
         val origRequestUrl = originalRequest.url.toString()
-        val headers = parseHeaders(originalRequest.headers)
+        val trustedOrigin = WebViewRequestPolicy.parseWebOrigin(origRequestUrl)
+        val headers = if (trustedOrigin != null) parseHeaders(originalRequest.headers) else emptyMap()
 
         executor.execute {
-            webview = createWebView(originalRequest)
+            if (finished.get()) {
+                latch.countDown()
+                return@execute
+            }
+            try {
+                val created = createWebView(originalRequest)
+                webview = created
 
-            webview.webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView, url: String) {
-                    fun isCloudFlareBypassed(): Boolean {
-                        return cookieManager.get(origRequestUrl.toHttpUrl())
-                            .firstOrNull { it.name == "cf_clearance" }
-                            .let { it != null && it != oldCookie }
+                created.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): Boolean {
+                        return when (
+                            val decision = WebViewRequestPolicy.decideNavigation(
+                                rawUrl = request?.url?.toString(),
+                                currentUrl = view?.url,
+                                method = request?.method,
+                                isForMainFrame = request?.isForMainFrame == true,
+                                isRedirect = request?.isRedirect == true,
+                                isPopup = false,
+                                trustedOrigin = trustedOrigin,
+                                sameOriginHeaders = emptyMap(),
+                                reapplySameOriginHeaders = false,
+                            )
+                        ) {
+                            WebViewNavigationDecision.AllowDefault -> false
+                            WebViewNavigationDecision.Block -> true
+                            is WebViewNavigationDecision.LoadUrl -> {
+                                view?.loadUrl(decision.url, decision.headers)
+                                true
+                            }
+                        }
                     }
 
-                    if (isCloudFlareBypassed()) {
-                        cloudflareBypassed = true
-                        latch.countDown()
-                    }
+                    override fun onPageFinished(view: WebView, url: String) {
+                        fun isCloudFlareBypassed(): Boolean {
+                            return cookieManager.get(origRequestUrl.toHttpUrl())
+                                .firstOrNull { it.name == "cf_clearance" }
+                                .let { it != null && it != oldCookie }
+                        }
 
-                    if (url == origRequestUrl && !challengeFound) {
-                        // The first request didn't return the challenge, abort.
-                        latch.countDown()
-                    }
-                }
+                        if (isCloudFlareBypassed()) {
+                            cloudflareBypassed.set(true)
+                            latch.countDown()
+                        }
 
-                override fun onReceivedHttpError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    errorResponse: WebResourceResponse?,
-                ) {
-                    if (request?.isForMainFrame == true) {
-                        if (errorResponse?.statusCode in ERROR_CODES) {
-                            // Found the Cloudflare challenge page.
-                            challengeFound = true
-                        } else {
-                            // Unlock thread, the challenge wasn't found.
+                        if (url == origRequestUrl && !challengeFound) {
+                            // The first request didn't return the challenge, abort.
                             latch.countDown()
                         }
                     }
-                }
-            }
 
-            webview.loadUrl(origRequestUrl, headers)
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?,
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            if (errorResponse?.statusCode in ERROR_CODES) {
+                                // Found the Cloudflare challenge page.
+                                challengeFound = true
+                            } else {
+                                // Unlock thread, the challenge wasn't found.
+                                latch.countDown()
+                            }
+                        }
+                    }
+                }
+
+                created.loadUrl(origRequestUrl, headers)
+            } catch (_: Throwable) {
+                webview?.run {
+                    runCatching {
+                        stopLoading()
+                        destroy()
+                    }
+                }
+                webview = null
+                latch.countDown()
+            }
         }
 
-        latch.awaitFor30Seconds()
+        try {
+            latch.awaitFor30Seconds()
+        } catch (e: InterruptedException) {
+            interrupted = true
+            Thread.currentThread().interrupt()
+            throw e
+        } finally {
+            finished.set(true)
+            val wasInterrupted = interrupted
+            executor.execute {
+                val bypassed = cloudflareBypassed.get()
+                val outdated = if (!bypassed && !wasInterrupted) {
+                    runCatching { webview?.isOutdated() == true }.getOrDefault(false)
+                } else {
+                    false
+                }
 
-        executor.execute {
-            if (!cloudflareBypassed) {
-                isWebViewOutdated = webview?.isOutdated() == true
-            }
+                webview?.run {
+                    stopLoading()
+                    destroy()
+                }
+                webview = null
 
-            webview?.run {
-                stopLoading()
-                destroy()
+                if (!bypassed && !wasInterrupted && outdated) {
+                    context.toast(MR.strings.information_webview_outdated, Toast.LENGTH_LONG)
+                }
             }
         }
 
         // Throw exception if we failed to bypass Cloudflare
-        if (!cloudflareBypassed) {
-            // Prompt user to update WebView if it seems too outdated
-            if (isWebViewOutdated) {
-                context.toast(MR.strings.information_webview_outdated, Toast.LENGTH_LONG)
-            }
-
+        if (!cloudflareBypassed.get()) {
             throw CloudflareBypassException()
         }
     }

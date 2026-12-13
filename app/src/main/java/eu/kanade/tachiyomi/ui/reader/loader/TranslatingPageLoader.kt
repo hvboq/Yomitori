@@ -9,16 +9,18 @@ import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.ui.reader.model.InsertPage
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.util.storage.findChildFileByUri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import logcat.LogPriority
+import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.manga.model.Manga
 import uy.kohesive.injekt.Injekt
@@ -74,6 +76,8 @@ internal class TranslatingPageLoader(
     override val nightStreams: NightPageStreams?
         get() = (delegate as? NightPageSource)?.nightStreams
 
+    internal val delegateLoader: PageLoader get() = delegate
+
     // PageTranslator 未在 DI 註冊（全 codebase 都直接 new、見 ReaderViewModel）→ 比照以 Application context 自建，避免 Injekt 取不到。
     // Displayable partial output is independent of completed manifest state; inference stays in the queue.
     private val pageTranslator = PageTranslator(Injekt.get<Application>())
@@ -92,9 +96,16 @@ internal class TranslatingPageLoader(
     @Volatile
     private var resolved = false
 
-    /** 是否已把整章排入佇列 + 啟動佇列觀察者（只做一次）。在 [this] 鎖下寫、@Volatile 供無鎖快檢。 */
+    /** 是否已把整章排入佇列（只做一次）。在 [this] 鎖下寫、@Volatile 供無鎖快檢。 */
     @Volatile
     private var enqueued = false
+
+    /** 是否已啟動佇列完成事件觀察者（獨立於 [enqueued]，讓手動重試／佇列續傳也能收到完成事件）。 */
+    @Volatile
+    private var observerStarted = false
+
+    @Volatile
+    private var observerJob: Job? = null
 
     /**
      * 仍在顯示下載原檔、等佇列翻好換譯圖的頁（`page.index → ReaderPage`）。
@@ -124,7 +135,7 @@ internal class TranslatingPageLoader(
             if (resolved) return
             resolved = true
             val dbChapter = chapter.chapter
-            val dir = downloadProvider.findChapterDir(
+            val dir = downloadProvider.findReadableDownloadedChapterDir(
                 dbChapter.name,
                 dbChapter.scanlator,
                 dbChapter.url,
@@ -142,8 +153,9 @@ internal class TranslatingPageLoader(
 
     /** Resolve the exact page supplied by the download loader, never a separately filtered index. */
     private fun pageFile(page: ReaderPage): UniFile? {
-        val uri = page.uri ?: return null
-        return chapterDir?.listFiles()?.firstOrNull { it.isFile && it.uri == uri }
+        val target = page.sourcePage
+        val uri = target.uri ?: return null
+        return chapterDir?.findChildFileByUri(uri)
     }
 
     /**
@@ -161,35 +173,75 @@ internal class TranslatingPageLoader(
      *
      * toDomainChapter null（無 id）時排不了——理論上有 id，保險起見只記 log、跳過排入（仍顯示原圖）。
      */
-    fun onActivated() = enqueueTranslation(explicitRetry = false)
+    fun onActivated() = enqueueTranslation()
 
-    /** A user retry may resume a cancelled/failed chapter without recreating its reader loader. */
-    fun restartTranslation() = enqueueTranslation(explicitRetry = true)
+    /**
+     * Off-main, lock-free eligibility check for an explicit retry. Must be called outside
+     * `synchronized(this)` and outside any outer monitor lock so SAF/ZIP I/O never blocks UI.
+     */
+    internal suspend fun isAlreadyTranslatedForRestart(): Boolean {
+        if (isRecycled) return true
+        ensureObserverStarted()
+        val domainChapter = chapter.chapter.toDomainChapter() ?: return true
+        if (hasActiveQueueEntry(domainChapter.id)) return true
+        return withIOContext {
+            translationManager.isTranslated(manga, domainChapter)
+        }
+    }
 
-    private fun enqueueTranslation(explicitRetry: Boolean) {
-        if (isRecycled || (enqueued && !explicitRetry)) return
+    /**
+     * Enqueues a previously stopped/failed chapter after [isAlreadyTranslatedForRestart] returned
+     * `false`. Performs strictly in-memory checks under `synchronized(this)` (zero disk I/O).
+     */
+    internal fun enqueueRestartLocked() {
+        if (isRecycled) return
+        ensureObserverStarted()
         synchronized(this) {
-            if (isRecycled || (enqueued && !explicitRetry)) return
+            if (isRecycled) return
             val domainChapter = chapter.chapter.toDomainChapter()
             if (domainChapter == null) {
                 logcat(LogPriority.WARN) { "即時翻：章無 id、無法排入佇列（維持顯示原圖）" }
                 return
             }
-            if (explicitRetry) {
-                // Repeated taps must not reorder or duplicate active work. ERROR and removed
-                // (cancelled) entries can resume; completed chapters require no new work.
-                if (translationManager.queueState.value.any {
-                        it.chapter.id == domainChapter.id && it.kind != TranslationItem.Kind.NIGHT &&
-                            it.status != TranslationItem.Status.ERROR
-                    } || translationManager.isTranslated(manga, domainChapter)
-                ) {
-                    return
-                }
-            }
+            if (hasActiveQueueEntry(domainChapter.id)) return
             if (!enqueued) {
                 enqueued = true
-                startQueueObserver()
             }
+            translationManager.translate(
+                manga,
+                listOf(domainChapter),
+                atFront = true,
+                method = translationManager.liveInpaintMethod(),
+            )
+        }
+    }
+
+    /** A user retry may resume a cancelled/failed chapter without recreating its reader loader. */
+    suspend fun restartTranslation() {
+        if (isAlreadyTranslatedForRestart()) return
+        enqueueRestartLocked()
+    }
+
+    private fun hasActiveQueueEntry(chapterId: Long): Boolean =
+        translationManager.queueState.value.any {
+            it.chapter.id == chapterId && it.kind != TranslationItem.Kind.NIGHT &&
+                it.status != TranslationItem.Status.ERROR
+        }
+
+    private fun ensureObserverStarted() = startQueueObserver()
+
+    private fun enqueueTranslation() {
+        if (isRecycled) return
+        ensureObserverStarted()
+        if (enqueued) return
+        synchronized(this) {
+            if (isRecycled || enqueued) return
+            val domainChapter = chapter.chapter.toDomainChapter()
+            if (domainChapter == null) {
+                logcat(LogPriority.WARN) { "即時翻：章無 id、無法排入佇列（維持顯示原圖）" }
+                return
+            }
+            enqueued = true
             // 整章排入受管理佇列（背景翻、可暫停/取消/重試、清單顯示翻譯中）。atFront＝true：正在讀的章插隊到最前。
             // 即時翻用即時去字法（預設 AI 去字），與下載/手動翻的去字法分開＝弱機可單獨改回 boxfill 求低延遲。
             translationManager.translate(
@@ -202,7 +254,7 @@ internal class TranslatingPageLoader(
     }
 
     /**
-     * 啟動「每頁翻好就換譯圖」的觀察者（由 [onActivated] 啟動、只一次）。
+     * 啟動「每頁翻好就換譯圖」的觀察者（由 [ensureObserverStarted] 啟動、只一次）。
      *
      * 用 [TranslationManager.donePageEvents]（SharedFlow：佇列每翻好一頁推一筆 (章 id, 頁名)，有緩衝、不 conflate）：
      * 收到本章某頁完成 → 找 [tracked] 裡該頁 → [swapToFile]（呼叫 [ReaderPage.reload] 叫 holder 重 decode 譯圖）。
@@ -213,22 +265,38 @@ internal class TranslatingPageLoader(
      * manifest 檢查會補上（已翻→直接換）。故 push + 綁定即時檢查涵蓋所有情況。
      */
     private fun startQueueObserver() {
-        scope.launch {
-            translationManager.donePageEvents.collect { (chapterId, name) ->
-                if (chapterId != chapter.chapter.id) return@collect
-                if (chapterDir == null) return@collect
-                val page = synchronized(tracked) {
-                    val hit = tracked.entries.firstOrNull { (_, p) -> pageFile(p)?.name == name }
-                    hit?.value
-                }
-                page?.let {
-                    // Partial output can be followed by another partial or the final generation.
-                    // Keep observing it until completion, otherwise the final event is lost.
-                    val dir = chapterDir
-                    if (dir != null && pageTranslator.isPageTranslated(dir, name)) {
-                        synchronized(tracked) { if (tracked[it.index] === it) tracked.remove(it.index) }
+        if (observerStarted || isRecycled) return
+        synchronized(this) {
+            if (observerStarted || isRecycled) return
+            observerStarted = true
+            observerJob = scope.launch {
+                translationManager.donePageEvents.collect { (chapterId, name) ->
+                    if (isRecycled) return@collect
+                    if (chapterId != chapter.chapter.id) return@collect
+                    val dir = chapterDir ?: run {
+                        ensureResolved()
+                        chapterDir
+                    } ?: return@collect
+                    val fileUri = try {
+                        dir.findFile(name)?.uri
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@collect
+                    val page = synchronized(tracked) {
+                        tracked.values.firstOrNull { it.uri == fileUri }
                     }
-                    swapToFile(it)
+                    page?.let {
+                        // Partial output can be followed by another partial or the final generation.
+                        // Keep observing it until completion, otherwise the final event is lost.
+                        val complete = pageTranslator.isPageTranslated(dir, name)
+                        if (isRecycled) return@collect
+                        if (complete) {
+                            synchronized(tracked) { if (tracked[it.index] === it) tracked.remove(it.index) }
+                        }
+                        swapToFile(it)
+                    }
                 }
             }
         }
@@ -246,15 +314,19 @@ internal class TranslatingPageLoader(
      */
     override suspend fun loadPage(page: ReaderPage) {
         if (isRecycled) return
+        val target = page.sourcePage
 
         scope.launch {
             // 讓被包 loader 完成其前置（CBZ：把該頁從封存解出來、確保 stream 可讀；目錄頁＝no-op）。狀態不動。
             try {
-                delegate.loadPage(page)
-            } catch (e: Throwable) {
+                delegate.loadPage(target)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 logcat(LogPriority.WARN, e) { "delegate.loadPage 失敗，維持顯示原圖" }
             }
-            handleDownloadedPage(page)
+            if (isRecycled) return@launch
+            handleDownloadedPage(target)
         }
     }
 
@@ -262,9 +334,12 @@ internal class TranslatingPageLoader(
      * 逐頁處理：解析章目錄 → manifest 命中換譯圖、否則登記等佇列。**不**在此排入翻譯（見 [onActivated]）。
      */
     private suspend fun handleDownloadedPage(page: ReaderPage) {
+        if (isRecycled) return
+        ensureObserverStarted()
+        val target = page.sourcePage
         ensureResolved()
         val dir = chapterDir
-        val pageFile = pageFile(page)
+        val pageFile = pageFile(target)
         if (dir == null || pageFile == null) {
             // 解析不到章目錄/該頁檔（CBZ 即時翻 / 外部改動）→ 原圖已在畫面、不插手（不換頁）。
             return
@@ -272,15 +347,16 @@ internal class TranslatingPageLoader(
         // **先登記、再查 manifest**（順序很重要，修「有時某頁沒換成譯圖」的競態）：
         // 若先查(miss)再登記，佇列可能在「查完、還沒登記」的空檔把這頁翻好並 emit，觀察者那輪見 tracked 沒這頁就略過；
         // 之後若沒有新 emission（尤其正在看的頁 / 章末頁），這頁就一直停在原圖。登記在先 → 之後任何 emission 都看得到它。
-        synchronized(tracked) { tracked[page.index] = page }
+        synchronized(tracked) { tracked[target.index] = target }
         // 登記後立即查一次：涵蓋「登記前就已翻好」（page-level resume / 重繪後 / 佇列搶先翻好）與「登記瞬間剛翻好」。
         // 命中就原子地從 tracked 取出再換（與觀察者互斥、同頁不重複換）。
-        if (pageTranslator.hasDisplayableTranslation(dir, pageFile.name.orEmpty())) {
-            val complete = pageTranslator.isPageTranslated(dir, pageFile.name.orEmpty())
+        val state = pageTranslator.pageDisplayState(dir, pageFile.name.orEmpty())
+        if (state.displayable) {
+            if (isRecycled) return
             val hit = synchronized(tracked) {
-                if (complete) tracked.remove(page.index) else tracked[page.index]
+                if (state.complete) tracked.remove(target.index) else tracked[target.index]
             }
-            if (hit != null) swapToFile(page)
+            if (hit != null) swapToFile(target)
         }
     }
 
@@ -294,7 +370,9 @@ internal class TranslatingPageLoader(
      */
     private fun swapToFile(page: ReaderPage) {
         if (isRecycled) return
-        ((page as? InsertPage)?.parent ?: page).reload()
+        val target = page.sourcePage
+        target.clearOriginalPreview()
+        target.reload()
     }
 
     /**
@@ -306,18 +384,25 @@ internal class TranslatingPageLoader(
      */
     override fun retryPage(page: ReaderPage) {
         if (isRecycled) return
+        ensureObserverStarted()
+        val target = page.sourcePage
         // Restore the delegate's loading state after a manual page operation. A reload counter
         // alone cannot display a page left in Queue; preserve Error if the delegate reports it.
         delegate.retryPage(page)
-        page.reload()
-        ensureResolved()
+        target.reload()
         // 先登記再查（與 [handleDownloadedPage] 同：避免查→翻好→登記的競態漏換頁）。
-        synchronized(tracked) { tracked[page.index] = page }
-        val dir = chapterDir
-        val pageFile = pageFile(page)
-        if (dir != null && pageFile != null && pageTranslator.isPageTranslated(dir, pageFile.name.orEmpty())) {
-            // The current file was already reloaded above; completed pages need no pending observer.
-            synchronized(tracked) { tracked.remove(page.index) }
+        synchronized(tracked) { tracked[target.index] = target }
+        scope.launch {
+            ensureResolved()
+            val dir = chapterDir ?: return@launch
+            val pageFile = pageFile(target) ?: return@launch
+            if (pageTranslator.isPageTranslated(dir, pageFile.name.orEmpty())) {
+                if (isRecycled) return@launch
+                // The current file was already reloaded above; completed pages need no pending observer.
+                synchronized(tracked) {
+                    if (tracked[target.index] === target) tracked.remove(target.index)
+                }
+            }
         }
     }
 
@@ -332,16 +417,33 @@ internal class TranslatingPageLoader(
      */
     fun refreshSelected(page: ReaderPage) {
         if (isRecycled) return
-        if (synchronized(selectedSwapped) { page.index in selectedSwapped }) return
-        ensureResolved()
-        val dir = chapterDir ?: return
-        val pageFile = pageFile(page) ?: return
-        if (pageTranslator.hasDisplayableTranslation(dir, pageFile.name.orEmpty())) {
-            if (pageTranslator.isPageTranslated(dir, pageFile.name.orEmpty())) {
-                synchronized(tracked) { tracked.remove(page.index) }
-                synchronized(selectedSwapped) { selectedSwapped.add(page.index) }
+        ensureObserverStarted()
+        val target = page.sourcePage
+        if (synchronized(selectedSwapped) { target.index in selectedSwapped }) return
+        scope.launch {
+            ensureResolved()
+            val dir = chapterDir ?: return@launch
+            val pageFile = pageFile(target) ?: return@launch
+            val name = pageFile.name.orEmpty()
+            val state = pageTranslator.pageDisplayState(dir, name)
+            if (!state.displayable) return@launch
+            val complete = state.complete
+            if (isRecycled) return@launch
+            val shouldSwap = synchronized(selectedSwapped) {
+                if (target.index in selectedSwapped) {
+                    false
+                } else {
+                    if (complete) selectedSwapped.add(target.index)
+                    true
+                }
             }
-            swapToFile(page)
+            if (!shouldSwap) return@launch
+            if (complete) {
+                synchronized(tracked) {
+                    if (tracked[target.index] === target) tracked.remove(target.index)
+                }
+            }
+            swapToFile(target)
         }
     }
 

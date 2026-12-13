@@ -4,11 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
+import dev.icerock.moko.resources.StringResource
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.translation.PageMaterials
 import eu.kanade.tachiyomi.data.translation.PageTranslator
@@ -17,9 +19,10 @@ import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
+import eu.kanade.tachiyomi.ui.reader.loader.ArchivePageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.HttpPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.OnlineTranslatedPageLoader
-import eu.kanade.tachiyomi.ui.reader.loader.TranslatingPageLoader
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import kotlinx.coroutines.NonCancellable
@@ -48,12 +51,12 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 
 /**
- * Opt in with onlineReaderFlow=true. Exercises a synthetic HTTP manga source, NOT Hitomi.
- * Uses the configured real server through isolated settings/queue/stats and the verified audit models.
- * Source/model inputs are read only; API overrides are deliberately rejected by this protected flow.
+ * Real reader, downloader and native OCR over a synthetic HTTP manga source.
+ * onlineReaderFlow uses the configured translation server. downloadedCbzReader uses a loopback translation fixture.
  */
 @RunWith(AndroidJUnit4::class)
 class OnlineReaderFlowTest {
@@ -130,30 +133,7 @@ class OnlineReaderFlowTest {
                 run {
                     val server = scope.openServer(originals)
                     run {
-                        val mangaRepository = Injekt.get<MangaRepository>()
-                        val chapterRepository = Injekt.get<ChapterRepository>()
-                        val manga = mangaRepository.insertNetworkManga(
-                            listOf(
-                                Manga.create().copy(
-                                    source = server.source.id,
-                                    url = "/fixture/${scope.uuid}",
-                                    title = "Online reader synthetic ${scope.uuid}",
-                                    initialized = true,
-                                ),
-                            ),
-                        ).single()
-                        scope.recordManga(manga)
-                        val chapter = chapterRepository.addAll(
-                            listOf(
-                                Chapter.create().copy(
-                                    mangaId = manga.id,
-                                    url = "/chapter",
-                                    name = "Fixture",
-                                    chapterNumber = 1.0,
-                                ),
-                            ),
-                        ).single()
-                        scope.recordOwned(manga, chapter)
+                        val (manga, chapter) = registerChapter(scope, server)
                         val cache = Injekt.get<TranslationCache>()
                         val provider = Injekt.get<DownloadProvider>()
                         val translator = PageTranslator(context)
@@ -183,9 +163,6 @@ class OnlineReaderFlowTest {
                             }
                         }
                         try {
-                            mangaRepository.update(
-                                MangaUpdate(manga.id, viewerFlags = ReadingMode.LEFT_TO_RIGHT.flagValue.toLong()),
-                            )
                             assertEquals(0, cache.getTranslatedCount(manga))
                             assertTrue(chapterDir() == null)
                             val intent = ReaderActivity.newIntent(context, manga.id, chapter.id)
@@ -244,7 +221,7 @@ class OnlineReaderFlowTest {
                                         checkBackgroundFailure()
                                         val loader = activity.viewModel.state.value.viewerChapters
                                             ?.currChapter?.pageLoader
-                                        loader is TranslatingPageLoader
+                                        loader is DownloadPageLoader
                                     }
                                     scenario.onActivity { assertTrue("Reader must not be recreated", it === activity) }
                                     waitFor(10000) { activity.viewModel.state.value.currentPage == 2 }
@@ -406,6 +383,222 @@ class OnlineReaderFlowTest {
         failure?.let { throw it }
     }
 
+    private suspend fun registerChapter(
+        scope: OnlineReaderFlowScope,
+        server: OnlineReaderFixtureServer,
+    ): Pair<Manga, Chapter> {
+        val mangaRepository = Injekt.get<MangaRepository>()
+        val chapterRepository = Injekt.get<ChapterRepository>()
+        val manga = mangaRepository.insertNetworkManga(
+            listOf(
+                Manga.create().copy(
+                    source = server.source.id,
+                    url = "/fixture/${scope.uuid}",
+                    title = "Online reader synthetic ${scope.uuid}",
+                    initialized = true,
+                ),
+            ),
+        ).single()
+        scope.recordManga(manga)
+        val chapter = chapterRepository.addAll(
+            listOf(
+                Chapter.create().copy(
+                    mangaId = manga.id,
+                    url = "/chapter",
+                    name = "Fixture",
+                    chapterNumber = 1.0,
+                ),
+            ),
+        ).single()
+        scope.recordOwned(manga, chapter)
+        mangaRepository.update(MangaUpdate(manga.id, viewerFlags = ReadingMode.LEFT_TO_RIGHT.flagValue.toLong()))
+        return manga to chapter
+    }
+
+    @Test(timeout = 360_000)
+    fun downloadedCbzShowsOriginalAndTranslationOnTheSelectedPage() = verifyDownloadedArchive(
+        masterOffDuringDownload = false,
+    )
+
+    @Test(timeout = 360_000)
+    fun downloadedCbzOpensOnTheSelectedPageWithTranslationSwitchedOff() = verifyDownloadedArchive(
+        masterOffDuringDownload = true,
+    )
+
+    private fun verifyDownloadedArchive(masterOffDuringDownload: Boolean) = runBlocking<Unit> {
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        check(InstrumentationRegistry.getArguments().getString("downloadedCbzReader") == "true")
+        val scope = OnlineReaderFlowScope(context)
+        val cache = OnlineCacheGuard(File(context.cacheDir.canonicalFile, "online-reader-pages-v1"))
+        val originals = listOf(sample(1), sample(2))
+        var failure: Throwable? = null
+        FixtureTranslationServer().use { llm ->
+            try {
+                scope.prepare()
+                NativeSelectedPageReaderTest().configure(scope, llm.base, "fixture-model", "boxfill")
+                scope.set(scope.downloadPreferences.saveChaptersAsCBZ, true)
+                scope.set(scope.basePreferences.shownOnboardingFlow, true)
+                scope.set(scope.preferences.quickstartShown, true)
+                val source = scope.openServer(originals)
+                val (manga, chapter) = registerChapter(scope, source)
+                val intent = ReaderActivity.newIntent(context, manga.id, chapter.id)
+                fun display(page: ReaderPage) = checkNotNull(page.displayStream).invoke().use { it.readBytes() }
+                scope.launchReader(intent).use { scenario ->
+                    lateinit var activity: ReaderActivity
+                    scenario.onActivity { activity = it }
+                    fun current() = activity.viewModel.state.value.viewerChapters?.currChapter
+                    waitFor(60_000) {
+                        val loaded = current()?.pages?.takeIf { it.size == originals.size } ?: return@waitFor false
+                        cache.own(manga, chapter, loaded, originals)
+                        current()?.pageLoader is OnlineTranslatedPageLoader &&
+                            loaded.all { it.status == Page.State.Ready }
+                    }
+                    val online = checkNotNull(current()?.pages)[1]
+                    showReaderPage(scenario, online)
+                    assertArrayEquals(originals[1], display(online))
+                    val reference = stableTextPixels(scenario)
+                    source.holdImages = masterOffDuringDownload
+                    openPageActions(scenario, online)
+                    checkOnlineReaderAction(
+                        context.packageName,
+                        context.stringResource(MR.strings.reader_download_translate_chapter),
+                        context.stringResource(MR.strings.reader_stop_chapter_translate),
+                        click = true,
+                    )
+                    if (masterOffDuringDownload) {
+                        waitFor(10_000) { source.heldImageRequest.count == 0L }
+                        scope.set(scope.preferences.translationMasterEnabled, false)
+                        scope.translations.onMasterEnabledChanged(false)
+                        source.releaseDownload()
+                        waitFor(30_000) {
+                            scope.translations.queueState.value.singleOrNull()?.let {
+                                it.chapter.id == chapter.id && it.status == TranslationItem.Status.QUEUE
+                            } == true && scope.downloads.queueState.value.isEmpty()
+                        }
+                        val downloaded = scope.provider.findReadableDownloadedChapterDir(
+                            chapter.name,
+                            null,
+                            chapter.url,
+                            manga.title,
+                            source.source,
+                        )
+                        check(downloaded?.isFile == true && downloaded.name.orEmpty().endsWith(".cbz"))
+                        check(!scope.preferences.translationMasterEnabled.get() && llm.receipts.get() == 0)
+                        val beforeOfflineRead = source.requests.toList()
+                        source.unavailablePaths.addAll(beforeOfflineRead)
+                        emitOnlineReaderFlow(
+                            "cbzPublishedWhileOff",
+                            JSONObject().put("queued", true)
+                                .put(
+                                    "translationRequests",
+                                    llm.receipts.get(),
+                                ).put("selectedPage", activity.viewModel.state.value.currentPage),
+                        )
+                        waitFor(12_000) { (current()?.pageLoader as? DownloadPageLoader)?.isArchive == true }
+                        val savedPage = checkNotNull(current()?.pages)[1]
+                        waitForVisibleReaderPage(scenario, savedPage)
+                        assertArrayEquals(originals[1], display(savedPage))
+                        waitFor(10_000) { readerTextPixels(scenario) == reference }
+                        check(!scope.preferences.translationMasterEnabled.get() && llm.receipts.get() == 0)
+                        assertEquals(beforeOfflineRead, source.requests.toList())
+                        scope.set(scope.preferences.translationMasterEnabled, true)
+                        scope.translations.onMasterEnabledChanged(true)
+                    }
+                    waitFor(120_000) {
+                        check(source.failure == null && llm.failure == null)
+                        check(scope.translations.queueState.value.none { it.status == TranslationItem.Status.ERROR })
+                        (current()?.pageLoader as? DownloadPageLoader)?.isArchive == true &&
+                            current()?.pages?.getOrNull(1) is ArchivePageLoader.PageWithOriginal &&
+                            scope.translations.queueState.value.isEmpty() && TranslationBusy.active.value == 0
+                    }
+                    val archive =
+                        checkNotNull(
+                            scope.provider.findChapterDir(chapter.name, null, chapter.url, manga.title, source.source),
+                        )
+                    check(archive.isFile && archive.name.orEmpty().endsWith(".cbz"))
+                    val cbz = archive.openInputStream().use { digest(it.readBytes()) }
+                    val page = checkNotNull(current()?.pages)[1]
+                    waitForVisibleReaderPage(scenario, page)
+                    assertEquals(2, activity.viewModel.state.value.currentPage)
+                    val translated = display(page)
+                    assertFalse(originals[1].contentEquals(translated))
+                    val rendered = stableTextPixels(scenario, previous = reference)
+                    val requests = source.requests.toList()
+                    assertEquals(2, llm.receipts.get())
+                    fun toggle(label: StringResource) {
+                        openPageActions(scenario, page)
+                        checkOnlineReaderAction(
+                            context.packageName,
+                            context.stringResource(label),
+                            context.stringResource(MR.strings.reader_translate_this_page),
+                            click = true,
+                        )
+                    }
+                    toggle(MR.strings.reader_show_original)
+                    waitFor(10_000) { page.isOriginalPreview && readerTextPixels(scenario) == reference }
+                    assertArrayEquals(originals[1], display(page))
+                    toggle(MR.strings.reader_show_translation)
+                    waitFor(10_000) { !page.isOriginalPreview && readerTextPixels(scenario) == rendered }
+                    assertArrayEquals(translated, display(page))
+                    assertEquals(cbz, archive.openInputStream().use { digest(it.readBytes()) })
+                    assertEquals(requests, source.requests.toList())
+                    assertEquals(2, llm.receipts.get())
+                    check(scope.translations.isTranslated(manga, chapter) && scope.downloads.queueState.value.isEmpty())
+                    emitOnlineReaderFlow(
+                        "downloadedCbzComparison",
+                        JSONObject().put("selectedPage", 2)
+                            .put("sourceRequests", JSONArray(requests)).put("translationRequests", llm.receipts.get())
+                            .put("originalBytes", digest(originals[1])).put("translatedBytes", digest(translated))
+                            .put("originalScreen", reference).put("translatedScreen", rendered).put("archive", cbz),
+                    )
+                }
+            } catch (error: Throwable) {
+                failure = error
+                throw error
+            } finally {
+                try {
+                    scope.closeVerified(failure)
+                } finally {
+                    cache.close(delete = true)
+                }
+            }
+        }
+    }
+
+    private fun stableTextPixels(scenario: ActivityScenario<ReaderActivity>, previous: String? = null): String {
+        var last: String? = null
+        waitFor(10_000) {
+            val frame = readerTextPixels(scenario)
+            val stable = frame != null && frame != previous && frame == last
+            last = frame
+            stable
+        }
+        return checkNotNull(last)
+    }
+
+    // Sample the same central text area in display space before download and after both menu actions.
+    private fun readerTextPixels(scenario: ActivityScenario<ReaderActivity>): String? {
+        val rect = Rect()
+        scenario.onActivity {
+            val view = checkNotNull(it.viewModel.state.value.viewer).getView()
+            val origin = IntArray(2)
+            view.getLocationOnScreen(origin)
+            rect.set(view.width / 8, view.height * 2 / 5, view.width * 7 / 8, view.height * 3 / 5)
+            rect.offset(origin[0], origin[1])
+        }
+        val screen = checkNotNull(InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot())
+        try {
+            val pixels = IntArray(rect.width() * rect.height())
+            screen.getPixels(pixels, 0, rect.width(), rect.left, rect.top, rect.width(), rect.height())
+            if (Color.BLACK !in pixels || Color.WHITE !in pixels) return null
+            val bytes = ByteBuffer.allocate(pixels.size * Int.SIZE_BYTES)
+            bytes.asIntBuffer().put(pixels)
+            return digest(bytes.array())
+        } finally {
+            screen.recycle()
+        }
+    }
+
     private fun clickChapterAction(
         scenario: ActivityScenario<ReaderActivity>,
         activity: ReaderActivity,
@@ -432,7 +625,7 @@ class OnlineReaderFlowTest {
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
     /** Only this source's new exact capture authorities may be removed after all owners drain. */
-    private class OnlineCacheGuard(private val root: File) {
+    internal class OnlineCacheGuard(private val root: File) {
         private val beforeNames: Set<String>
         private val before: Map<String, String>
         private val ownedSources = mutableMapOf<String, Pair<String, Long>>()

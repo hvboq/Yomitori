@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.ui.reader.viewer.pager
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.view.LayoutInflater
 import androidx.core.view.isVisible
@@ -15,6 +16,7 @@ import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
 import eu.kanade.tachiyomi.widget.ViewPagerAdapter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.flow.collectLatest
@@ -23,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import logcat.LogPriority
 import okio.Buffer
+import okio.BufferedSource
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
@@ -30,6 +33,7 @@ import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Yakuyomi：對開（double-page）版面 holder。把一個 [PagePair] 的兩頁**併成一張圖**顯示在單一
@@ -63,6 +67,10 @@ class PagerDoublePageHolder(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        cancelLoad()
+    }
+
+    internal fun cancelLoad() {
         loadJob?.cancel()
         loadJob = null
     }
@@ -117,8 +125,8 @@ class PagerDoublePageHolder(
     private suspend fun setImage() {
         progressIndicator?.setProgress(0)
 
-        val firstStreamFn = first.displayStream ?: return
-        val secondStreamFn = second?.displayStream
+        val firstStreamFn = first.viewerStream ?: return
+        val secondStreamFn = second?.viewerStream
         // 同一組頁重新解碼（切日常／夜讀、換夜讀檔位、譯圖換上）：保住目前的縮放與位置（第一次載入＝null）。
         val restore = captureState()
 
@@ -168,47 +176,67 @@ class PagerDoublePageHolder(
                 }
             } else {
                 val secondPage = second ?: return
-                // 對開：兩頁合成一張 Bitmap 直接餵 SSIV（無損、整個跨頁共用縮放）。但若任一頁本身是寬圖/跨頁，
-                // 回報讓它單獨佔整版（避免被併成過度拼接的超寬圖）。跨頁被「兩張正常頁的邊界」拆開＝用底部
-                // shift 鈕手動對齊（不同問題）。偵測只做一次（detectedFull）→ 即時翻換圖 reload 不重觸發。
-                val (wides, fallbackBitmap) = withIOContext {
-                    val firstSource = firstStreamFn().use { Buffer().readFrom(it) }
-                    val secondSource = secondStreamFn().use { Buffer().readFrom(it) }
-                    val wides = if (!detectedFull) {
-                        buildList {
-                            if (ImageUtil.isWideImage(firstSource)) add(first)
-                            if (ImageUtil.isWideImage(secondSource)) add(secondPage)
+                val shouldDetectFull = !detectedFull
+                val ownedBitmap = AtomicReference<Bitmap?>()
+                try {
+                    // 對開：兩頁合成一張 Bitmap 直接餵 SSIV（無損、整個跨頁共用縮放）。但若任一頁本身是寬圖/跨頁，
+                    // 先回報讓它單獨佔整版；只有沒重配時才建併圖當 fallback，並由本 holder 負責在棄用／取消時回收。
+                    // 跨頁被「兩張正常頁的邊界」拆開＝用底部 shift 鈕手動對齊（不同問題）。
+                    // 偵測只做一次（detectedFull）→ 即時翻換圖 reload 不重觸發。
+                    val pendingFallback = withIOContext {
+                        val firstSource = firstStreamFn().use { Buffer().readFrom(it) }
+                        val secondSource = secondStreamFn().use { Buffer().readFrom(it) }
+                        val detected = if (shouldDetectFull) {
+                            buildList {
+                                if (ImageUtil.isWideImage(firstSource)) add(first)
+                                if (ImageUtil.isWideImage(secondSource)) add(secondPage)
+                            }
+                        } else {
+                            emptyList()
                         }
-                    } else {
-                        emptyList<ReaderPage>()
-                    }
-                    // RTL：較前頁(first)在右、較後頁(second)在左；LTR 相反。先算好併圖當 fallback（沒拆成才用）。
-                    val merged = if (viewer.isRtl) {
-                        ImageUtil.mergeHorizontally(leftSource = secondSource, rightSource = firstSource)
-                    } else {
-                        ImageUtil.mergeHorizontally(leftSource = firstSource, rightSource = secondSource)
-                    }
-                    wides to merged
-                }
-                withUIContext {
-                    if (wides.isNotEmpty()) {
-                        detectedFull = true
-                        // 回報重配：true＝本 holder 會被 recreate（不顯示）；false＝沒拆成 → fallback 顯示併圖、不留白。
-                        if (!viewer.onFullPagesDetected(wides)) {
-                            setImage(BitmapDrawable(resources, fallbackBitmap), fillConfig, restore)
-                            removeErrorLayout()
+                        if (detected.isEmpty()) {
+                            ownedBitmap.set(mergePair(firstSource, secondSource))
+                            null
+                        } else {
+                            Triple(detected, firstSource, secondSource)
                         }
-                    } else {
-                        setImage(BitmapDrawable(resources, fallbackBitmap), fillConfig, restore)
+                    }
+                    if (pendingFallback != null) {
+                        val (wides, firstSource, secondSource) = pendingFallback
+                        val repaired = withUIContext {
+                            detectedFull = true
+                            viewer.onFullPagesDetected(wides)
+                        }
+                        if (repaired) return
+                        withIOContext {
+                            ownedBitmap.set(mergePair(firstSource, secondSource))
+                        }
+                    }
+                    withUIContext {
+                        val bitmap = ownedBitmap.get() ?: return@withUIContext
+                        setImage(BitmapDrawable(resources, bitmap), fillConfig, restore)
+                        ownedBitmap.set(null)
                         removeErrorLayout()
                     }
+                } finally {
+                    ownedBitmap.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
             withUIContext { setError(e) }
         }
     }
+
+    // RTL：較前頁(first)在右、較後頁(second)在左；LTR 相反。
+    private fun mergePair(firstSource: BufferedSource, secondSource: BufferedSource): Bitmap =
+        if (viewer.isRtl) {
+            ImageUtil.mergeHorizontally(leftSource = secondSource, rightSource = firstSource)
+        } else {
+            ImageUtil.mergeHorizontally(leftSource = firstSource, rightSource = secondSource)
+        }
 
     private fun setError(error: Throwable?) {
         progressIndicator?.hide()
@@ -259,7 +287,9 @@ class PagerDoublePageHolder(
     }
 
     private fun removeErrorLayout() {
-        errorLayout?.root?.isVisible = false
-        errorLayout = null
+        errorLayout?.let {
+            removeView(it.root)
+            errorLayout = null
+        }
     }
 }

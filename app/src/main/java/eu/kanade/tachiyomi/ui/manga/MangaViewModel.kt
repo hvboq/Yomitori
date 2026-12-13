@@ -30,24 +30,32 @@ import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
 import eu.kanade.presentation.manga.components.ChapterNightStatus
+import eu.kanade.presentation.manga.components.GlossaryEditorState
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.download.model.DownloadFailure
 import eu.kanade.tachiyomi.data.nightread.NightPages
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.translation.GlossarySummary
+import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
+import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
+import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.data.translation.toGlossaryKey
 import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.ui.capture.readMangaMeta
+import eu.kanade.tachiyomi.ui.capture.withCaptureBookLock
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.util.chapter.getNextUnread
 import eu.kanade.tachiyomi.util.removeCovers
-import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -57,6 +65,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -70,6 +79,7 @@ import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.preference.getAndSet
 import tachiyomi.core.common.preference.mapAsCheckboxState
+import tachiyomi.core.common.storage.deleteWithoutFollowingLinks
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.lang.withIOContext
@@ -99,6 +109,7 @@ import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.domain.translation.service.TranslationPreferences
 import tachiyomi.i18n.MR
 import tachiyomi.source.local.LocalSource
+import tachiyomi.source.local.io.LocalSourceFileSystem
 import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -117,7 +128,7 @@ class MangaViewModel(
     private val downloadCache: DownloadCache = Injekt.get(),
     private val translationManager: TranslationManager = Injekt.get(),
     private val translationCache: TranslationCache = Injekt.get(),
-    private val storageManager: StorageManager = Injekt.get(),
+    storageManager: StorageManager = Injekt.get(),
     private val translationPreferences: TranslationPreferences = Injekt.get(),
     private val getMangaAndChapters: GetMangaWithChapters = Injekt.get(),
     private val getDuplicateLibraryManga: GetDuplicateLibraryManga = Injekt.get(),
@@ -138,6 +149,8 @@ class MangaViewModel(
     private val updateMangaFromRemote: UpdateMangaFromRemote = Injekt.get(),
     val snackbarHostState: SnackbarHostState = SnackbarHostState(),
 ) : StateViewModel<MangaViewModel.State>(State.Loading) {
+
+    private val localFiles = LocalSourceFileSystem(storageManager)
 
     companion object {
         val MANGA_ID_KEY = CreationExtras.Key<Long>()
@@ -182,8 +195,11 @@ class MangaViewModel(
     val isUpdateIntervalEnabled =
         LibraryPreferences.MANGA_OUTSIDE_RELEASE_PERIOD in libraryPreferences.autoUpdateMangaRestrictions.get()
 
+    private val selectionLock = Any()
     private val selectedPositions: Array<Int> = arrayOf(-1, -1) // first and last selected index in list
-    private val selectedChapterIds: HashSet<Long> = HashSet()
+
+    @Volatile
+    private var selectedChapterIds: Set<Long> = emptySet()
 
     // Yakuyomi：探索錨點（詳情頁入口）。⚠️ 必須宣告在 init{} 之前——init 啟動的 IO coroutine 會用到；
     // Kotlin 按宣告順序初始化，宣告在 init 之後曾造成 coroutine 搶先取用 → NPE 閃退（不定期、race）。
@@ -202,7 +218,27 @@ class MangaViewModel(
         }
     }
 
+    internal var glossaryEditor: GlossaryEditorState? = null
+        private set
+
     init {
+        viewModelScope.launchIO {
+            state.mapNotNull {
+                (it as? State.Success)?.manga?.toGlossaryKey()
+            }.distinctUntilChanged().collectLatest { key ->
+                Injekt.get<MangaTranslationGlossaryStore>().observeSummary(key).collect { summary ->
+                    updateSuccessState {
+                        if (it.manga.toGlossaryKey() ==
+                            key
+                        ) {
+                            it.copy(glossarySummary = summary)
+                        } else {
+                            it
+                        }
+                    }
+                }
+            }
+        }
         viewModelScope.launchIO {
             combine(
                 getMangaAndChapters.subscribe(mangaId, applyScanlatorFilter = true).distinctUntilChanged(),
@@ -217,7 +253,9 @@ class MangaViewModel(
                         it.copy(
                             manga = manga,
                             // 佇列狀態在寫入當下才讀（見 currentTranslationObservation）
-                            chapters = items.withTranslationState(currentTranslationObservation()),
+                            chapters = items
+                                .withCurrentDownloadState(manga)
+                                .withTranslationState(currentTranslationObservation()),
                         )
                     }
                 }
@@ -282,7 +320,9 @@ class MangaViewModel(
                     source = Injekt.get<SourceManager>().getOrStub(manga.source),
                     isFromSource = isFromSource,
                     // 佇列狀態在寫入當下才讀：Loading 期間佇列觀察者的更新是 no-op，這裡不能用掃描前的快照
-                    chapters = chapters.withTranslationState(currentTranslationObservation()),
+                    chapters = chapters
+                        .withCurrentDownloadState(manga)
+                        .withTranslationState(currentTranslationObservation()),
                     availableScanlators = availableScanlators,
                     excludedScanlators = excludedScanlators,
                     isRefreshingData = needRefreshInfo || needRefreshChapter,
@@ -593,7 +633,7 @@ class MangaViewModel(
     private fun observeDownloads() {
         viewModelScope.launchIO {
             downloadManager.statusFlow()
-                .filter { it.manga.id == successState?.manga?.id }
+                .filter { it.manga.id == mangaId }
                 .catch { error -> logcat(LogPriority.ERROR, error) }
                 .collect {
                     withUIContext {
@@ -604,7 +644,7 @@ class MangaViewModel(
 
         viewModelScope.launchIO {
             downloadManager.progressFlow()
-                .filter { it.manga.id == successState?.manga?.id }
+                .filter { it.manga.id == mangaId }
                 .catch { error -> logcat(LogPriority.ERROR, error) }
                 .collect {
                     withUIContext {
@@ -615,16 +655,81 @@ class MangaViewModel(
     }
 
     private fun updateDownloadState(download: Download) {
+        updateDownloadState(
+            chapterId = download.chapter.id,
+            status = download.status,
+            progress = download.progress,
+            failure = download.failure,
+        )
+    }
+
+    private fun updateDownloadState(
+        chapterId: Long,
+        status: Download.State,
+        progress: Int,
+        failure: DownloadFailure? = null,
+    ) {
         updateSuccessState { successState ->
-            val modifiedIndex = successState.chapters.indexOfFirst { it.id == download.chapter.id }
+            val modifiedIndex = successState.chapters.indexOfFirst { it.id == chapterId }
             if (modifiedIndex < 0) return@updateSuccessState successState
 
             val newChapters = successState.chapters.toMutableList().apply {
+                val effectiveFailure = failure.takeIf { status == Download.State.ERROR }
                 val item = removeAt(modifiedIndex)
-                    .copy(downloadState = download.status, downloadProgress = download.progress)
+                    .copy(
+                        downloadState = status,
+                        downloadProgress = progress,
+                        downloadFailure = effectiveFailure,
+                    )
                 add(modifiedIndex, item)
             }
             successState.copy(chapters = newChapters)
+        }
+    }
+
+    private fun List<ChapterList.Item>.withCurrentDownloadState(manga: Manga): List<ChapterList.Item> {
+        if (manga.isLocal()) return this
+        val queuedByChapterId = downloadManager.queueState.value
+            .asSequence()
+            .filter { it.manga.id == manga.id }
+            .associateBy { it.chapter.id }
+        return map { item ->
+            val activeDownload = queuedByChapterId[item.id]
+            when {
+                activeDownload != null -> {
+                    val activeFailure = activeDownload.failure.takeIf { activeDownload.status == Download.State.ERROR }
+                    if (
+                        item.downloadState == activeDownload.status &&
+                        item.downloadProgress == activeDownload.progress &&
+                        item.downloadFailure == activeFailure
+                    ) {
+                        item
+                    } else {
+                        item.copy(
+                            downloadState = activeDownload.status,
+                            downloadProgress = activeDownload.progress,
+                            downloadFailure = activeFailure,
+                        )
+                    }
+                }
+                item.downloadState == Download.State.DOWNLOADING ||
+                    item.downloadState == Download.State.QUEUE ||
+                    item.downloadState == Download.State.ERROR -> {
+                    val downloaded = downloadManager.isChapterDownloaded(
+                        item.chapter.name,
+                        item.chapter.scanlator,
+                        item.chapter.url,
+                        manga.title,
+                        manga.source,
+                    )
+                    item.copy(
+                        downloadState = if (downloaded) Download.State.DOWNLOADED else Download.State.NOT_DOWNLOADED,
+                        downloadProgress = 0,
+                        downloadFailure = null,
+                    )
+                }
+                else -> item
+            }
         }
     }
 
@@ -706,6 +811,7 @@ class MangaViewModel(
                 chapter = chapter,
                 downloadState = downloadState,
                 downloadProgress = activeDownload?.progress ?: 0,
+                downloadFailure = activeDownload?.failure.takeIf { downloadState == Download.State.ERROR },
                 translatedOnDisk = disk?.translated == true,
                 selected = chapter.id in selectedChapterIds,
                 nightOnDisk = nightInfo != null && nightInfo.summary.state != NightPages.ChapterState.NONE,
@@ -822,9 +928,14 @@ class MangaViewModel(
     ) {
         when (action) {
             ChapterDownloadAction.START -> {
-                startDownload(items.map { it.chapter }, false)
-                if (items.any { it.downloadState == Download.State.ERROR }) {
-                    downloadManager.startDownloads()
+                val errorIds = items.filter { it.downloadState == Download.State.ERROR }
+                    .map { it.chapter.id }
+                val toEnqueue = items.filterNot { it.downloadState == Download.State.ERROR }
+                if (toEnqueue.isNotEmpty()) {
+                    startDownload(toEnqueue.map { it.chapter }, false)
+                }
+                if (errorIds.isNotEmpty()) {
+                    downloadManager.retryFailedChapters(errorIds)
                 }
             }
             ChapterDownloadAction.START_NOW -> {
@@ -844,12 +955,18 @@ class MangaViewModel(
     fun runChapterTranslateAction(items: List<ChapterList.Item>) {
         val manga = successState?.manga ?: return
         // 只翻已下載的章（翻譯對象是下載好的頁圖；未下載的略過，與單列指示器一致）
-        var downloaded = items.filter { it.isDownloaded }.map { it.chapter }
+        var downloaded = items.filter { it.isDownloaded }
         if (downloaded.isEmpty()) return
+        if (!translationPreferences.translationMasterEnabled.get()) {
+            viewModelScope.launch {
+                snackbarHostState.showSnackbar(context.stringResource(MR.strings.translation_master_disabled_hint))
+            }
+            return
+        }
         // local EPUB：結構化（OPF/xhtml），重壓會破壞 → v1 不支援；過濾並提示，避免排入後翻失敗變紅。
         // （local 資料夾 / cbz / cbr / 7z 皆可就地翻，唯 epub 例外。）
         if (manga.isLocal()) {
-            val (epub, rest) = downloaded.partition { it.url.substringAfterLast('.', "").equals("epub", true) }
+            val (epub, rest) = downloaded.partition { it.chapter.url.substringAfterLast('.', "").equals("epub", true) }
             if (epub.isNotEmpty()) {
                 viewModelScope.launch {
                     snackbarHostState.showSnackbar(context.stringResource(MR.strings.translation_epub_unsupported))
@@ -858,11 +975,15 @@ class MangaViewModel(
             downloaded = rest
         }
         if (downloaded.isEmpty()) return
-        val toTranslate = downloaded
+        val (reRenders, translations) = downloaded.partition {
+            it.translationFailureKind == TranslationItem.Kind.RERENDER
+        }
         viewModelScope.launchIO {
+            translationManager.retry(reRenders.map { it.id }, TranslationItem.Kind.RERENDER)
+            if (translations.isEmpty()) return@launchIO
             // 模型不可用（缺 / 舊版 v1，見 TranslationEngineConfig.modelsResolvable）→ 明確引導去設定更新，
             // 別靜默排入後整章變紅（修 0.16.0「舊模型 → 按翻譯沒反應」）。單獨查模型、不看翻譯開關（手動翻常關著它）。
-            if (!TranslationEngineConfig.modelsResolvable(context)) {
+            if (!Injekt.get<TranslationEngineService>().ensureModelsResolvable(context)) {
                 snackbarHostState.showSnackbar(
                     message = context.stringResource(
                         if (TranslationEngineConfig.modelsOutdated(context)) {
@@ -874,52 +995,45 @@ class MangaViewModel(
                 )
                 return@launchIO
             }
-            translationManager.translate(manga, toTranslate)
+            val (retries, newTranslations) = translations.partition {
+                it.translationFailureKind == TranslationItem.Kind.TRANSLATE
+            }
+            translationManager.retry(retries.map { it.id }, TranslationItem.Kind.TRANSLATE)
+            if (newTranslations.isNotEmpty()) translationManager.translate(manga, newTranslations.map { it.chapter })
         }
     }
 
-    /**
-     * Yakuyomi 繼續擷取（詳情頁 overflow → [eu.kanade.tachiyomi.ui.capture.CaptureScreen]）：組出要帶入的
-     * （書名, 來源網址）。只對 local 漫畫有意義（呼叫端已 gate）。
-     *
-     * - **書名**：`buildValidFilename(title)` 若恰好等於夾名 [Manga.url]（LocalSource 用夾名當 url）→ 用 `title`
-     *   （顯示自然）；否則用夾名 `url`。★ 關鍵：CaptureViewModel.saveCapture 以 `safeBook =
-     *   buildValidFilename(book)` 定位存檔夾——回傳夾名時 `buildValidFilename(夾名) == 夾名`（夾名本就由
-     *   buildValidFilename 產生、冪等），保證續截的頁**存回原本那個夾**、不會新建一本。
-     * - **來源網址**：讀書名夾根的 `.yakuyomi_manga`（擷取來的漫畫才寫過；舊檔名 `.yakuyomi_manga.json` 會被
-     *   LocalSource 當 legacy json 刪掉 → 已改無副檔名，readMangaMeta 讀到舊檔會自動 migrate）。一般 local 漫畫沒有 → null →
-     *   CaptureScreen initialUrl 空 → 照 S0 自動展開瀏覽（等於手動繼續擷取這本，不 crash）。
-     */
-    suspend fun buildContinueCaptureArgs(): Pair<String, String?> {
-        val manga = successState?.manga ?: return "" to null
-        val folderName = manga.url
-        val book = if (DiskUtil.buildValidFilename(manga.title) == folderName) manga.title else folderName
-        val url = withIOContext {
-            runCatching {
-                storageManager.getLocalSourceDirectory()
-                    ?.findFile(folderName)?.takeIf { it.isDirectory }
-                    ?.let { readMangaMeta(it) }
-            }.getOrNull()
-        }
-        return book to url
+    suspend fun getCaptureHomepage(folderName: String): String? = withIOContext {
+        runCatching {
+            localFiles.getMangaDirectory(folderName)
+                ?.let { withCaptureBookLock(folderName) { readMangaMeta(context, it) } }
+        }.getOrNull()
     }
 
     /**
      * 重繪選取章（換 [method] 去字法重做去字+排版，復用素材、不重跑 OCR/翻譯）。對象＝已下載章（同翻譯）。
-     * 沒有重繪素材的章（翻譯時沒開「保留重繪素材」、只存了夜讀素材、壓縮檔章）不排，提示略過幾話——排了只會重繪 0 頁、
-     * 整章標錯誤。
+     * 還原原圖只需要對應頁面的原圖，包含封裝在壓縮檔中的原圖。其他去字方式仍需保留重繪素材。
      */
     fun runChapterReRenderAction(items: List<ChapterList.Item>, method: String) {
         val manga = successState?.manga ?: return
         val downloaded = items.filter { it.isDownloaded }.map { it.chapter }
         if (downloaded.isEmpty()) return
+        if (!translationPreferences.translationMasterEnabled.get()) {
+            viewModelScope.launch {
+                snackbarHostState.showSnackbar(context.stringResource(MR.strings.translation_master_disabled_hint))
+            }
+            return
+        }
         viewModelScope.launchIO {
-            val (eligible, skipped) = downloaded.partition { translationManager.hasReRenderMaterials(manga, it) }
+            val (eligible, skipped) = downloaded.partition { translationManager.canReRenderChapter(manga, it, method) }
             if (eligible.isNotEmpty()) translationManager.reRender(manga, eligible, method)
             if (skipped.isNotEmpty()) {
-                snackbarHostState.showSnackbar(
-                    context.pluralStringResource(MR.plurals.rerender_skipped_no_materials, skipped.size, skipped.size),
-                )
+                val reason = if (method == PageTranslator.ORIGINAL_METHOD) {
+                    MR.plurals.rerender_skipped_no_original
+                } else {
+                    MR.plurals.rerender_skipped_no_materials
+                }
+                snackbarHostState.showSnackbar(context.pluralStringResource(reason, skipped.size, skipped.size))
             }
         }
     }
@@ -959,10 +1073,16 @@ class MangaViewModel(
      * 對象限定＝既下載又已翻的章（[ChapterList.Item.isDownloaded] && [ChapterList.Item.isTranslated]）：
      * 沒下載＝沒素材可重繪、沒翻過＝重繪無意義，皆排除（與單列指示器/底部選單一致）。
      * 沒有可重繪的章 → 提示後返回；否則讀目前去字法字串排入佇列、回報排入幾章。
-     * 已翻章裡沒有重繪素材的（翻譯時沒開「保留重繪素材」、只存了夜讀素材、壓縮檔章）不排，另外提示略過幾話。
+     * 已翻章裡沒有重繪素材的（翻譯時沒開「保留重繪素材」、只存了夜讀素材）不排，另外提示略過幾話。
      */
     fun runMangaReRenderAction() {
         val state = successState ?: return
+        if (!translationPreferences.translationMasterEnabled.get()) {
+            viewModelScope.launch {
+                snackbarHostState.showSnackbar(context.stringResource(MR.strings.translation_master_disabled_hint))
+            }
+            return
+        }
         val chapters = state.chapters
             .filter { it.isDownloaded && it.isTranslated }
             .map { it.chapter }
@@ -975,7 +1095,9 @@ class MangaViewModel(
         // 目前的去字法原始字串（boxfill / auto_whole / auto_tile），與設定頁選擇器寫入的同一格
         val method = translationPreferences.inpaintMethod.get()
         viewModelScope.launchIO {
-            val (eligible, skipped) = chapters.partition { translationManager.hasReRenderMaterials(state.manga, it) }
+            val (eligible, skipped) = chapters.partition {
+                translationManager.canReRenderChapter(state.manga, it, method)
+            }
             if (eligible.isNotEmpty()) {
                 translationManager.reRender(state.manga, eligible, method)
                 snackbarHostState.showSnackbar(
@@ -1011,7 +1133,11 @@ class MangaViewModel(
     private fun cancelDownload(chapterId: Long) {
         val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId) ?: return
         downloadManager.cancelQueuedDownloads(listOf(activeDownload))
-        updateDownloadState(activeDownload.apply { status = Download.State.NOT_DOWNLOADED })
+        updateDownloadState(
+            chapterId = chapterId,
+            status = Download.State.NOT_DOWNLOADED,
+            progress = 0,
+        )
     }
 
     fun markPreviousChapterRead(pointer: Chapter) {
@@ -1153,14 +1279,13 @@ class MangaViewModel(
      * getMangaAndChapters.subscribe 觀察 DB 變動 → 章節列表即時刷新。
      */
     private suspend fun deleteLocalChapters(manga: Manga, chapters: List<Chapter>) {
-        if (manga.url.isBlank()) return // 防空 url 讓 findFile 落到 local 根、誤刪整夾
-        val mangaDir = storageManager.getLocalSourceDirectory()
-            ?.findFile(manga.url)
-            ?.takeIf { it.isDirectory }
-            ?: return
+        if (localFiles.getMangaDirectory(manga.url) == null) return
+        val chapterIds = chapters.mapTo(HashSet()) { it.id }
+        translationManager.cancelActiveForDeletion(chapterIds)
         chapters.forEach { chapter ->
-            mangaDir.findFile(chapter.url.substringAfterLast('/'))?.delete()
+            localFiles.getChapterFile(chapter.url, manga.url)?.deleteWithoutFollowingLinks()
         }
+        translationManager.forgetChapterOutputs(chapterIds)
         translationCache.invalidate(manga.id)
         // 重新掃描來源 → 移除已刪章的孤兒 DB row + 即時刷新列表（不抓詳情、不自動下載新章）
         fetchAllFromSource(manualFetch = false, fetchDetails = false, fetchChapters = true)
@@ -1277,86 +1402,63 @@ class MangaViewModel(
         selected: Boolean,
         fromLongPress: Boolean = false,
     ) {
-        updateSuccessState { successState ->
-            val newChapters = successState.processedChapters.toMutableList().apply {
-                val selectedIndex = successState.processedChapters.indexOfFirst { it.id == item.chapter.id }
-                if (selectedIndex < 0) return@apply
-
-                val selectedItem = get(selectedIndex)
-                if ((selectedItem.selected && selected) || (!selectedItem.selected && !selected)) return@apply
-
-                val firstSelection = none { it.selected }
-                set(selectedIndex, selectedItem.copy(selected = selected))
-                selectedChapterIds.addOrRemove(item.id, selected)
-
-                if (selected && fromLongPress) {
-                    if (firstSelection) {
-                        selectedPositions[0] = selectedIndex
-                        selectedPositions[1] = selectedIndex
-                    } else {
-                        // Try to select the items in-between when possible
-                        val range: IntRange
-                        if (selectedIndex < selectedPositions[0]) {
-                            range = selectedIndex + 1..<selectedPositions[0]
-                            selectedPositions[0] = selectedIndex
-                        } else if (selectedIndex > selectedPositions[1]) {
-                            range = (selectedPositions[1] + 1)..<selectedIndex
-                            selectedPositions[1] = selectedIndex
-                        } else {
-                            // Just select itself
-                            range = IntRange.EMPTY
-                        }
-
-                        range.forEach {
-                            val inbetweenItem = get(it)
-                            if (!inbetweenItem.selected) {
-                                selectedChapterIds.add(inbetweenItem.id)
-                                set(it, inbetweenItem.copy(selected = true))
-                            }
-                        }
-                    }
-                } else if (!fromLongPress) {
-                    if (!selected) {
-                        if (selectedIndex == selectedPositions[0]) {
-                            selectedPositions[0] = indexOfFirst { it.selected }
-                        } else if (selectedIndex == selectedPositions[1]) {
-                            selectedPositions[1] = indexOfLast { it.selected }
-                        }
-                    } else {
-                        if (selectedIndex < selectedPositions[0]) {
-                            selectedPositions[0] = selectedIndex
-                        } else if (selectedIndex > selectedPositions[1]) {
-                            selectedPositions[1] = selectedIndex
-                        }
-                    }
-                }
+        synchronized(selectionLock) {
+            var appliedResult: ChapterSelectionResult? = null
+            updateSuccessState { successState ->
+                val result = toggleChapterSelection(
+                    allChapters = successState.chapters,
+                    visibleChapters = successState.processedChapters,
+                    selectedChapterIds = selectedChapterIds,
+                    firstSelectedPosition = selectedPositions[0],
+                    lastSelectedPosition = selectedPositions[1],
+                    item = item,
+                    selected = selected,
+                    fromLongPress = fromLongPress,
+                )
+                appliedResult = result
+                successState.copy(chapters = result.chapters)
             }
-            successState.copy(chapters = newChapters)
+            appliedResult?.let(::applySelectionResult)
         }
     }
 
     fun toggleAllSelection(selected: Boolean) {
-        updateSuccessState { successState ->
-            val newChapters = successState.chapters.map {
-                selectedChapterIds.addOrRemove(it.id, selected)
-                it.copy(selected = selected)
+        synchronized(selectionLock) {
+            var appliedResult: ChapterSelectionResult? = null
+            updateSuccessState { successState ->
+                val result = toggleAllChapterSelection(
+                    allChapters = successState.chapters,
+                    visibleChapters = successState.processedChapters,
+                    selectedChapterIds = selectedChapterIds,
+                    selected = selected,
+                )
+                appliedResult = result
+                successState.copy(chapters = result.chapters)
             }
-            selectedPositions[0] = -1
-            selectedPositions[1] = -1
-            successState.copy(chapters = newChapters)
+            appliedResult?.let(::applySelectionResult)
         }
     }
 
     fun invertSelection() {
-        updateSuccessState { successState ->
-            val newChapters = successState.chapters.map {
-                selectedChapterIds.addOrRemove(it.id, !it.selected)
-                it.copy(selected = !it.selected)
+        synchronized(selectionLock) {
+            var appliedResult: ChapterSelectionResult? = null
+            updateSuccessState { successState ->
+                val result = invertChapterSelection(
+                    allChapters = successState.chapters,
+                    visibleChapters = successState.processedChapters,
+                    selectedChapterIds = selectedChapterIds,
+                )
+                appliedResult = result
+                successState.copy(chapters = result.chapters)
             }
-            selectedPositions[0] = -1
-            selectedPositions[1] = -1
-            successState.copy(chapters = newChapters)
+            appliedResult?.let(::applySelectionResult)
         }
+    }
+
+    private fun applySelectionResult(result: ChapterSelectionResult) {
+        selectedChapterIds = result.selectedChapterIds
+        selectedPositions[0] = result.firstSelectedPosition
+        selectedPositions[1] = result.lastSelectedPosition
     }
 
     // Chapters list - end
@@ -1392,6 +1494,8 @@ class MangaViewModel(
     // Track sheet - end
 
     sealed interface Dialog {
+        data object TranslationGlossary : Dialog
+
         data class ChangeCategory(
             val manga: Manga,
             val initialSelection: List<CheckboxState<Category>>,
@@ -1406,7 +1510,14 @@ class MangaViewModel(
         data object FullCover : Dialog
     }
 
+    fun showTranslationGlossary() {
+        val key = manga?.toGlossaryKey() ?: return
+        glossaryEditor = GlossaryEditorState(key)
+        updateSuccessState { it.copy(dialog = Dialog.TranslationGlossary) }
+    }
+
     fun dismissDialog() {
+        glossaryEditor = null
         updateSuccessState { it.copy(dialog = null) }
     }
 
@@ -1450,6 +1561,7 @@ class MangaViewModel(
             val availableScanlators: Set<String>,
             val excludedScanlators: Set<String>,
             val trackingCount: Int = 0,
+            val glossarySummary: GlossarySummary? = null,
             val hasLoggedInTrackers: Boolean = false,
             val isRefreshingData: Boolean = false,
             val dialog: Dialog? = null,
@@ -1537,6 +1649,7 @@ sealed class ChapterList {
         val chapter: Chapter,
         val downloadState: Download.State,
         val downloadProgress: Int,
+        val downloadFailure: DownloadFailure? = null,
         val translationStatus: TranslationItem.Status? = null,
         val translationProgress: Int = 0,
         /** 已翻＝[translatedOnDisk] OR 本 session 翻成的（[withTranslationState] 算）。 */
@@ -1559,6 +1672,10 @@ sealed class ChapterList {
         val nightOnDisk: Boolean = false,
         /** 已下載但做不了夜讀（壓縮檔章、本機 epub、找不到章節夾）：夜讀入口不畫。只在掃磁碟時算。 */
         val nightUnsupported: Boolean = false,
+        val translationFailureCode: TranslationFailureCode? = null,
+        val translationFailureHttpCode: Int? = null,
+        val nightFailureCode: TranslationFailureCode? = null,
+        val translationFailureKind: TranslationItem.Kind? = null,
     ) : ChapterList() {
         val id = chapter.id
         val isDownloaded = downloadState == Download.State.DOWNLOADED
@@ -1603,17 +1720,40 @@ internal data class TranslationObservation(
  * 掃磁碟那條在寫入當下拿最新的 [obs] 重套，不會被掃描開頭的舊快照蓋回去；session 集合清掉時合併值也跟著退回。
  * 翻譯指示器只反映翻譯/重繪項、夜讀指示器只反映 NIGHT 項：同章可同時有兩種項，各自顯示、互不遮蓋。
  */
+private fun TranslationItem.Status.chapterDisplayPriority(): Int = when (this) {
+    TranslationItem.Status.TRANSLATING -> 3
+    TranslationItem.Status.ERROR -> 2
+    TranslationItem.Status.QUEUE -> 1
+}
+
+private fun List<TranslationItem>.foldByChapterPriority(): Map<Long, TranslationItem> {
+    val result = LinkedHashMap<Long, TranslationItem>(size)
+    for (entry in this) {
+        val id = entry.chapter.id
+        val existing = result[id]
+        if (existing == null || entry.status.chapterDisplayPriority() > existing.status.chapterDisplayPriority()) {
+            result[id] = entry
+        }
+    }
+    return result
+}
+
 internal fun List<ChapterList.Item>.withTranslationState(obs: TranslationObservation): List<ChapterList.Item> {
     val (nightQueue, translationQueue) = obs.queue.partition { it.kind == TranslationItem.Kind.NIGHT }
-    val byId = translationQueue.associateBy { it.chapter.id }
-    val nightById = nightQueue.associateBy { it.chapter.id }
+    val byId = translationQueue.foldByChapterPriority()
+    val nightById = nightQueue.foldByChapterPriority()
     return map { item ->
         val t = byId[item.id]
         val n = nightById[item.id]
         val hasNight = item.nightOnDisk || item.id in obs.nightDoneIds
+        val tErrored = t?.status == TranslationItem.Status.ERROR
+        val nErrored = n?.status == TranslationItem.Status.ERROR
         item.copy(
             translationStatus = t?.status,
             translationProgress = if (t != null && t.total > 0) t.done * 100 / t.total else 0,
+            translationFailureKind = if (tErrored) t.kind else null,
+            translationFailureCode = if (tErrored) t.failureCode ?: TranslationFailureCode.UNKNOWN else null,
+            translationFailureHttpCode = if (tErrored) t.failureHttpCode else null,
             isTranslated = item.translatedOnDisk || item.id in obs.translatedIds,
             hasNightPages = hasNight,
             nightStatus = nightStatusOf(
@@ -1626,6 +1766,144 @@ internal fun List<ChapterList.Item>.withTranslationState(obs: TranslationObserva
             ),
             // 夜讀項進度 0..1（頁 done/total）；沒在佇列 / total 未知 → null（指示器畫不定轉圈）
             nightProgress = n?.takeIf { it.total > 0 }?.let { it.done.toFloat() / it.total },
+            nightFailureCode = if (nErrored) n.failureCode ?: TranslationFailureCode.UNKNOWN else null,
         )
     }
+}
+
+internal data class ChapterSelectionResult(
+    val chapters: List<ChapterList.Item>,
+    val selectedChapterIds: Set<Long>,
+    val firstSelectedPosition: Int,
+    val lastSelectedPosition: Int,
+)
+
+internal fun toggleChapterSelection(
+    allChapters: List<ChapterList.Item>,
+    visibleChapters: List<ChapterList.Item>,
+    selectedChapterIds: Set<Long>,
+    firstSelectedPosition: Int,
+    lastSelectedPosition: Int,
+    item: ChapterList.Item,
+    selected: Boolean,
+    fromLongPress: Boolean = false,
+): ChapterSelectionResult {
+    val selectedIndex = visibleChapters.indexOfFirst { it.id == item.chapter.id }
+    if (selectedIndex < 0) {
+        return ChapterSelectionResult(
+            chapters = allChapters,
+            selectedChapterIds = selectedChapterIds,
+            firstSelectedPosition = firstSelectedPosition,
+            lastSelectedPosition = lastSelectedPosition,
+        )
+    }
+
+    val selectedItem = visibleChapters[selectedIndex]
+    if (selectedItem.selected == selected) {
+        return ChapterSelectionResult(
+            chapters = allChapters,
+            selectedChapterIds = selectedChapterIds,
+            firstSelectedPosition = firstSelectedPosition,
+            lastSelectedPosition = lastSelectedPosition,
+        )
+    }
+
+    val firstSelection = visibleChapters.none { it.selected }
+    val updatedSelectedIds = HashSet(selectedChapterIds)
+    updatedSelectedIds.addOrRemove(item.id, selected)
+
+    var firstPos = firstSelectedPosition
+    var lastPos = lastSelectedPosition
+
+    if (selected && fromLongPress) {
+        if (firstSelection || firstPos !in visibleChapters.indices || lastPos !in visibleChapters.indices) {
+            firstPos = selectedIndex
+            lastPos = selectedIndex
+        } else {
+            // Try to select the items in-between when possible
+            val range: IntRange
+            if (selectedIndex < firstPos) {
+                range = (selectedIndex + 1)..<firstPos
+                firstPos = selectedIndex
+            } else if (selectedIndex > lastPos) {
+                range = (lastPos + 1)..<selectedIndex
+                lastPos = selectedIndex
+            } else {
+                // Just select itself
+                range = IntRange.EMPTY
+            }
+
+            range.forEach { index ->
+                val inbetweenItem = visibleChapters[index]
+                if (!inbetweenItem.selected) {
+                    updatedSelectedIds.add(inbetweenItem.id)
+                }
+            }
+        }
+    } else if (!fromLongPress) {
+        if (!selected) {
+            if (selectedIndex == firstPos) {
+                firstPos = visibleChapters.indexOfFirst { it.id in updatedSelectedIds }
+            }
+            if (selectedIndex == lastPos) {
+                lastPos = visibleChapters.indexOfLast { it.id in updatedSelectedIds }
+            }
+        } else {
+            if (firstPos < 0 || selectedIndex < firstPos) {
+                firstPos = selectedIndex
+            }
+            if (selectedIndex > lastPos) {
+                lastPos = selectedIndex
+            }
+        }
+    }
+
+    val updatedChapters = allChapters.map { it.copy(selected = it.id in updatedSelectedIds) }
+    return ChapterSelectionResult(
+        chapters = updatedChapters,
+        selectedChapterIds = updatedSelectedIds,
+        firstSelectedPosition = firstPos,
+        lastSelectedPosition = lastPos,
+    )
+}
+
+internal fun toggleAllChapterSelection(
+    allChapters: List<ChapterList.Item>,
+    visibleChapters: List<ChapterList.Item>,
+    selectedChapterIds: Set<Long>,
+    selected: Boolean,
+): ChapterSelectionResult {
+    val updatedSelectedIds: Set<Long> = if (selected) {
+        HashSet(selectedChapterIds).apply {
+            visibleChapters.forEach { add(it.id) }
+        }
+    } else {
+        emptySet()
+    }
+    val updatedChapters = allChapters.map { it.copy(selected = it.id in updatedSelectedIds) }
+    return ChapterSelectionResult(
+        chapters = updatedChapters,
+        selectedChapterIds = updatedSelectedIds,
+        firstSelectedPosition = -1,
+        lastSelectedPosition = -1,
+    )
+}
+
+internal fun invertChapterSelection(
+    allChapters: List<ChapterList.Item>,
+    visibleChapters: List<ChapterList.Item>,
+    selectedChapterIds: Set<Long>,
+): ChapterSelectionResult {
+    val updatedSelectedIds = HashSet(selectedChapterIds).apply {
+        visibleChapters.forEach { item ->
+            addOrRemove(item.id, item.id !in this)
+        }
+    }
+    val updatedChapters = allChapters.map { it.copy(selected = it.id in updatedSelectedIds) }
+    return ChapterSelectionResult(
+        chapters = updatedChapters,
+        selectedChapterIds = updatedSelectedIds,
+        firstSelectedPosition = -1,
+        lastSelectedPosition = -1,
+    )
 }

@@ -2,10 +2,12 @@ package mihon.translation
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import li.joye.yakuyomi.engine.Pt
 import li.joye.yakuyomi.engine.RenderConfig
 import li.joye.yakuyomi.engine.Renderer
+import li.joye.yakuyomi.engine.RotRect
 import li.joye.yakuyomi.engine.TextLine
 import li.joye.yakuyomi.engine.TextOrientation
 import li.joye.yakuyomi.engine.TextRegion
@@ -210,6 +212,357 @@ class RenderingBoundaryTest {
                 )
             }
             assertArrayEquals(before, source.pixels())
+        } finally {
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun automaticFontAvoidsProtectedOriginalWhenSmallerInkFits() {
+        val source = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            // A neutral colored block stands for an original caption that must remain untouched.
+            for (y in 104 until 152) {
+                for (x in 80 until 100) setPixel(x, y, Color.BLUE)
+            }
+        }
+        val before = source.pixels()
+        val translated = locatedRegion(40f, 80f, 216f, 176f, "MMMM")
+        val protected = locatedRegion(80f, 104f, 100f, 152f, "").apply { preserveOriginal = true }
+        val config = RenderConfig(
+            orientation = TextOrientation.HORIZONTAL,
+            fontSizeMin = 12,
+            fontSizeMax = 40,
+            fontScale = 1f,
+            rowTrim = 0,
+            expandW = 1f,
+            expandH = 1f,
+            fontBorder = false,
+            colorMode = "mono",
+        )
+        fun protectedPixels(bitmap: Bitmap) = IntArray(20 * 48).also {
+            bitmap.getPixels(it, 0, 20, 80, 104, 20, 48)
+        }
+        val originalProtectedPixels = protectedPixels(source)
+        try {
+            // Establish that the fixture needs a smaller font, using public render calls and
+            // actual pixels. These controls do not inspect the renderer's private fit geometry.
+            val large = Renderer.render(
+                source,
+                listOf(translated),
+                config.copy(fontSizeMin = 40),
+                Typeface.MONOSPACE,
+            )
+            try {
+                assertFalse(
+                    "The preferred font must overlap the neutral protected block",
+                    originalProtectedPixels.contentEquals(protectedPixels(large)),
+                )
+            } finally {
+                large.recycle()
+            }
+            val small = Renderer.render(
+                source,
+                listOf(translated, protected),
+                config.copy(fontSizeMax = 12),
+                Typeface.MONOSPACE,
+            )
+            try {
+                assertFalse("The minimum font must still draw visible text", source.sameAs(small))
+                assertArrayEquals(originalProtectedPixels, protectedPixels(small))
+            } finally {
+                small.recycle()
+            }
+            // A fixed size that collides must remain a failure; the minimum is not negotiable.
+            assertThrows(IllegalStateException::class.java) {
+                Renderer.render(
+                    source,
+                    listOf(translated, protected),
+                    config.copy(fontSizeMin = 40),
+                    Typeface.MONOSPACE,
+                ).recycle()
+            }
+            assertArrayEquals(before, source.pixels())
+            // Automatic fitting must choose a safe smaller size, draw the complete translation
+            // and preserve every protected pixel without relaxing the configured minimum.
+            val rendered = Renderer.render(source, listOf(translated, protected), config, Typeface.MONOSPACE)
+            try {
+                assertFalse("Avoiding the block must not silently omit the translation", source.sameAs(rendered))
+                assertArrayEquals(originalProtectedPixels, protectedPixels(rendered))
+                assertArrayEquals(before, source.pixels())
+            } finally {
+                rendered.recycle()
+            }
+        } finally {
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun protectedOriginalWithNoSafeFontStillFailsAndPreservesSource() {
+        val source = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val before = source.pixels()
+        val translated = locatedRegion(40f, 80f, 216f, 176f, "MMMM")
+        val protected = locatedRegion(40f, 80f, 216f, 176f, "").apply { preserveOriginal = true }
+        val config = RenderConfig(
+            orientation = TextOrientation.HORIZONTAL,
+            fontSizeMin = 12,
+            fontSizeMax = 40,
+            fontScale = 1f,
+            rowTrim = 0,
+            expandW = 1f,
+            expandH = 1f,
+            fontBorder = false,
+            colorMode = "mono",
+        )
+        try {
+            val control = Renderer.render(source, listOf(translated), config, Typeface.MONOSPACE)
+            try {
+                assertFalse("The text must fit in the absence of protected pixels", source.sameAs(control))
+            } finally {
+                control.recycle()
+            }
+            assertThrows(IllegalStateException::class.java) {
+                Renderer.render(source, listOf(translated, protected), config, Typeface.MONOSPACE).recycle()
+            }
+            assertArrayEquals(before, source.pixels())
+        } finally {
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun protectedOriginalInRunWhitespaceMustRemainAccepted() {
+        val source = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            for (y in 104 until 152) {
+                for (x in 116 until 140) setPixel(x, y, Color.BLUE)
+            }
+        }
+        val before = source.pixels()
+        // Internal whitespace survives wrapping because this complete run fits on one line.
+        val translated = locatedRegion(40f, 80f, 216f, 176f, "M        M")
+        val protected = locatedRegion(116f, 104f, 140f, 152f, "").apply { preserveOriginal = true }
+        val config = RenderConfig(
+            orientation = TextOrientation.HORIZONTAL,
+            fontSizeMin = 20,
+            fontSizeMax = 20,
+            fontScale = 1f,
+            rowTrim = 0,
+            expandW = 1f,
+            expandH = 1f,
+            fontBorder = false,
+            colorMode = "mono",
+        )
+        fun protectedPixels(bitmap: Bitmap) = IntArray(24 * 48).also {
+            bitmap.getPixels(it, 0, 24, 116, 104, 24, 48)
+        }
+        try {
+            val control = Renderer.render(source, listOf(translated), config, Typeface.MONOSPACE)
+            try {
+                assertFalse("The unprotected control must draw both letters", source.sameAs(control))
+                assertArrayEquals(protectedPixels(source), protectedPixels(control))
+                // The protected rectangle occupies only whitespace, so adding protection must
+                // preserve the exact image accepted without that protection.
+                val rendered = Renderer.render(source, listOf(translated, protected), config, Typeface.MONOSPACE)
+                try {
+                    assertArrayEquals(control.pixels(), rendered.pixels())
+                    assertArrayEquals(before, source.pixels())
+                } finally {
+                    rendered.recycle()
+                }
+            } finally {
+                control.recycle()
+            }
+        } finally {
+            source.recycle()
+        }
+    }
+
+    @Test
+    fun rotatedAutomaticFontAvoidsProtectedOriginalWhenSmallerInkFits() {
+        // Rotating the horizontal case 90 degrees around (128,128) maps the protected
+        // rectangle (80,104)-(100,152) to page rectangle (104,80)-(152,100).
+        assertProtectedFontRecovery(
+            translated = locatedRegion(40f, 80f, 216f, 176f, "MMMM", angle = 90f),
+            orientation = TextOrientation.HORIZONTAL,
+            protectedLeft = 104,
+            protectedTop = 80,
+            protectedRight = 152,
+            protectedBottom = 100,
+        )
+    }
+
+    @Test
+    fun rotatedOutlineAutomaticFontAvoidsProtectedOriginalWhenSmallerInkFits() {
+        assertProtectedFontRecovery(
+            translated = locatedRegion(40f, 80f, 216f, 176f, "MMMM", angle = 90f),
+            orientation = TextOrientation.HORIZONTAL,
+            protectedLeft = 104,
+            protectedTop = 80,
+            protectedRight = 152,
+            protectedBottom = 100,
+            fontBorder = true,
+        )
+    }
+
+    @Test
+    fun verticalAutomaticFontAvoidsProtectedOriginalWhenSmallerInkFits() {
+        // A single glyph exercises the vertical-cell path, independently of TCY grouping.
+        // Its left stem crosses [112, 121] at 40 px but clears 121 at 12 px even with wider OEM overlay fonts.
+        assertProtectedFontRecovery(
+            translated = locatedRegion(80f, 40f, 176f, 216f, "M"),
+            orientation = TextOrientation.VERTICAL,
+            protectedLeft = 112,
+            protectedTop = 104,
+            protectedRight = 121,
+            protectedBottom = 152,
+        )
+    }
+
+    @Test
+    fun obliqueProtectedOriginalStillConstrainsFontFitting() {
+        val side = 256
+        val axis = 0.70710677f
+        val cx = 88f
+        val cy = 168f
+        val originalArea = RotRect(cx, cy, axis, -axis, 22f, 36f)
+        val protected = TextRegion(listOf(TextLine(originalArea.corners(), 1f)), "h", -45f, cx, cy, 22f, 36f)
+            .apply { preserveOriginal = true }
+        val translated = locatedRegion(32f, 80f, 224f, 176f, "MMMM", angle = -45f)
+        val config = RenderConfig(
+            orientation = TextOrientation.HORIZONTAL,
+            fontSizeMin = 12,
+            fontSizeMax = 44,
+            fontScale = 1f,
+            rowTrim = 0,
+            expandW = 1f,
+            expandH = 1f,
+            fontBorder = false,
+            colorMode = "mono",
+        )
+        val indices = (0 until side * side).filter {
+            val x = it % side + 0.5f - cx
+            val y = it / side + 0.5f - cy
+            kotlin.math.abs((x - y) * axis) < 11f && kotlin.math.abs((x + y) * axis) < 18f
+        }
+        val source = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            for (i in indices) setPixel(i % side, i / side, Color.BLUE)
+        }
+        try {
+            val preferred = config.copy(fontSizeMin = 44)
+            val control = Renderer.render(source, listOf(translated), preferred, Typeface.MONOSPACE)
+            try {
+                val pixels = control.pixels()
+                assertTrue(indices.any { pixels[it] != Color.BLUE })
+            } finally {
+                control.recycle()
+            }
+            assertThrows(IllegalStateException::class.java) {
+                Renderer.render(source, listOf(translated, protected), preferred, Typeface.MONOSPACE).recycle()
+            }
+            val rendered = Renderer.render(source, listOf(translated, protected), config, Typeface.MONOSPACE)
+            try {
+                val pixels = rendered.pixels()
+                assertFalse(source.sameAs(rendered))
+                assertTrue(indices.all { pixels[it] == Color.BLUE })
+            } finally {
+                rendered.recycle()
+            }
+        } finally {
+            source.recycle()
+        }
+    }
+
+    private fun assertProtectedFontRecovery(
+        translated: TextRegion,
+        orientation: TextOrientation,
+        protectedLeft: Int,
+        protectedTop: Int,
+        protectedRight: Int,
+        protectedBottom: Int,
+        fontBorder: Boolean = false,
+    ) {
+        val source = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            for (y in protectedTop until protectedBottom) {
+                for (x in protectedLeft until protectedRight) setPixel(x, y, Color.BLUE)
+            }
+        }
+        val before = source.pixels()
+        val protected = locatedRegion(
+            protectedLeft.toFloat(),
+            protectedTop.toFloat(),
+            protectedRight.toFloat(),
+            protectedBottom.toFloat(),
+            "",
+        ).apply { preserveOriginal = true }
+        val config = RenderConfig(
+            orientation = orientation,
+            fontSizeMin = 12,
+            fontSizeMax = 40,
+            fontScale = 1f,
+            colTrim = 0,
+            rowTrim = 0,
+            expandW = 1f,
+            expandH = 1f,
+            fontBorder = fontBorder,
+            colorMode = "mono",
+            tateChuYoko = false,
+        )
+        fun protectedPixels(bitmap: Bitmap): IntArray {
+            val width = protectedRight - protectedLeft
+            val height = protectedBottom - protectedTop
+            return IntArray(width * height).also {
+                bitmap.getPixels(it, 0, width, protectedLeft, protectedTop, width, height)
+            }
+        }
+        val originalProtectedPixels = protectedPixels(source)
+        try {
+            val large = Renderer.render(
+                source,
+                listOf(translated),
+                config.copy(fontSizeMin = 40),
+                Typeface.MONOSPACE,
+            )
+            try {
+                assertFalse(
+                    "The preferred glyphs must change the neutral protected pixels",
+                    originalProtectedPixels.contentEquals(protectedPixels(large)),
+                )
+            } finally {
+                large.recycle()
+            }
+            val small = Renderer.render(
+                source,
+                listOf(translated, protected),
+                config.copy(fontSizeMax = 12),
+                Typeface.MONOSPACE,
+            )
+            try {
+                assertFalse("The minimum font must still draw visible text", source.sameAs(small))
+                assertArrayEquals(originalProtectedPixels, protectedPixels(small))
+            } finally {
+                small.recycle()
+            }
+            assertThrows(IllegalStateException::class.java) {
+                Renderer.render(
+                    source,
+                    listOf(translated, protected),
+                    config.copy(fontSizeMin = 40),
+                    Typeface.MONOSPACE,
+                ).recycle()
+            }
+            assertArrayEquals(before, source.pixels())
+            val rendered = Renderer.render(source, listOf(translated, protected), config, Typeface.MONOSPACE)
+            try {
+                assertFalse("Recovery must draw the translation", source.sameAs(rendered))
+                assertArrayEquals(originalProtectedPixels, protectedPixels(rendered))
+                assertArrayEquals(before, source.pixels())
+            } finally {
+                rendered.recycle()
+            }
         } finally {
             source.recycle()
         }

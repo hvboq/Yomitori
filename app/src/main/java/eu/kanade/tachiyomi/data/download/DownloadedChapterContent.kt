@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
 import com.hippo.unifile.UniFile
+import mihon.core.archive.ArchiveReader
 import mihon.core.archive.archiveReader
 import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.util.system.ImageUtil
@@ -14,14 +15,14 @@ import java.io.InputStream
  *
  * Like the reader, this recognizes image names or a short image header. It does not decode images
  * or prove that every page is intact. Empty image files are excluded. Directories expose only their
- * direct image children; archive material under `.yakuyomi` is never a reader page. Archive header
+ * visible direct image children. Archives use the reader's hidden-entry filter. Archive header
  * enumeration and image probes are bounded so a metadata-only archive cannot cause an unbounded scan.
  */
 class DownloadedChapterContent(private val context: Context) {
 
     fun hasReadablePage(chapter: UniFile): Boolean = try {
         when {
-            chapter.isDirectory -> chapter.listFiles().orEmpty().any(::isReadableImageFile)
+            chapter.isDirectory -> chapter.listFiles().orEmpty().any { isReadableImageFile(it, visibleOnly = true) }
             chapter.isFile && chapter.extension == "cbz" -> hasReadableArchivePage(chapter)
             else -> false
         }
@@ -29,8 +30,8 @@ class DownloadedChapterContent(private val context: Context) {
         false
     }
 
-    fun isReadableImageFile(file: UniFile): Boolean = try {
-        file.isFile && isImageFile(file)
+    fun isReadableImageFile(file: UniFile, visibleOnly: Boolean = false): Boolean = try {
+        file.isFile && (!visibleOnly || !file.name.orEmpty().startsWith('.')) && isImageFile(file)
     } catch (_: Exception) {
         false
     }
@@ -50,7 +51,9 @@ class DownloadedChapterContent(private val context: Context) {
                     val name = file.name ?: throw IOException("Cannot identify existing chapter material")
                     if (isRecoveryName(name)) recoveryMaterialError()
                     if (!file.isFile) throw IOException("Existing chapter contains preserved or unknown directories")
-                    if (isImageFile(file)) throw IOException("The chapter already contains reader pages")
+                    if (!name.startsWith('.') && isImageFile(file)) {
+                        throw IOException("The chapter already contains reader pages")
+                    }
                 }
             }
             chapter.isFile && chapter.extension == "cbz" -> {
@@ -84,27 +87,27 @@ class DownloadedChapterContent(private val context: Context) {
     }
 
     private fun inspectArchive(archive: UniFile): ArchiveContent = archive.archiveReader(context).use { reader ->
+        inspectArchiveReader(reader)
+    }
+
+    internal fun inspectArchiveReader(
+        reader: ArchiveReader,
+        isImageStream: (InputStream) -> Boolean = { isImageHeader(it.readImageHeader()) },
+    ): ArchiveContent {
         var hasPage = false
         var hasRecoveryMaterial = false
-        var entryCount = 0
         var probeCount = 0
-        reader.useEntries { entries ->
-            entries.forEach { entry ->
-                if (++entryCount > MAX_ARCHIVE_ENTRIES) throw IOException("Archive entry limit exceeded")
-                val path = entry.name.replace('\\', '/').split('/')
-                if (path.any(::isRecoveryName)) hasRecoveryMaterial = true
-                val material = path.dropLast(1).any { it.equals(".yakuyomi", ignoreCase = true) }
-                if (entry.isFile && !material && !hasPage) {
-                    if (++probeCount > MAX_ARCHIVE_PROBES) throw IOException("Archive image probe limit exceeded")
-                    val stream = reader.getInputStream(entry.name)
-                        ?: throw IOException("Cannot inspect an archive entry")
-                    hasPage = stream.use {
-                        if (ImageUtil.isImage(entry.name)) it.read() != -1 else isImageHeader(it.readImageHeader())
-                    }
+        reader.forEachEntry(MAX_ARCHIVE_ENTRIES) { entry, openCurrentStream ->
+            val path = entry.name.replace('\\', '/').split('/')
+            if (path.any(::isRecoveryName)) hasRecoveryMaterial = true
+            if (entry.isFile && !hasPage && !entry.isTranslationMaterial()) {
+                if (++probeCount > MAX_ARCHIVE_PROBES) throw IOException("Archive image probe limit exceeded")
+                hasPage = openCurrentStream().use { stream ->
+                    if (ImageUtil.isImage(entry.name)) stream.read() != -1 else isImageStream(stream)
                 }
             }
         }
-        ArchiveContent(hasPage, hasRecoveryMaterial)
+        return ArchiveContent(hasPage, hasRecoveryMaterial)
     }
 
     private fun isImageHeader(header: ByteArray): Boolean =
@@ -133,7 +136,7 @@ class DownloadedChapterContent(private val context: Context) {
         "Preserved original material exists. Restore the original pages before downloading again.",
     )
 
-    private data class ArchiveContent(val hasPage: Boolean, val hasRecoveryMaterial: Boolean)
+    internal data class ArchiveContent(val hasPage: Boolean, val hasRecoveryMaterial: Boolean)
 
     private companion object {
         const val IMAGE_HEADER_BYTES = 32

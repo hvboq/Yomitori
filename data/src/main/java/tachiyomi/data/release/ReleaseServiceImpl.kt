@@ -13,6 +13,9 @@ import tachiyomi.domain.release.service.ReleaseService
 class ReleaseServiceImpl(
     private val networkService: NetworkHelper,
     private val json: Json,
+    private val supportedAbisProvider: () -> Array<String> = {
+        Build.SUPPORTED_ABIS.orEmpty().mapNotNull { it }.toTypedArray()
+    },
 ) : ReleaseService {
 
     override suspend fun latest(arguments: GetApplicationRelease.Arguments): Release? {
@@ -36,12 +39,14 @@ class ReleaseServiceImpl(
     }
 
     private fun getDownloadLink(release: GithubRelease, isFoss: Boolean): String? {
-        val map = release.assets.associate { asset ->
-            BUILD_TYPES.find { "-$it" in asset.name } to asset.downloadLink
-        }
+        val map = release.assets
+            .filter { it.name.endsWith(".apk", ignoreCase = true) }
+            .associate { asset ->
+                BUILD_TYPES.find { "-$it" in asset.name } to asset.downloadLink
+            }
 
         return if (!isFoss) {
-            map[Build.SUPPORTED_ABIS[0]] ?: map[null]
+            supportedAbisProvider().firstOrNull()?.let { map[it] } ?: map[null]
         } else {
             map[FOSS]
         }

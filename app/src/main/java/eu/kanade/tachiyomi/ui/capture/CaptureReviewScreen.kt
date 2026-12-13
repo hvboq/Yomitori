@@ -5,7 +5,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.hippo.unifile.UniFile
 import dev.icerock.moko.resources.StringResource
-import eu.kanade.tachiyomi.util.storage.DiskUtil
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
+import eu.kanade.tachiyomi.data.translation.PageTranslator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +24,8 @@ import tachiyomi.i18n.MR
 import tachiyomi.source.local.LocalSource
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
+import java.util.Locale
 
 /*
  * Yakuyomi 擷取漫畫：連續截圖「停止」後的**確認模式**。
@@ -28,11 +33,11 @@ import uy.kohesive.injekt.api.get
  * ★ 2026-07 重構：這裡**不再是獨立 Screen**。確認頁被拆成「model（本檔）＋ 一個 composable 面板
  * （[eu.kanade.presentation.capture.CaptureReviewScreenContent]）」，由 [CaptureScreen] 以 [CaptureMode]
  * 模式切換的方式疊在**常駐的 WebView 之上**——推獨立 Screen 會讓 CaptureScreen 的 composition 被 dispose、
- * WebView 連同捲動/登入/JS 狀態一併重建（「繼續擷取」回去變 about:blank）。model 的邏輯（掃圖/重編號/
+ * WebView 連同捲動/登入/JS 狀態一併重建（「繼續擷取」回去變 about:blank）。model 的邏輯（掃圖/
  * 刪選取/放棄 session/插入/重截/儲存）原封不動沿用，只是改成可 [configure] 重設書名/章名/session 頁碼。
  *
  * 純檢視 + 剔除壞頁 + 儲存：掃 `<local>/<書名>/<章名>/` 下的截圖，3 欄網格 + 順序標號 + 勾選刪除，
- * 儲存時把剩餘頁重新編號成連續 001/002…（無缺號）→ 跳到該 local 漫畫詳情頁。
+ * 網格按閱讀順序標號；儲存時保留檔名以及繫於檔名的原圖和翻譯素材。
  * 只操作該書/章夾內的圖檔，不碰別處。
  */
 
@@ -84,12 +89,12 @@ class CaptureReviewViewModel(
     private val context: Application = Injekt.get(),
 ) : ViewModel() {
 
-    // 章夾定位用「安全檔名」（與 CaptureViewModel.saveCapture 落地時同一套 sanitise）。
     // ★ 改成 var：本 model 的實例跟著常駐的 CaptureScreen 活著（不再每次進確認頁 new 一個），
     // 進入確認模式時由 [configure] 設定當下的書名/章名/本次 session 頁碼。
-    private var safeBook = ""
-    private var safeChapter = ""
-    private var title = ""
+    private var book = CaptureFolder("")
+    private val safeBook get() = book.folderName
+    private var chapter = CaptureFolder("")
+    private val safeChapter get() = chapter.folderName
 
     // 本次連續截圖存下的頁碼（供 [discardSession] 只刪這批）。
     private var sessionPages: List<Int> = emptyList()
@@ -99,22 +104,25 @@ class CaptureReviewViewModel(
 
     private val _events = Channel<CaptureReviewEvent>()
     val events = _events.receiveAsFlow()
+    private var loadJob: Job? = null
+    private var loadGeneration: Long = 0L
 
     /**
      * 進入確認模式前設定目標章夾與本次 session 頁碼，並重掃該章夾。
      * 每次由 [CaptureScreen] 切到 [CaptureMode.REVIEW] 時呼叫（含連續截圖停止、單張重截/插入完成後回來）。
      * 重設勾選（上一輪的選取不該殘留），[loadPages] 會把 loading 關掉並帶新的 reloadKey 破縮圖快取。
      */
-    fun configure(
-        bookName: String,
-        chapterName: String,
+    internal fun configure(
+        book: CaptureFolder,
+        chapter: CaptureFolder,
         sessionPages: List<Int>,
         stopReason: CaptureStopReason? = null,
         stopDetail: CaptureSaveError? = null,
     ) {
-        this.safeBook = DiskUtil.buildValidFilename(bookName.trim())
-        this.safeChapter = DiskUtil.buildValidFilename(chapterName.trim())
-        this.title = bookName.trim()
+        loadJob?.cancel()
+        loadGeneration++
+        this.book = book
+        this.chapter = chapter
         this.sessionPages = sessionPages.toList()
         _state.update {
             CaptureReviewState(
@@ -129,38 +137,52 @@ class CaptureReviewViewModel(
     }
 
     /** 定位 `<local>/<safeBook>/<safeChapter>/`（任一層缺 → null）。 */
-    private fun chapterDir(): UniFile? =
+    private fun chapterDir(
+        targetBook: CaptureFolder = book,
+        targetChapter: CaptureFolder = chapter,
+    ): UniFile? =
         storageManager.getLocalSourceDirectory()
-            ?.findFile(safeBook)?.takeIf { it.isDirectory }
-            ?.findFile(safeChapter)?.takeIf { it.isDirectory }
+            ?.let { targetBook.directory(it) }
+            ?.let { targetChapter.directory(it) }
 
     /**
-     * 掃該章夾內的圖檔（png/jpg/webp）、依名稱排序（截圖零填充 3 位 → 字串排序＝頁序）。
+     * 掃該章夾內的圖檔（png/jpg/webp）、按閱讀器相同的自然順序排序。
      * 網址先讀整章 meta（`.yakuyomi_meta.json`，[readMeta] 一次）→ 每頁 `map[basename]`；
      * meta 沒有該頁 → **fallback** 讀舊 `NNN.url` sidecar（相容既有那批、不用重截）；都無＝null。
      */
     private fun scanPages(dir: UniFile): List<CapturePage> {
         val files = dir.listFiles().orEmpty()
         val meta = readMeta(dir)
-        return files
-            .filter { !it.isDirectory && isImageName(it.name) }
-            .sortedBy { it.name.orEmpty().lowercase() }
+        return sortedCapturePages(files)
             .map { file ->
                 val base = file.name.orEmpty().substringBeforeLast('.')
                 val url = meta[base]
                     ?: files.firstOrNull { it.name == "$base.url" }
-                        ?.let { sidecar -> runCatching { readSidecar(sidecar) }.getOrNull() }
+                        ?.let { sidecar ->
+                            try {
+                                readCaptureSidecarUrl(dir, sidecar, "$base.url")
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Error) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
                 CapturePage(file, file.name.orEmpty(), url)
             }
     }
 
-    private fun readSidecar(file: UniFile): String? =
-        file.openInputStream().use { it.readBytes().toString(Charsets.UTF_8).trim() }
-            .takeIf { it.isNotEmpty() }
-
     fun loadPages() {
-        viewModelScope.launch {
-            val pages = withIOContext { chapterDir()?.let(::scanPages).orEmpty() }
+        loadJob?.cancel()
+        val generation = ++loadGeneration
+        val targetBook = book
+        val targetChapter = chapter
+        loadJob = viewModelScope.launch {
+            val pages = withIOContext {
+                chapterDir(targetBook, targetChapter)?.let(::scanPages).orEmpty()
+            }
+            if (generation != loadGeneration) return@launch
             _state.update { s ->
                 val uris = pages.map { it.uri }.toSet()
                 s.copy(
@@ -173,11 +195,23 @@ class CaptureReviewViewModel(
         }
     }
 
-    /** 對某頁發起重截：帶該頁記錄的網址 [CapturePage.url] + 章夾定位 + 檔名，切到單張擷取模式。 */
+    /** 對某頁發起重截：帶該頁記錄的網址 [CapturePage.url] + 章夾定位 + 檔名，切到單張擷取模式（僅 .png 頁支援）。 */
     fun reCapture(page: CapturePage) {
+        if (_state.value.saving) return
+        if (!page.name.endsWith(".png", ignoreCase = true)) return
+        val index = _state.value.pages.indexOf(page)
+        if (index < 0) return
         viewModelScope.launch {
             _events.send(
-                CaptureReviewEvent.ReCapture(ReCaptureTarget(page.url, safeBook, safeChapter, page.name)),
+                CaptureReviewEvent.ReCapture(
+                    ReCaptureTarget(
+                        page.url,
+                        safeBook,
+                        safeChapter,
+                        page.name,
+                        index + 1,
+                    ),
+                ),
             )
         }
     }
@@ -185,18 +219,24 @@ class CaptureReviewViewModel(
     /**
      * 在某頁前/後插入一張新截圖：算出插入位置頁碼（before＝該頁頁碼 N、after＝N+1）→ 切到單張擷取模式，
      * 並帶被長按那頁的網址 [CapturePage.url]（有記網址才 loadUrl 過去、否則 WebView 保持現狀讓使用者自己捲）。
-     * 頁碼取自檔名（`003.png` → 3；解析不到＝忽略）。實際騰位與存檔在 [CaptureViewModel.saveInsert]。
+     * 以目前的閱讀順序顯示頁碼，存檔時依目標檔名定位。
      */
     fun insert(page: CapturePage, before: Boolean) {
-        val pageNo = page.name.substringBeforeLast('.').toIntOrNull() ?: return
+        if (_state.value.saving) return
+        val index = _state.value.pages.indexOf(page)
+        if (index < 0) return
+        val pageNo = index + 1
         val insertAt = if (before) pageNo else pageNo + 1
         viewModelScope.launch {
-            _events.send(CaptureReviewEvent.Insert(InsertTarget(safeBook, safeChapter, insertAt, page.url)))
+            _events.send(
+                CaptureReviewEvent.Insert(InsertTarget(safeBook, safeChapter, insertAt, page.url, page.name, before)),
+            )
         }
     }
 
     /** 切換某頁的勾選（要刪的）。 */
     fun toggleSelection(uri: String) {
+        if (_state.value.saving) return
         _state.update { s ->
             val sel = s.selected.toMutableSet()
             if (!sel.add(uri)) sel.remove(uri)
@@ -204,69 +244,105 @@ class CaptureReviewViewModel(
         }
     }
 
-    /** 刪除已勾選的圖檔（連同 legacy `.url` sidecar + 整章 meta 內該頁 entry，免留孤兒）→ 重新掃、更新網格。 */
     fun deleteSelected() {
-        val selected = _state.value.selected
-        if (selected.isEmpty()) return
+        val state = _state.value
+        if (state.saving || state.loading) return
+        val targets = state.pages.filter { it.uri in state.selected }.map { it.name }
+        if (targets.isEmpty()) return
+        val targetBook = book
+        val targetChapter = chapter
+        _state.update { it.copy(saving = true) }
         viewModelScope.launch {
-            withIOContext {
-                val dir = chapterDir() ?: return@withIOContext
-                val meta = readMeta(dir)
-                _state.value.pages
-                    .filter { it.uri in selected }
-                    .forEach { page ->
-                        runCatching { page.file.delete() }
-                        val base = page.name.substringBeforeLast('.')
-                        runCatching { dir.findFile("$base.url")?.delete() }
-                        meta.remove(base)
-                    }
-                writeMeta(context, dir, meta)
+            try {
+                if (!deletePages(targets, targetBook, targetChapter)) {
+                    _events.send(CaptureReviewEvent.Error(MR.strings.capture_review_save_failed))
+                }
+            } finally {
+                _state.update { it.copy(saving = false) }
             }
-            _state.update { it.copy(selected = emptySet()) }
-            loadPages()
+            if (book == targetBook && chapter == targetChapter) {
+                loadPages()
+            }
         }
     }
 
-    /**
-     * 放棄這次連續截圖：刪掉本 session 截的頁（[sessionPages] 對應的 `%03d.png`／其他副檔名同 basename 圖 + `%03d.url`），
-     * 只在該章夾內、存在才刪、找不到＝no-op；**不動接續截圖前既有的其他頁** → 發 Back 事件回擷取模式（WebView 不動）。
-     */
     fun discardSession() {
+        val state = _state.value
+        if (state.saving) return
+        val names = sessionPages.distinct().map { "%03d.png".format(Locale.US, it) }
+        val targetBook = book
+        val targetChapter = chapter
+        _state.update { it.copy(saving = true) }
         viewModelScope.launch {
-            withIOContext {
-                val dir = chapterDir() ?: return@withIOContext
-                val targets = sessionPages.map { "%03d".format(it) }.toSet()
-                dir.listFiles().orEmpty()
-                    .filter { !it.isDirectory }
-                    .filter {
-                        val name = it.name.orEmpty()
-                        val base = name.substringBeforeLast('.')
-                        base in targets && (isImageName(name) || name.endsWith(".url"))
-                    }
-                    .forEach { file -> runCatching { file.delete() } }
-                // 整章 meta 同步移除本 session 頁的網址 entry（免留孤兒）。
-                val meta = readMeta(dir)
-                targets.forEach { meta.remove(it) }
-                writeMeta(context, dir, meta)
+            var deleted = false
+            try {
+                deleted = deletePages(names, targetBook, targetChapter)
+                if (deleted) {
+                    _events.send(CaptureReviewEvent.Back)
+                } else {
+                    _events.send(CaptureReviewEvent.Error(MR.strings.capture_review_save_failed))
+                }
+            } finally {
+                _state.update { it.copy(saving = false) }
             }
-            _events.send(CaptureReviewEvent.Back)
+            if (!deleted && book == targetBook && chapter == targetChapter) {
+                loadPages()
+            }
         }
     }
 
-    /**
-     * 把剩餘頁重新編號成連續 001/002…（兩階段防覆蓋）→ 找到該 local 漫畫 → 發導覽事件。
-     *
-     * ★ 找不到漫畫時（2026-07 修）：**留在確認頁**、復位 [CaptureReviewState.saving]、發 [CaptureReviewEvent.Error]
-     * 讓畫面層講一聲。舊版直接發 [CaptureReviewEvent.Back]＝畫面無聲切回擷取模式，使用者以為自己誤觸，
-     * 也不知道重新編號其實已經做完了。
-     */
+    private suspend fun deletePages(
+        names: List<String>,
+        targetBook: CaptureFolder = book,
+        targetChapter: CaptureFolder = chapter,
+    ): Boolean = withIOContext {
+        val dir = chapterDir(targetBook, targetChapter) ?: return@withIOContext false
+        val translator = PageTranslator(context)
+        editCapturedChapter(targetBook.folderName, targetChapter.folderName) {
+            var succeeded = true
+            val removed = mutableSetOf<String>()
+            for (name in names) {
+                try {
+                    if (translator.deleteCapturedPage(dir, name)) removed.add(name.substringBeforeLast('.'))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    succeeded = false
+                }
+            }
+            if (removed.isEmpty()) return@editCapturedChapter succeeded
+            val files = dir.listFiles() ?: return@editCapturedChapter false
+            val surviving = files.filter { it.isFile && translator.isReaderPageImageName(it.name) }
+                .mapTo(hashSetOf()) { it.name.orEmpty().substringBeforeLast('.').lowercase() }
+            val deletedUrls = mutableMapOf<String, String?>()
+            for (stem in removed) {
+                if (stem.lowercase() in surviving) continue
+                val sidecar = files.firstOrNull { it.name == "$stem.url" }
+                val deletedSidecar = sidecar == null || LocalChapterStorage.deleteContainedFile(
+                    dir,
+                    sidecar,
+                    "$stem.url",
+                    allowDotFile = false,
+                )
+                if (!deletedSidecar) {
+                    succeeded = false
+                }
+                deletedUrls[stem] = null
+            }
+            val urlsSaved = deletedUrls.isEmpty() || updateMetaUrls(context, dir, deletedUrls)
+            succeeded && urlsSaved
+        }
+    }
+
+    /** Page names identify retained originals and OCR state. Review only numbers the visible grid. */
     fun save() {
-        if (_state.value.saving) return
+        if (_state.value.saving || _state.value.loading) return
+        val targetBook = book
+        val targetChapter = chapter
+        _state.update { it.copy(saving = true) }
         viewModelScope.launch {
-            _state.update { it.copy(saving = true) }
             val mangaId = withIOContext {
-                chapterDir()?.let { renumber(it) }
-                findLocalMangaId()
+                chapterDir(targetBook, targetChapter)?.let { findLocalMangaId(targetBook) }
             }
             if (mangaId != null) {
                 _events.send(CaptureReviewEvent.OpenManga(mangaId))
@@ -278,68 +354,37 @@ class CaptureReviewViewModel(
     }
 
     /**
-     * 依目前順序把整章重新編號成連續 001/002…。兩階段避免 001→002 覆蓋衝突：
-     * 先全部改成暫名 `__tmp_NNN`，再由暫名（保留順序）改成最終 `NNN`。副檔名逐檔保留。
-     * legacy `.url` sidecar 跟著圖一起連帶改名（同一暫名索引，不留孤兒）；整章 meta 則於重排後**整批重建**：
-     * 新頁碼 001,002… 對應 [scanPages] 當前順序第 1,2… 頁的網址（scanPages 已把 meta/legacy 網址填進 [CapturePage.url]）。
-     */
-    private fun renumber(dir: UniFile) {
-        // 重排前先抓當前順序（含每頁網址）——後面拿來重建 meta。
-        val ordered = scanPages(dir)
-        // 階段一：目前順序 → 暫名（零填充保順序）；圖 + 其 legacy .url sidecar 用同一索引一起改。
-        ordered.forEachIndexed { i, page ->
-            renameOrCopy(dir, page.file, "%s%03d.%s".format(TMP_PREFIX, i + 1, extOf(page.name)))
-            val base = page.name.substringBeforeLast('.')
-            dir.listFiles().orEmpty().firstOrNull { it.name == "$base.url" }?.let { sidecar ->
-                renameOrCopy(dir, sidecar, "%s%03d.url".format(TMP_PREFIX, i + 1))
-            }
-        }
-        // 階段二：暫名（依名稱＝順序）→ 最終 NNN；.url 亦在其列（extOf 保留副檔名 url）。
-        dir.listFiles().orEmpty()
-            .filter { !it.isDirectory && it.name.orEmpty().startsWith(TMP_PREFIX) }
-            .sortedBy { it.name.orEmpty() }
-            .forEach { file ->
-                val name = file.name.orEmpty()
-                val idx = name.removePrefix(TMP_PREFIX).substringBefore('.').toIntOrNull() ?: return@forEach
-                renameOrCopy(dir, file, "%03d.%s".format(idx, extOf(name)))
-            }
-        // 重建整章 meta：新頁碼 i+1 ← 原順序第 i 頁的網址（空網址略過）。整批截斷回寫 → 與新編號一致、無孤兒。
-        val rebuilt = mutableMapOf<String, String>()
-        ordered.forEachIndexed { i, page ->
-            val u = page.url?.trim().orEmpty()
-            if (u.isNotEmpty()) rebuilt["%03d".format(i + 1)] = u
-        }
-        writeMeta(context, dir, rebuilt)
-    }
-
-    /** 改名；[UniFile.renameTo] 失敗（回 false / 丟例外）→ 退回 copy 到新名 + 刪舊檔。 */
-    private fun renameOrCopy(dir: UniFile, file: UniFile, newName: String) {
-        if (runCatching { file.renameTo(newName) }.getOrDefault(false)) return
-        val dest = dir.createFile(newName) ?: return
-        runCatching {
-            file.openInputStream().use { input ->
-                dest.openOutputStream().use { output -> input.copyTo(output) }
-            }
-            file.delete()
-        }
-    }
-
-    /**
      * 找該 local 漫畫並取 id：LocalSource 的 manga url ＝書名夾名（[safeBook]）。
      * [NetworkToLocalManga] 依 (source, url) 找既有列，沒有就插一列並回傳帶 id 的 [Manga]。
      */
-    private suspend fun findLocalMangaId(): Long? = runCatching {
-        val manga = Manga.create().copy(url = safeBook, title = title, source = LocalSource.ID)
+    private suspend fun findLocalMangaId(targetBook: CaptureFolder = book): Long? = try {
+        val manga = Manga.create().copy(url = targetBook.folderName, title = targetBook.title, source = LocalSource.ID)
         networkToLocalManga(manga).id
-    }.getOrNull()
-
-    private fun extOf(name: String): String = name.substringAfterLast('.', "png")
-
-    private fun isImageName(name: String?): Boolean =
-        (name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXTS
-
-    companion object {
-        private const val TMP_PREFIX = "__tmp_"
-        private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp")
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
+}
+
+internal const val MAX_CAPTURE_SIDECAR_BYTES = 64 * 1024
+
+internal fun readCaptureSidecarUrl(dir: UniFile, file: UniFile, expectedName: String): String? {
+    LocalChapterStorage.requireContainedFile(
+        dir,
+        file,
+        expectedName = expectedName,
+        allowDotFile = false,
+        message = "Invalid capture sidecar file: $expectedName",
+    )
+    val expectedSize = file.length()
+    if (expectedSize > MAX_CAPTURE_SIDECAR_BYTES) {
+        throw IOException("Capture sidecar exceeds maximum size ($MAX_CAPTURE_SIDECAR_BYTES bytes)")
+    }
+    val input = LocalChapterStorage.openInputStreamNoFollow(file)
+        ?: throw IOException("Cannot open capture sidecar: $expectedName")
+    val bytes = input.use { LocalSource.readBoundedMetadataBytes(it, MAX_CAPTURE_SIDECAR_BYTES) }
+    return sanitizeCaptureWebUrl(bytes.toString(Charsets.UTF_8).trim())
 }

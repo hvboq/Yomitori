@@ -8,6 +8,7 @@ import android.graphics.Color
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
 import eu.kanade.tachiyomi.data.translation.CompletionManifestCodec
 import eu.kanade.tachiyomi.data.translation.OcrProgressCodec
 import eu.kanade.tachiyomi.data.translation.OriginalMaterial
@@ -320,10 +321,7 @@ class CapturedSourceIntegrationTest {
         val isolatedContext = object : ContextWrapper(target) {
             override fun getFilesDir(): File = isolatedFiles
         }
-        val storageField = TranslationEngineConfig::class.java.getDeclaredField("storagePreferences").apply {
-            isAccessible = true
-        }
-        val originalStorage = storageField.get(TranslationEngineConfig)
+        val originalStorage = TranslationEngineConfig.storagePreferencesOverride
         val memoryStorage = StoragePreferences(
             object : FolderProvider {
                 override fun directory(): File = directory
@@ -333,8 +331,8 @@ class CapturedSourceIntegrationTest {
         )
         var fixture: Fixture? = null
         try {
-            storageField.set(TranslationEngineConfig, memoryStorage)
-            assertSame(memoryStorage, storageField.get(TranslationEngineConfig))
+            TranslationEngineConfig.storagePreferencesOverride = memoryStorage
+            assertSame(memoryStorage, TranslationEngineConfig.storagePreferences)
             // Satisfy only the public presence gate in our ContextWrapper. The warmed injected
             // engine never parses these private one-byte placeholders or loads actual models.
             val models = File(isolatedFiles, "models").apply { check(mkdir()) }
@@ -351,8 +349,8 @@ class CapturedSourceIntegrationTest {
                 withContext(NonCancellable) { fixture?.close() }
             } finally {
                 try {
-                    storageField.set(TranslationEngineConfig, originalStorage)
-                    assertSame(originalStorage, storageField.get(TranslationEngineConfig))
+                    TranslationEngineConfig.storagePreferencesOverride = originalStorage
+                    assertSame(originalStorage, TranslationEngineConfig.storagePreferencesOverride)
                 } finally {
                     check(directory.canonicalFile.parentFile == target.cacheDir.canonicalFile)
                     assertTrue("Cannot remove owned capture fixture", directory.deleteRecursively())
@@ -366,7 +364,7 @@ class CapturedSourceIntegrationTest {
         val chapter = requireNotNull(UniFile.fromFile(directory))
         val materials = File(directory, ".yakuyomi").apply { check(mkdir()) }
         val store get() = PartialPageStore.forUniFile(context, chapter, requireNotNull(UniFile.fromFile(materials)))
-        private val preferences = TranslationPreferences(InMemoryPreferenceStore())
+        private val preferences = TranslationPreferences(fixtureProviderStore("captured-source-integration"))
         private val service = TranslationEngineService(context).also {
             field("translationPreferences").set(it, preferences)
             val signature = TranslationEngineService::class.java.getDeclaredMethod(
@@ -392,7 +390,20 @@ class CapturedSourceIntegrationTest {
             return engine
         }
 
-        suspend fun capture(bytes: ByteArray) = translator.replaceCapturedSource(chapter, TARGET, bytes)
+        suspend fun capture(bytes: ByteArray) {
+            val revisionFile = File(materials, NightSourceRevision.fileName(TARGET))
+            val oldRevision = revisionFile.takeIf { it.isFile }?.readBytes()?.let(NightSourceRevision::decode)
+            translator.replaceCapturedSource(chapter, TARGET, bytes)
+            val currentRevision = NightSourceRevision.decode(revisionFile.readBytes())
+            assertTrue("Capture must commit the new Night source revision", currentRevision.committed)
+            assertEquals(NightSourceRevision.Kind.SOURCE, currentRevision.kind)
+            val capturedEpoch = NightSourceRevision.capturedEpoch(requireNotNull(UniFile.fromFile(materials)), TARGET)
+            assertNotNull("Capture must commit an epoch", capturedEpoch)
+            assertEquals(capturedEpoch, currentRevision.capturedEpoch)
+            if (oldRevision != null) {
+                assertFalse("Capture must replace the old Night source revision", oldRevision.id == currentRevision.id)
+            }
+        }
         suspend fun translate() = translator.translateSinglePage(chapter, TARGET, METHOD)
 
         fun seed(name: String, complete: Boolean, legacy: Boolean = false): PartialPageStore.State {
@@ -456,7 +467,8 @@ class CapturedSourceIntegrationTest {
         }
 
         fun targetAssets(siblingPaths: Set<String>): Map<String, ByteArray> = snapshot().filterKeys {
-            it !in siblingPaths && (it == TARGET || it.startsWith(".yakuyomi/"))
+            it !in siblingPaths && it != ".yakuyomi/${NightSourceRevision.fileName(TARGET)}" &&
+                (it == TARGET || it.startsWith(".yakuyomi/"))
         }
 
         fun assertFreshCapture(expected: ByteArray) {

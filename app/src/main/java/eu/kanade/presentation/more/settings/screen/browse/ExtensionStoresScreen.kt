@@ -11,6 +11,7 @@ import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.more.settings.screen.browse.components.ExtensionStoreConfirmDialog
 import eu.kanade.presentation.more.settings.screen.browse.components.ExtensionStoreCreateDialog
 import eu.kanade.presentation.more.settings.screen.browse.components.ExtensionStoreDeleteDialog
+import eu.kanade.presentation.more.settings.screen.browse.components.ExtensionStoreTrustDialog
 import eu.kanade.presentation.more.settings.screen.browse.components.ExtensionStoresScreen
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.util.system.copyToClipboard
@@ -46,6 +47,11 @@ class ExtensionStoresScreen(
             onCopy = { context.copyToClipboard(it.indexUrl, it.indexUrl) },
             onOpenWebsite = { it.contact.website.let(context::openInBrowser) },
             onOpenDiscord = { it.contact.discord?.let(context::openInBrowser) },
+            onClickTrust = { store ->
+                store.approvableSigningKey?.let { key ->
+                    viewModel.showDialog(ExtensionStoreDialog.Trust(store = store, expectedSigningKey = key))
+                }
+            },
             onClickDelete = { viewModel.showDialog(ExtensionStoreDialog.Delete(it)) },
             onClickRefresh = { viewModel.refreshRepos() },
             navigateUp = navigator::pop,
@@ -68,6 +74,16 @@ class ExtensionStoresScreen(
                     onDelete = { viewModel.deleteRepo(dialog.store.indexUrl) },
                     storeName = dialog.store.name,
                     storeIndexUrl = dialog.store.indexUrl,
+                )
+            }
+            is ExtensionStoreDialog.Trust -> {
+                ExtensionStoreTrustDialog(
+                    onDismissRequest = viewModel::dismissDialog,
+                    onTrust = { viewModel.trustRepoSigningKey(dialog.store.indexUrl, dialog.expectedSigningKey) },
+                    store = dialog.store,
+                    expectedSigningKey = dialog.expectedSigningKey,
+                    processing = dialog.processing,
+                    errorMessage = dialog.errorMessage,
                 )
             }
             is ExtensionStoreDialog.Confirm -> {

@@ -15,6 +15,7 @@ import li.joye.yakuyomi.engine.EngineTrace
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 進階診斷用 trace 記錄器（**預設關**，由「翻譯設定 → 診斷紀錄」開關控制；見 [TranslationPreferences.diagnosticLog]）。
@@ -134,12 +135,47 @@ object TraceLog {
                 m.groupValues[1] + "<redacted>" + m.groupValues[3]
             }
         }
+        out = AUTH_HEADER.replace(out) { m ->
+            if (m.groupValues[4] == "<key-redacted>") {
+                m.value
+            } else {
+                val scheme = m.groupValues[3]
+                if (scheme.isNotEmpty()) {
+                    "${m.groupValues[1]}${m.groupValues[2]}$scheme <key-redacted>"
+                } else {
+                    "${m.groupValues[1]}${m.groupValues[2]}<key-redacted>"
+                }
+            }
+        }
+        out = SENSITIVE_QUERY_PARAM.replace(out) { m ->
+            if (m.groupValues[2] == "<key-redacted>") {
+                m.value
+            } else {
+                "${m.groupValues[1]}<key-redacted>"
+            }
+        }
         out = KEY_LIKE.replace(out, "<key-redacted>")
         return out
     }
 
     private val LEGACY_SIG = Regex("""(ensureEngine\.rebuild sig=)(.*?)( hadEngine=)""")
-    private val KEY_LIKE = Regex("""\b(sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{30,})""")
+    private val KEY_LIKE = Regex(
+        """\b(?:sk-(?:ant-[A-Za-z0-9_\-]{12,}|[A-Za-z0-9_\-]{16,})|""" +
+            """AIza[0-9A-Za-z_\-]{30,}|""" +
+            """gsk_[A-Za-z0-9_\-]{20,}|""" +
+            """xai-[A-Za-z0-9_\-]{20,}|""" +
+            """hf_[A-Za-z0-9]{20,}|""" +
+            """gh[pousr]_[A-Za-z0-9]{20,}|""" +
+            """github_pat_[A-Za-z0-9_]{20,})""",
+    )
+    private val AUTH_HEADER = Regex(
+        """(?i)\b(Proxy-Authorization|Authorization)([ \t]*[:=][ \t]*)""" +
+            """(?:(Bearer|Basic|Token)[ \t]+)?([^\s,;"'&]+)""",
+    )
+    private val SENSITIVE_QUERY_PARAM = Regex(
+        """(?i)([?&](?:api[_-]?key|key|access_token|refresh_token|client_secret|""" +
+            """password|passwd|jwt|token)=)([^&\s#"']+)""",
+    )
 
     private fun buildLine(ctx: Context, tag: String, msg: String): String {
         val t = System.currentTimeMillis() - startTime
@@ -195,12 +231,25 @@ object TraceLog {
      * 只有紀錄 → 單檔 [Intent.ACTION_SEND]（text/plain，跟以前一樣）；有 tombstone → [Intent.ACTION_SEND_MULTIPLE]。
      * 診斷紀錄沒開過、但有 tombstone 時只送 tombstone。兩種都沒有或分享失敗回 false。
      */
-    fun shareLog(context: Context): Boolean {
+    @JvmOverloads
+    fun shareLog(context: Context, includeTombstone: Boolean = true): Boolean {
         val dir = File(context.filesDir, DIR)
         val cur = File(dir, FILE)
         val prev = File(dir, PREV_FILE)
-        val tombstone = NativeCrashReporter.savedTombstones(context).firstOrNull()
-            ?.takeIf { System.currentTimeMillis() - it.lastModified() <= TOMBSTONE_SHARE_MAX_AGE_MS }
+        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull()
+        val tombstone = if (includeTombstone && canonicalDir != null) {
+            NativeCrashReporter.savedTombstones(context).firstOrNull()
+                ?.takeIf { System.currentTimeMillis() - it.lastModified() <= TOMBSTONE_SHARE_MAX_AGE_MS }
+                ?.takeIf { candidate ->
+                    runCatching {
+                        !Files.isSymbolicLink(candidate.toPath()) &&
+                            candidate.isFile &&
+                            candidate.canonicalFile.parentFile == canonicalDir
+                    }.getOrDefault(false)
+                }
+        } else {
+            null
+        }
         if (!cur.exists() && !prev.exists() && tombstone == null) return false
         return runCatching {
             val uris = ArrayList<Uri>()
@@ -229,7 +278,7 @@ object TraceLog {
                     flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
                 }
                 Intent.createChooser(send, context.stringResource(MR.strings.action_share)).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
             context.startActivity(intent)

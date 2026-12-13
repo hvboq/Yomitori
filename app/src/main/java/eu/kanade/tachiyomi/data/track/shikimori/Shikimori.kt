@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.DeletableTracker
+import eu.kanade.tachiyomi.data.track.executeOAuthLogin
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.data.track.shikimori.dto.SMOAuth
 import kotlinx.serialization.json.Json
@@ -118,16 +119,22 @@ class Shikimori(id: Long) : BaseTracker(id, "Shikimori"), DeletableTracker {
     override suspend fun login(username: String, password: String) = login(password)
 
     suspend fun login(code: String) {
-        try {
-            val oauth = api.accessToken(code)
-            interceptor.newAuth(oauth)
-            val user = api.getCurrentUser()
-            saveDisplayUsername(user.nickname)
-            saveCredentials(user.id, oauth.accessToken)
-        } catch (e: Throwable) {
-            logout()
-        }
+        executeOAuthLogin(
+            trackerName = name,
+            authenticate = {
+                val oauth = api.accessToken(code)
+                val user = api.getCurrentUser(oauth.accessToken)
+                oauth to user
+            },
+            commit = { oauth, user ->
+                interceptor.newAuth(oauth)
+                saveDisplayUsername(user.nickname)
+                saveCredentials(user.id, oauth.accessToken)
+            },
+        )
     }
+
+    fun consumeOAuthState(state: String?): Boolean = api.consumeOAuthState(state)
 
     fun saveToken(oauth: SMOAuth?) {
         trackPreferences.trackToken(this).set(json.encodeToString(oauth))

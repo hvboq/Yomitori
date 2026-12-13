@@ -118,24 +118,32 @@ suspend fun Call.awaitSuccess(): Response {
     return response
 }
 
+object InternalSubRequestTag
+
 fun OkHttpClient.newCachelessCallWithProgress(
     request: Request,
     listener: ProgressListener,
     existingSize: Long = 0L,
 ): Call {
+    val rangedRequest = if (existingSize > 0 && request.header("Range") == null) {
+        request.newBuilder()
+            .header("Range", "bytes=$existingSize-")
+            .build()
+    } else {
+        request
+    }
+
     val progressClient = newBuilder()
         .cache(null)
         .addNetworkInterceptor { chain ->
-            val request = chain.request()
-                .newBuilder()
-                .apply {
-                    if (existingSize > 0 && request.header("Range") == null) {
-                        header("Range", "bytes=$existingSize-")
-                    }
-                }
-                .build()
-
-            val originalResponse = chain.proceed(request)
+            val networkRequest = chain.request()
+            val originalResponse = chain.proceed(networkRequest)
+            if (
+                networkRequest.tag(InternalSubRequestTag::class.java) != null ||
+                networkRequest.url.encodedPath == "/gg.js"
+            ) {
+                return@addNetworkInterceptor originalResponse
+            }
             val actualExistingSize = if (originalResponse.code == 206) existingSize else 0L
             originalResponse.newBuilder()
                 .body(ProgressResponseBody(originalResponse.body, listener, actualExistingSize))
@@ -143,7 +151,7 @@ fun OkHttpClient.newCachelessCallWithProgress(
         }
         .build()
 
-    return progressClient.newCall(request)
+    return progressClient.newCall(rangedRequest)
 }
 
 context(_: Json)

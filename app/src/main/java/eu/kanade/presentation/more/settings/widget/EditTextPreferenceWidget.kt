@@ -51,8 +51,12 @@ fun EditTextPreferenceWidget(
     if (isDialogShown) {
         val scope = rememberCoroutineScope()
         val onDismissRequest = { isDialogShown = false }
-        var textFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
-            mutableStateOf(TextFieldValue(value))
+        var textFieldValue by if (isSecret) {
+            remember(value) { mutableStateOf(TextFieldValue(value)) }
+        } else {
+            rememberSaveable(value, stateSaver = TextFieldValue.Saver) {
+                mutableStateOf(TextFieldValue(value))
+            }
         }
         AlertDialog(
             onDismissRequest = onDismissRequest,

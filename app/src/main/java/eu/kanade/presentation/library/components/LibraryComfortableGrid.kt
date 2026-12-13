@@ -30,14 +30,15 @@ internal fun LibraryComfortableGrid(
     onMoveOrder: (List<Long>) -> Unit = {},
 ) {
     val itemIds = items.map { it.id }
-    val localItems = remember(itemIds) { items.toMutableStateList() }
+    val itemsById = items.associateBy { it.id }
+    val localIds = remember(itemIds) { itemIds.toMutableStateList() }
     val gridState = rememberLazyGridState()
     val reorderableState = rememberReorderableLazyGridState(gridState) { from, to ->
-        val fromIdx = localItems.indexOfFirst { it.id == from.key }
-        val toIdx = localItems.indexOfFirst { it.id == to.key }
-        if (fromIdx in localItems.indices && toIdx in localItems.indices) {
-            localItems.add(toIdx, localItems.removeAt(fromIdx))
-            onMoveOrder(localItems.map { it.id })
+        val fromIdx = localIds.indexOfFirst { it == from.key }
+        val toIdx = localIds.indexOfFirst { it == to.key }
+        if (fromIdx in localIds.indices && toIdx in localIds.indices) {
+            localIds.add(toIdx, localIds.removeAt(fromIdx))
+            onMoveOrder(localIds.toList())
         }
     }
 
@@ -50,10 +51,11 @@ internal fun LibraryComfortableGrid(
         globalSearchItem(searchQuery, onGlobalSearchClicked)
 
         items(
-            items = localItems,
-            key = { it.id },
+            items = localIds,
+            key = { it },
             contentType = { "library_comfortable_grid_item" },
-        ) { libraryItem ->
+        ) { id ->
+            val libraryItem = itemsById.getValue(id)
             val manga = libraryItem.libraryManga.manga
             val gridItem: @Composable (Modifier) -> Unit = { itemModifier ->
                 MangaComfortableGridItem(

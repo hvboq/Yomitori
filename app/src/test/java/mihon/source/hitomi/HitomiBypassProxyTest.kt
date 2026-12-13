@@ -48,7 +48,11 @@ class HitomiBypassProxyTest {
         soTimeout = 3000
     }
 
-    private fun connect(socket: Socket, host: String = "a1.gold-usergeneratedcontent.net", port: Int = 443): Int {
+    private fun connect(
+        socket: Socket,
+        host: String = "a1.gold-usergeneratedcontent.net",
+        port: Int = 443,
+    ): Int {
         val input = DataInputStream(socket.getInputStream())
         val output = socket.getOutputStream()
         output.write(byteArrayOf(5, 1, 0))
@@ -155,22 +159,7 @@ class HitomiBypassProxyTest {
                     }
                     remote.socketClosed.await(3, TimeUnit.SECONDS) shouldBe true
                     eventually { proxy.activeConnectionCount == 0 }
-                    val replacementDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-                    while (true) {
-                        try {
-                            client(proxy).use { replacement -> connect(replacement, port = 80) shouldBe 2 }
-                            break
-                        } catch (error: IOException) {
-                            // Admission can be released just before the sole synchronous worker finishes unwinding.
-                            if (System.nanoTime() >= replacementDeadline) {
-                                throw AssertionError(
-                                    "Replacement SOCKS request did not acquire the released permit",
-                                    error,
-                                )
-                            }
-                            Thread.sleep(10)
-                        }
-                    }
+                    client(proxy).use { replacement -> connect(replacement, port = 80) shouldBe 2 }
                 }
             }
         } finally {
@@ -228,6 +217,56 @@ class HitomiBypassProxyTest {
                 done.await(3, TimeUnit.SECONDS) shouldBe true
                 eventually { proxy.activeConnectionCount == 0 }
                 failure.get()?.let { throw AssertionError("Remote fixture failed", it) }
+            }
+        }
+    }
+
+    @Test
+    fun `fifty back to back connections succeed on first try at capacity two`() {
+        ServerSocket(0, 64, loopback).use { server ->
+            val served = AtomicInteger()
+            val failure = AtomicReference<Throwable?>()
+            val acceptThread = thread(isDaemon = true) {
+                try {
+                    repeat(50) {
+                        val remote = server.accept()
+                        thread(isDaemon = true) {
+                            try {
+                                remote.use { socket ->
+                                    socket.soTimeout = 5_000
+                                    val payload = ByteArray(record.size + 1)
+                                    DataInputStream(socket.getInputStream()).readFully(payload)
+                                    socket.getOutputStream().write(payload.last().toInt() and 0xFF)
+                                    socket.getOutputStream().flush()
+                                    socket.shutdownOutput()
+                                    socket.getInputStream().read() shouldBe -1
+                                    served.incrementAndGet()
+                                }
+                            } catch (error: Throwable) {
+                                failure.compareAndSet(null, error)
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    failure.compareAndSet(null, error)
+                }
+            }
+            relay({ _, _ -> Socket(loopback, server.localPort) }, capacity = 2).use { proxy ->
+                repeat(50) { step ->
+                    val marker = step and 0xFF
+                    client(proxy).use { socket ->
+                        connect(socket) shouldBe 0
+                        socket.getOutputStream().write(record + byteArrayOf(marker.toByte()))
+                        socket.getOutputStream().flush()
+                        socket.shutdownOutput()
+                        socket.getInputStream().read() shouldBe marker
+                        socket.getInputStream().read() shouldBe -1
+                    }
+                }
+                acceptThread.join(5_000)
+                failure.get()?.let { throw AssertionError("Back-to-back stress connection failed", it) }
+                served.get() shouldBe 50
+                eventually { proxy.activeConnectionCount == 0 }
             }
         }
     }
@@ -530,6 +569,101 @@ class HitomiBypassProxyTest {
                     disconnected.await(3, TimeUnit.SECONDS) shouldBe true
                 }
                 eventually { proxy.activeConnectionCount == 0 }
+            }
+        }
+    }
+
+    @Test
+    fun `unexpected return pump failure closes connection and releases admission permit`() {
+        val remoteClosed = CountDownLatch(1)
+        val failRemote = object : Socket() {
+            private val out = object : OutputStream() {
+                override fun write(b: Int) = Unit
+            }
+            override fun getInputStream(): InputStream = error("unexpected downstream failure")
+            override fun getOutputStream(): OutputStream = out
+            override fun setTcpNoDelay(on: Boolean) = Unit
+            override fun setSoTimeout(timeout: Int) = Unit
+            override fun shutdownOutput() = Unit
+            override fun close() {
+                remoteClosed.countDown()
+            }
+        }
+        ServerSocket(0, 1, loopback).use { secondServer ->
+            val attempts = AtomicInteger(0)
+            thread(isDaemon = true) {
+                runCatching {
+                    secondServer.accept().use { remote ->
+                        remote.soTimeout = 3000
+                        DataInputStream(remote.getInputStream()).readFully(ByteArray(record.size))
+                        remote.getOutputStream().write(99)
+                        remote.getOutputStream().flush()
+                    }
+                }
+            }
+            relay(
+                connector = { _, _ ->
+                    if (attempts.incrementAndGet() == 1) failRemote else Socket(loopback, secondServer.localPort)
+                },
+                capacity = 1,
+            ).use { proxy ->
+                client(proxy).use { first ->
+                    connect(first) shouldBe 0
+                    first.getOutputStream().write(record)
+                    first.getOutputStream().flush()
+                    first.shutdownOutput()
+                    remoteClosed.await(3, TimeUnit.SECONDS) shouldBe true
+                }
+                eventually { proxy.activeConnectionCount == 0 }
+                client(proxy).use { second ->
+                    connect(second) shouldBe 0
+                    second.getOutputStream().write(record)
+                    second.getOutputStream().flush()
+                    second.getInputStream().read() shouldBe 99
+                }
+                eventually { proxy.activeConnectionCount == 0 }
+            }
+        }
+    }
+
+    @Test
+    fun `first flight exceeding record limit aborts immediately and releases permit`() {
+        ServerSocket(0, 1, loopback).use { server ->
+            val disconnected = CountDownLatch(1)
+            val failure = AtomicReference<Throwable?>()
+            thread(isDaemon = true) {
+                try {
+                    server.accept().use { remote ->
+                        remote.soTimeout = 3000
+                        remote.getInputStream().read() shouldBe -1
+                    }
+                } catch (error: Throwable) {
+                    failure.set(error)
+                } finally {
+                    disconnected.countDown()
+                }
+            }
+            val oneByteRecord = byteArrayOf(22, 3, 3, 0, 1, 0)
+            relay(
+                connector = { _, _ -> Socket(loopback, server.localPort) },
+                more = { true },
+                capacity = 1,
+            ).use { proxy ->
+                client(proxy).use { socket ->
+                    connect(socket) shouldBe 0
+                    val flood = ByteArray(oneByteRecord.size * (HitomiSocksProxy.MAX_FIRST_FLIGHT_RECORDS + 1)) { i ->
+                        oneByteRecord[i % oneByteRecord.size]
+                    }
+                    runCatching {
+                        socket.getOutputStream().write(flood)
+                        socket.getOutputStream().flush()
+                    }
+                    assertClosed(socket)
+                    disconnected.await(3, TimeUnit.SECONDS) shouldBe true
+                    eventually { proxy.activeConnectionCount == 0 }
+                }
+                failure.get()?.let { throw AssertionError("Remote fixture failed", it) }
+                client(proxy).use { replacement -> connect(replacement, port = 80) shouldBe 2 }
             }
         }
     }

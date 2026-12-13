@@ -1,5 +1,9 @@
 package eu.kanade.tachiyomi.data.translation
 
+import java.io.IOException
+
+internal class PageMaterialNameConflict : IOException("Chapter pages share a materials filename")
+
 /**
  * 「保留素材」裡**原圖那一份**的檔名慣例與查找（純函式；JVM 測試見 OriginalMaterialTest）。
  * 寫入端（`PageTranslator.saveOriginalBytes`／`saveMaterials`）與讀取端（重繪、「原圖（還原未翻）」）都照這裡算，別各自拼字串。

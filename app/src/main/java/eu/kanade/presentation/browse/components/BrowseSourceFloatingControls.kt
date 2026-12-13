@@ -252,6 +252,7 @@ fun BrowseSourceFloatingBall(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (isSnapshot) {
+                        LaunchedEffect(Unit) { onSearchFocusChanged(false) }
                         // 快照左側＝標題/進度（不可點），佔滿左側；沒搜尋，故 bar 不留白。
                         Text(
                             text = snapshotLeftText,
@@ -281,14 +282,33 @@ fun BrowseSourceFloatingBall(
                         var editingValue by remember {
                             mutableStateOf(TextFieldValue(queryText, searchSelection ?: TextRange(queryText.length)))
                         }
+                        var lastExternalQuery by remember { mutableStateOf(searchQuery) }
+                        var lastExternalSelection by remember { mutableStateOf(searchSelection) }
+                        val pendingLocalQueries = remember { ArrayDeque<String>(16) }
+                        val pendingIndex = if (searchQuery != lastExternalQuery && searchQuery != null) {
+                            pendingLocalQueries.indexOf(searchQuery)
+                        } else {
+                            -1
+                        }
+                        val isPendingLocalEcho = pendingIndex >= 0
                         val displayedValue = when {
-                            editingValue.text != queryText ->
+                            searchQuery != lastExternalQuery && !isPendingLocalEcho && editingValue.text != queryText ->
                                 TextFieldValue(queryText, searchSelection ?: TextRange(queryText.length))
-                            searchSelection != null && editingValue.selection != searchSelection ->
+                            !isPendingLocalEcho &&
+                                searchSelection != lastExternalSelection &&
+                                searchSelection != null &&
+                                editingValue.selection != searchSelection ->
                                 editingValue.copy(selection = searchSelection, composition = null)
                             else -> editingValue
                         }
                         SideEffect {
+                            if (pendingIndex >= 0) {
+                                repeat(pendingIndex + 1) { pendingLocalQueries.removeFirst() }
+                            } else if (searchQuery != lastExternalQuery) {
+                                pendingLocalQueries.clear()
+                            }
+                            lastExternalQuery = searchQuery
+                            lastExternalSelection = searchSelection
                             if (editingValue != displayedValue) editingValue = displayedValue
                         }
                         BasicTextField(
@@ -296,7 +316,11 @@ fun BrowseSourceFloatingBall(
                             onValueChange = { value ->
                                 val textChanged = value.text != editingValue.text
                                 editingValue = value
-                                if (textChanged) onSearchQueryChange(value.text)
+                                if (textChanged) {
+                                    if (pendingLocalQueries.size >= 16) pendingLocalQueries.removeFirst()
+                                    pendingLocalQueries.addLast(value.text)
+                                    onSearchQueryChange(value.text)
+                                }
                                 onSearchSelectionChange(value.selection)
                             },
                             modifier = Modifier
@@ -356,6 +380,7 @@ fun BrowseSourceFloatingBall(
                 }
             }
         } else {
+            LaunchedEffect(Unit) { onSearchFocusChanged(false) }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 CollapsedBall(
                     hasActiveFilters = hasActiveFilters,

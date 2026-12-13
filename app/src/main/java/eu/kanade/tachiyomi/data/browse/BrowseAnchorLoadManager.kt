@@ -10,10 +10,14 @@ import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.notificationBuilder
 import eu.kanade.tachiyomi.util.system.notificationManager
 import eu.kanade.tachiyomi.util.system.notify
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -46,12 +50,13 @@ import kotlin.random.Random
  *
  * 只做 Latest listing（自動載入到錨點本就只在「最新」提供）。已有任務時 [start] 回 false。
  */
-class BrowseAnchorLoadManager(private val context: Context) {
-
-    private val sourceManager: SourceManager = Injekt.get()
-    private val sourcePreferences: SourcePreferences = Injekt.get()
+class BrowseAnchorLoadManager(
+    private val context: Context,
+    private val sourceManager: SourceManager = Injekt.get(),
+    private val sourcePreferences: SourcePreferences = Injekt.get(),
+    private val networkToLocalManga: NetworkToLocalManga = Injekt.get(),
+) {
     private val json: Json = Injekt.get()
-    private val networkToLocalManga: NetworkToLocalManga = Injekt.get()
 
     data class State(
         val running: Boolean = false,
@@ -85,17 +90,20 @@ class BrowseAnchorLoadManager(private val context: Context) {
 
     /** 開始背景載入到錨點。已有任務 / 無錨點 / 來源不可用 → 回 false。第一批立刻跑、之後由 worker 自排。 */
     @Synchronized
-    fun start(sourceId: Long, anchorUrl: String): Boolean {
-        if (sourcePreferences.browseAnchorCrawlActive.get() != -1L || anchorUrl.isEmpty()) return false
-        sourceManager.get(sourceId) ?: return false
+    fun start(sourceId: Long, anchorUrl: String, fromNotification: Boolean = false): Boolean {
+        if (sourceId == -1L || anchorUrl.isEmpty()) return false
+        if (sourcePreferences.browseAnchorCrawlActive.get() != -1L) return false
+        // A notification can start a cold process. runChunk waits for registration before resolving the source.
+        if (sourceManager.isInitialized.value && sourceManager.get(sourceId) == null) return false
 
         sourcePreferences.browseAnchorCrawlActive.set(sourceId)
         sourcePreferences.browseAnchorFailStreak.set(0)
         val resume = sourcePreferences.browseAnchorResumePage(sourceId).get()
-        _state.value =
-            State(running = true, sourceId = sourceId, page = resume, loaded = readExistingUrls(sourceId).size)
+        val loaded = if (resume > 1) readExistingUrls(sourceId).size else 0
+        _state.value = State(running = true, sourceId = sourceId, page = resume, loaded = loaded)
         // 立刻貼進度通知（第一批要 ~25s 才抓完；不先貼會有一段「按了沒反應」的空窗）。
         notifyProgress(sourceId, resume, _state.value.loaded)
+        if (fromNotification) context.cancelNotification(Notifications.ID_ANCHOR_LOAD_COMPLETE)
         BrowseAnchorLoadJob.startNow(context)
         return true
     }
@@ -154,15 +162,18 @@ class BrowseAnchorLoadManager(private val context: Context) {
     suspend fun runChunk(): ChunkOutcome {
         val sourceId = sourcePreferences.browseAnchorCrawlActive.get()
         if (sourceId == -1L) return ChunkOutcome.STOP
+        sourceManager.isInitialized.first { it }
+        if (sourcePreferences.browseAnchorCrawlActive.get() != sourceId) return ChunkOutcome.STOP
         val source = sourceManager.get(sourceId)
         val anchorUrl = sourcePreferences.browseAnchor(sourceId).get()
-        if (source == null || anchorUrl.isEmpty()) {
+        if (anchorUrl.isEmpty()) {
             finishDone(sourceId, loaded = _state.value.loaded, found = false)
             return ChunkOutcome.STOP
         }
 
-        val urls = LinkedHashSet(readExistingUrls(sourceId))
         val resume = sourcePreferences.browseAnchorResumePage(sourceId).get()
+        // Only a partial run contributes a prefix. A finished snapshot may contain an older feed order.
+        val urls = if (resume > 1) LinkedHashSet(readExistingUrls(sourceId)) else linkedSetOf()
         val chunkPages = sourcePreferences.browseAnchorChunkPages.get().coerceIn(1, MAX_CHUNK_PAGES)
         // 續傳重疊：往回退幾頁吸收 feed 位移。**必須 < 每批頁數**，否則重疊吃光整批進度 → 原地打轉（曾把 5 頁配 5 重疊＝淨 0）。
         val overlap = RESUME_OVERLAP.coerceAtMost(chunkPages - 1)
@@ -170,22 +181,31 @@ class BrowseAnchorLoadManager(private val context: Context) {
 
         var found = false
         var reachedEnd = false
-        var fetched = 0
+        var savedPage = false
         _state.value = State(running = true, sourceId = sourceId, page = page, loaded = urls.size)
 
         for (i in 0 until chunkPages) {
-            val mangasPage = runCatching { source.getLatestUpdates(page) }.getOrNull() ?: break
-            if (mangasPage.mangas.isEmpty()) {
-                reachedEnd = true
+            val mangasPage = try {
+                val result = source?.getLatestUpdates(page) ?: break
+                if (result.mangas.isNotEmpty()) {
+                    networkToLocalManga(result.mangas.map { it.toDomainManga(sourceId) })
+                }
+                currentCoroutineContext().ensureActive()
+                result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 break
             }
-            // 寫進本地 DB（快照顯示是「對每個 url 查 DB、查無跳過」→ 不寫入＝清單遠短於實際）。對照 SourcePagingSource.load()。
-            runCatching { networkToLocalManga(mangasPage.mangas.map { it.toDomainManga(sourceId) }) }
+            if (mangasPage.mangas.isEmpty()) {
+                reachedEnd = !mangasPage.hasNextPage
+                break
+            }
             for (m in mangasPage.mangas) {
                 urls.add(m.url)
                 if (m.url == anchorUrl) found = true
             }
-            fetched++
+            savedPage = true
             _state.update { it.copy(page = page, loaded = urls.size) }
             if (found) break
             if (!mangasPage.hasNextPage) {
@@ -198,14 +218,14 @@ class BrowseAnchorLoadManager(private val context: Context) {
         }
 
         val done = found || reachedEnd
-        if (urls.isNotEmpty()) {
-            sourcePreferences.browseSnapshot(sourceId)
-                .set(json.encodeToString(BrowseSnapshot(nowMs(), urls.toList())))
+        currentCoroutineContext().ensureActive()
+        if (savedPage) {
+            sourcePreferences.browseSnapshot(sourceId).set(json.encodeToString(BrowseSnapshot(nowMs(), urls.toList())))
+            sourcePreferences.browseAnchorResumePage(sourceId).set(if (done) 0 else page)
         }
-        sourcePreferences.browseAnchorResumePage(sourceId).set(if (done) 0 else page)
 
-        // 整批一頁都沒抓到（多半被 ban）：累計失敗連擊，達上限就停下、通知可續。
-        if (fetched == 0 && !done) {
+        // Rereading the overlap alone does not advance the saved checkpoint.
+        if (!done && page <= resume.coerceAtLeast(1)) {
             val streak = sourcePreferences.browseAnchorFailStreak.get() + 1
             sourcePreferences.browseAnchorFailStreak.set(streak)
             if (streak >= MAX_FAIL_STREAK) {
@@ -232,8 +252,12 @@ class BrowseAnchorLoadManager(private val context: Context) {
         sourcePreferences.browseAnchorFailStreak.set(0)
         sourcePreferences.browseAnchorResumePage(sourceId).set(0)
         // 先修剪（砍掉錨點之後的更舊項），再用修剪後的實際筆數回報 → 通知/toast 的「已載入 XX 本」對得上快照。
-        trimSnapshotToAnchor(sourceId)
-        val finalLoaded = readExistingUrls(sourceId).size.takeIf { it > 0 } ?: loaded
+        val finalLoaded = if (loaded > 0) {
+            trimSnapshotToAnchor(sourceId)
+            readExistingUrls(sourceId).size
+        } else {
+            0
+        }
         context.cancelNotification(Notifications.ID_ANCHOR_LOAD_PROGRESS)
         _state.value = State()
         _result.value = Result(sourceId, finalLoaded, found, done = true)

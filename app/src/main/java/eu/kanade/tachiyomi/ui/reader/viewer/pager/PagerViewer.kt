@@ -62,6 +62,12 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      */
     private var currentPage: Any? = null
 
+    /**
+     * Specific [ReaderPage] anchoring the active [PagePair] (distinguishes requested first vs second
+     * half on resume, explicit jump, or directional navigation when wide-page detection re-pairs).
+     */
+    private var intendedPage: ReaderPage? = null
+
     /** Yakuyomi：最後一次設定的章節，供「偵測到寬頁→重新配對版面」時重建 adapter 用。 */
     private var lastSetChapters: ViewerChapters? = null
 
@@ -70,6 +76,20 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      * or dragging, there'd be a noticeable and annoying jump.
      */
     private var awaitingIdleViewerChapters: ViewerChapters? = null
+    private var awaitingIdleFullPageRebuild = false
+    private var pendingFullPageRebuild = false
+    private var destroyed = false
+    private var refreshingAdapter = false
+
+    private val fullPageRebuildRunnable = Runnable {
+        pendingFullPageRebuild = false
+        if (destroyed || pager.adapter !== adapter) return@Runnable
+        if (!isIdle) {
+            awaitingIdleFullPageRebuild = true
+            return@Runnable
+        }
+        rebuildForFullPages()
+    }
 
     /**
      * Whether the view pager is currently in idle mode. It sets the awaiting chapters if setting
@@ -79,18 +99,24 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
         set(value) {
             field = value
             if (value) {
-                awaitingIdleViewerChapters?.let { viewerChapters ->
-                    setChaptersInternal(viewerChapters)
-                    awaitingIdleViewerChapters = null
-                    if (viewerChapters.currChapter.pages?.size == 1) {
+                val pendingChapters = awaitingIdleViewerChapters
+                val pendingRebuild = awaitingIdleFullPageRebuild
+                awaitingIdleViewerChapters = null
+                awaitingIdleFullPageRebuild = false
+                if (pendingChapters != null) {
+                    setChaptersInternal(pendingChapters, forceRebindAdapter = pendingRebuild)
+                    if (pendingChapters.currChapter.pages?.size == 1) {
                         adapter.nextTransition?.to?.let(activity::requestPreloadChapter)
                     }
+                } else if (pendingRebuild && !destroyed && pager.adapter === adapter) {
+                    rebuildForFullPages()
                 }
             }
         }
 
     private val pagerListener = object : ViewPager.SimpleOnPageChangeListener() {
         override fun onPageSelected(position: Int) {
+            if (refreshingAdapter) return
             if (!activity.isScrollingThroughPages) {
                 activity.hideMenu()
             }
@@ -138,12 +164,6 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
             false
         }
 
-        config.dualPageSplitChangedListener = { enabled ->
-            if (!enabled) {
-                cleanupPageSplit()
-            }
-        }
-
         config.imagePropertyChangedListener = {
             refreshAdapter()
         }
@@ -156,7 +176,16 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
 
     override fun destroy() {
         super.destroy()
+        destroyed = true
+        pendingFullPageRebuild = false
+        awaitingIdleFullPageRebuild = false
+        awaitingIdleViewerChapters = null
+        intendedPage = null
+        pager.removeCallbacks(fullPageRebuildRunnable)
+        pager.tapListener = null
+        pager.longTapListener = null
         scope.cancel()
+        pager.adapter = null
     }
 
     /**
@@ -194,31 +223,85 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      * Called when a new page (either a [ReaderPage]/[PagePair] or [ChapterTransition]) is marked as active
      */
     private fun onPageChange(position: Int) {
-        val item = adapter.items.getOrNull(position)
-        if (item != null && currentPage != item) {
+        val item = adapter.items.getOrNull(position) ?: return
+        if (isSameAdapterItem(currentPage, item)) {
+            currentPage = item
+            val page = itemToPage(item)
+            if (page != null && adapter.canCompleteChapterOn(page)) {
+                activity.viewModel.onPageConfirmedUnsplit(page)
+            }
+        } else {
             val page = itemToPage(item)
             val prevPage = itemToPage(currentPage)
             val allowPreload = checkAllowPreload(page)
-            val forward = when {
-                prevPage != null && page != null -> {
-                    // if both pages have the same number, it's a split page with an InsertPage
-                    if (page.number == prevPage.number) {
-                        // the InsertPage is always the second in the reading direction
-                        page is InsertPage
-                    } else {
-                        page.number > prevPage.number
-                    }
-                }
-                currentPage is ChapterTransition.Prev && page != null ->
-                    false
-                else -> true
-            }
+            val forward = isForwardTransition(currentPage, prevPage, page)
             currentPage = item
+            updateIntendedPage(item, forward)
             when {
                 page != null -> onReaderPageSelected(page, allowPreload, forward, visiblePages(item, page))
                 item is ChapterTransition -> onTransitionSelected(item)
             }
         }
+    }
+
+    private fun isSameAdapterItem(a: Any?, b: Any?): Boolean = when {
+        a === b -> true
+        a is ChapterTransition && b is ChapterTransition ->
+            (a.javaClass == b.javaClass && a.from == b.from && a.to == b.to) ||
+                (a.to != null && a.javaClass != b.javaClass && a.from == b.to && a.to == b.from)
+        else -> a == b
+    }
+
+    private fun isForwardTransition(
+        prevItem: Any?,
+        prevPage: ReaderPage?,
+        page: ReaderPage?,
+    ): Boolean = when {
+        prevPage != null && page != null -> when {
+            isDoublePage && prevPage.chapter !== page.chapter -> {
+                val chapters = lastSetChapters
+                when {
+                    page.chapter === chapters?.nextChapter || prevPage.chapter === chapters?.prevChapter -> true
+                    page.chapter === chapters?.prevChapter || prevPage.chapter === chapters?.nextChapter -> false
+                    else -> page.number > prevPage.number
+                }
+            }
+            // if both pages have the same number, it's a split page with an InsertPage
+            page.number == prevPage.number ->
+                // the InsertPage is always the second in the reading direction
+                page is InsertPage
+            else -> page.number > prevPage.number
+        }
+        prevItem is ChapterTransition.Prev && page != null ->
+            isDoublePage && page.chapter != prevItem.to
+        isDoublePage && prevItem is ChapterTransition.Next && page != null ->
+            page.chapter != prevItem.from
+        else -> true
+    }
+
+    private fun updateIntendedPage(item: Any, forward: Boolean) {
+        val current = intendedPage
+        intendedPage = when (item) {
+            is PagePair -> when {
+                current != null && current in item -> current
+                forward -> item.first
+                else -> item.representative
+            }
+            is ReaderPage -> item
+            else -> null
+        }
+    }
+
+    private fun resolveAnchorPage(selectedItem: Any?): ReaderPage? = when (selectedItem) {
+        is PagePair -> intendedPage?.takeIf { it in selectedItem } ?: selectedItem.representative
+        is ReaderPage -> selectedItem
+        else -> null
+    }
+
+    private fun matchesPreservedSelection(current: Any?, previous: Any?): Boolean = when {
+        isSameAdapterItem(current, previous) -> true
+        current is InsertPage && previous is ReaderPage -> current.parent === previous
+        else -> false
     }
 
     private fun checkAllowPreload(page: ReaderPage?): Boolean {
@@ -234,7 +317,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
         // 3. Next chapter page
         return when (page.chapter) {
             (currentPage as? ChapterTransition.Next)?.to -> true
-            (currentPage as? ReaderPage)?.chapter -> true
+            itemToPage(currentPage)?.chapter -> true
             adapter.nextTransition?.to -> true
             else -> false
         }
@@ -252,7 +335,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     ) {
         val pages = page.chapter.pages ?: return
         logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
-        activity.onPageSelected(page, visible)
+        activity.onPageSelected(page, visible, allowComplete = adapter.canCompleteChapterOn(page))
 
         // Notify holder of page change
         getPageHolder(page)?.onPageSelected(forward)
@@ -301,24 +384,47 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     /**
      * Sets the active [chapters] on this pager.
      */
-    private fun setChaptersInternal(chapters: ViewerChapters) {
+    private fun setChaptersInternal(chapters: ViewerChapters, forceRebindAdapter: Boolean = false) {
         lastSetChapters = chapters
+        val previousItem = adapter.items.getOrNull(pager.currentItem)
+        val anchorPage = resolveAnchorPage(previousItem)
+        val shouldRebind = forceRebindAdapter || pendingFullPageRebuild
+        if (pendingFullPageRebuild) {
+            pendingFullPageRebuild = false
+            pager.removeCallbacks(fullPageRebuildRunnable)
+        }
         // Remove listener so the change in item doesn't trigger it
         pager.removeOnPageChangeListener(pagerListener)
+        try {
+            val forceTransition = config.alwaysShowChapterTransition ||
+                previousItem is ChapterTransition
+            adapter.setChapters(chapters, forceTransition)
 
-        val forceTransition = config.alwaysShowChapterTransition ||
-            adapter.items.getOrNull(pager.currentItem) is ChapterTransition
-        adapter.setChapters(chapters, forceTransition)
-
-        // Layout the pager once a chapter is being set
-        if (pager.isGone) {
-            logcat { "Pager first layout" }
-            val pages = chapters.currChapter.pages ?: return
-            moveToPage(pages[min(chapters.currChapter.requestedPage, pages.lastIndex)])
-            pager.isVisible = true
+            // Layout the pager once a chapter is being set
+            val jump = activity.viewModel.takeChapterJump(chapters)
+            if (jump != null || pager.isGone) {
+                val pages = chapters.currChapter.pages ?: return
+                if (shouldRebind) {
+                    rebindAdapter()
+                }
+                val target = jump ?: run {
+                    val requested = pages[min(chapters.currChapter.requestedPage, pages.lastIndex)]
+                    adapter.restoreSplitSelection(requested, activity.viewModel.readerSelectedPage)
+                }
+                moveToPage(target)
+                pager.isVisible = true
+            } else if (shouldRebind) {
+                rebindAdapter()
+                restoreSelectedPosition(previousItem, anchorPage)
+            } else if (
+                isDoublePage && previousItem != null &&
+                !matchesPreservedSelection(adapter.items.getOrNull(pager.currentItem), previousItem)
+            ) {
+                restoreSelectedPosition(previousItem, anchorPage)
+            }
+        } finally {
+            pager.addOnPageChangeListener(pagerListener)
         }
-
-        pager.addOnPageChangeListener(pagerListener)
         // Manually call onPageChange to update the UI
         onPageChange(pager.currentItem)
     }
@@ -329,6 +435,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     override fun moveToPage(page: ReaderPage) {
         val position = adapter.positionOf(page)
         if (position != -1) {
+            intendedPage = page
             val currentPosition = pager.currentItem
             pager.setCurrentItem(position, true)
             // manually call onPageChange since ViewPager listener is not triggered in this case
@@ -401,10 +508,18 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      * changed.
      */
     private fun refreshAdapter() {
-        val currentItem = pager.currentItem
-        adapter.refresh()
-        pager.adapter = adapter
-        pager.setCurrentItem(currentItem, false)
+        val selected = adapter.items.getOrNull(pager.currentItem)
+        refreshingAdapter = true
+        try {
+            adapter.refresh()
+            val target = if (selected is InsertPage && selected !in adapter.items) selected.parent else selected
+            pager.adapter = adapter
+            val position = adapter.positionOfItem(target)
+            if (position >= 0) pager.setCurrentItem(position, false)
+        } finally {
+            refreshingAdapter = false
+        }
+        onPageChange(pager.currentItem)
     }
 
     /**
@@ -476,52 +591,90 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      */
     fun shiftCurrentChapter() {
         activity.runOnUiThread {
-            val chapters = lastSetChapters ?: return@runOnUiThread
-            val currentReaderPage = itemToPage(adapter.items.getOrNull(pager.currentItem))
+            if (destroyed || pager.adapter !== adapter) return@runOnUiThread
+            val currentReaderPage = resolveAnchorPage(adapter.items.getOrNull(pager.currentItem))
             val chapterId = currentReaderPage?.chapter?.chapter?.id ?: return@runOnUiThread
             adapter.toggleShift(chapterId)
-            pager.removeOnPageChangeListener(pagerListener)
-            adapter.setChapters(chapters, config.alwaysShowChapterTransition)
-            // 先 null 再設回，強制 ViewPager 丟棄所有舊 view 重建（set 同一實例不保證重建）。
-            pager.adapter = null
-            pager.adapter = adapter
-            val pos = adapter.positionOf(currentReaderPage)
-            if (pos != -1) {
-                pager.setCurrentItem(pos, false)
-            }
-            pager.addOnPageChangeListener(pagerListener)
-            onPageChange(pager.currentItem)
+            scheduleFullPageRebuild()
         }
     }
 
     /**
      * Yakuyomi：對開模式 holder 偵測到本身是寬圖/跨頁的頁時呼叫（已在 UI thread）——標記為單獨佔整版、
-     * 重建版面（重跑 pairItems，與 shift 同一條路徑＝單一真理來源）、並定位回「當前實際在看的頁」。
+     * 重建版面（重跑 pairItems，與 shift 同一條路徑＝單一真理來源）、並定位回「當前實際在看的頁或章節過渡」。
      * 回傳是否真的重配了（holder 據此：true＝你會被 recreate、不必顯示；false＝請 fallback 顯示）。
      */
     fun onFullPagesDetected(pages: List<ReaderPage>): Boolean {
+        if (destroyed || pager.adapter !== adapter || lastSetChapters == null) return false
         var changed = false
         pages.forEach { if (adapter.markFullPage(it)) changed = true }
-        if (!changed || lastSetChapters == null) return false
-        // 整個重配延後到下一個 message loop，脫離「holder 載入的 callstack」——在 ViewPager 正 populate 該 holder
-        // 時同步 notifyDataSetChanged 會重入/被忽略，導致重建沒生效、舊併圖 holder 殘留（＝大圖仍被併的真因）。
-        pager.post {
-            val chapters = lastSetChapters ?: return@post
-            // 拆前抓「當前實際在看的頁」當定位錨點（非觸發的寬頁本身，避免被預載頁/另一頁拉走）。
-            val currentReaderPage = itemToPage(adapter.items.getOrNull(pager.currentItem))
-            pager.removeOnPageChangeListener(pagerListener)
-            adapter.setChapters(chapters, config.alwaysShowChapterTransition)
+        if (pages.none { adapter.positionOf(it) != -1 }) return false
+        if (!changed && !pendingFullPageRebuild && !awaitingIdleFullPageRebuild) return false
+        scheduleFullPageRebuild()
+        return true
+    }
+
+    private fun scheduleFullPageRebuild() {
+        if (!pendingFullPageRebuild && !awaitingIdleFullPageRebuild) {
+            pendingFullPageRebuild = true
+            // 整個重配延後到下一個 message loop，脫離「holder 載入的 callstack」——在 ViewPager 正 populate 該 holder
+            // 時同步 notifyDataSetChanged 會重入/被忽略，導致重建沒生效、舊併圖 holder 殘留（＝大圖仍被併的真因）。
+            pager.post(fullPageRebuildRunnable)
+        }
+    }
+
+    private fun rebuildForFullPages() {
+        val chapters = lastSetChapters ?: return
+        val selectedItem = adapter.items.getOrNull(pager.currentItem)
+        val anchorPage = resolveAnchorPage(selectedItem)
+        val forceTransition = config.alwaysShowChapterTransition || selectedItem is ChapterTransition
+
+        pager.removeOnPageChangeListener(pagerListener)
+        try {
+            adapter.setChapters(chapters, forceTransition)
+            rebindAdapter()
+            restoreSelectedPosition(selectedItem, anchorPage, allowSwappedTransition = false)
+        } finally {
+            pager.addOnPageChangeListener(pagerListener)
+        }
+        onPageChange(pager.currentItem)
+    }
+
+    private fun rebindAdapter() {
+        refreshingAdapter = true
+        try {
             // 強制 ViewPager 丟棄所有舊 view 重建（set 同一實例不保證重建；與 shiftCurrentChapter 一致）。
             pager.adapter = null
             pager.adapter = adapter
-            val pos = currentReaderPage?.let { adapter.positionOf(it) } ?: -1
-            if (pos != -1) {
-                pager.setCurrentItem(pos, false)
-            }
-            pager.addOnPageChangeListener(pagerListener)
-            onPageChange(pager.currentItem)
+        } finally {
+            refreshingAdapter = false
         }
-        return true
+    }
+
+    private fun restoreSelectedPosition(
+        selectedItem: Any?,
+        anchorPage: ReaderPage?,
+        allowSwappedTransition: Boolean = true,
+    ) {
+        val pos = when {
+            anchorPage != null -> adapter.positionOf(anchorPage)
+            selectedItem is ChapterTransition ->
+                adapter.positionOfTransition(selectedItem, allowSwapped = allowSwappedTransition)
+            selectedItem != null -> adapter.positionOfItem(selectedItem)
+            else -> -1
+        }
+        if (pos != -1) {
+            pager.setCurrentItem(pos, false)
+        }
+    }
+
+    fun onPageNotSplit(page: ReaderPage) {
+        activity.runOnUiThread {
+            if (destroyed || pager.adapter !== adapter) return@runOnUiThread
+            if (adapter.onPageNotSplit(page) && itemToPage(adapter.items.getOrNull(pager.currentItem)) === page) {
+                activity.viewModel.onPageConfirmedUnsplit(page)
+            }
+        }
     }
 
     fun onPageSplit(currentPage: ReaderPage, newPage: InsertPage) {
@@ -529,9 +682,5 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
             // Need to insert on UI thread else images will go blank
             adapter.onPageSplit(currentPage, newPage)
         }
-    }
-
-    private fun cleanupPageSplit() {
-        adapter.cleanupPageSplit()
     }
 }

@@ -60,6 +60,7 @@ internal class DownloadNotifier(private val context: Context) {
      * Dismiss the downloader's notification. Downloader error notifications use a different id, so
      * those can only be dismissed by the user.
      */
+    @Synchronized
     fun dismissProgress() {
         context.cancelNotification(Notifications.ID_DOWNLOAD_CHAPTER_PROGRESS)
     }
@@ -69,6 +70,7 @@ internal class DownloadNotifier(private val context: Context) {
      *
      * @param download download object containing download information.
      */
+    @Synchronized
     fun onProgressChange(download: Download) {
         with(progressNotificationBuilder) {
             if (!isDownloading) {
@@ -120,6 +122,7 @@ internal class DownloadNotifier(private val context: Context) {
     /**
      * Show notification when download is paused.
      */
+    @Synchronized
     fun onPaused() {
         with(progressNotificationBuilder) {
             setContentTitle(context.stringResource(MR.strings.chapter_paused))
@@ -153,6 +156,7 @@ internal class DownloadNotifier(private val context: Context) {
     /**
      * Resets the state once downloads are completed.
      */
+    @Synchronized
     fun onComplete() {
         dismissProgress()
 
@@ -168,9 +172,11 @@ internal class DownloadNotifier(private val context: Context) {
      * @param mangaId the id of the entry being warned about
      * Only works on Android 8+.
      */
+    @Synchronized
     fun onWarning(reason: String, timeout: Long? = null, contentIntent: PendingIntent? = null, mangaId: Long? = null) {
         with(errorNotificationBuilder) {
             setContentTitle(context.stringResource(MR.strings.download_notifier_downloader_title))
+            setContentText(reason)
             setStyle(NotificationCompat.BigTextStyle().bigText(reason))
             setSmallIcon(R.drawable.ic_warning_white_24dp)
             setAutoCancel(true)
@@ -184,7 +190,7 @@ internal class DownloadNotifier(private val context: Context) {
                 )
             }
             setProgress(0, 0, false)
-            timeout?.let { setTimeoutAfter(it) }
+            setTimeoutAfter(timeout ?: 0L)
             contentIntent?.let { setContentIntent(it) }
 
             show(Notifications.ID_DOWNLOAD_CHAPTER_ERROR)
@@ -202,16 +208,26 @@ internal class DownloadNotifier(private val context: Context) {
      * @param chapter string containing chapter title.
      * @param mangaId the id of the entry that the error occurred on
      */
+    @Synchronized
     fun onError(error: String? = null, chapter: String? = null, mangaTitle: String? = null, mangaId: Long? = null) {
+        val text = error ?: context.stringResource(MR.strings.download_notifier_unknown_error)
         // Create notification
         with(errorNotificationBuilder) {
             setContentTitle(
                 mangaTitle?.plus(": $chapter") ?: context.stringResource(MR.strings.download_notifier_downloader_title),
             )
-            setContentText(error ?: context.stringResource(MR.strings.download_notifier_unknown_error))
+            setContentText(text)
+            setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            setTimeoutAfter(0L)
+            setAutoCancel(false)
             setSmallIcon(R.drawable.ic_warning_white_24dp)
             clearActions()
             setContentIntent(NotificationHandler.openDownloadManagerPendingActivity(context))
+            addAction(
+                R.drawable.ic_refresh_24dp,
+                context.stringResource(MR.strings.action_retry),
+                NotificationReceiver.retryDownloadsPendingBroadcast(context),
+            )
             if (mangaId != null) {
                 addAction(
                     R.drawable.ic_book_24dp,

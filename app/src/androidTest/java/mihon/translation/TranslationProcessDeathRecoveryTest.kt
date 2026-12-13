@@ -36,6 +36,7 @@ import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.TranslationStatsStore
 import eu.kanade.tachiyomi.data.translation.TranslationStore
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -88,7 +89,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Two instrumentation invocations separated by a HOST SIGKILL, plus an idempotent cleanup entry.
  * A remains alive after READY and is expected to lose its runner connection, never to pass JUnit.
  * B checks a new OS process and the exact frozen ledger, then uses the real singleton/public queue.
- * Scripted inference, real LocalSource/PageTranslator/journals/WorkManager. No model/HTTP/Activity.
+ * Scripted inference, real LocalSource/PageTranslator/journals/WorkManager; optional cold reader comparison.
  * This covers a quiescent paused checkpoint, not in-flight torn writes or automatic worker revival.
  */
 @RunWith(AndroidJUnit4::class)
@@ -182,6 +183,28 @@ class TranslationProcessDeathRecoveryTest {
             harness.requirePaused(chapter.id)
             harness.requireColdService()
             harness.persistedGateAndQueueBarrier(chapter.id)
+            arguments.getString("processDeathQueueRetry")?.let { position ->
+                check(position in setOf("front", "tail"))
+                val saved = TranslationStore.Saved(manga.id, chapter.id, METHOD, null, errored = false, paused = true)
+                val failed = saved.copy(
+                    method = "",
+                    reRenderMethod = "auto_tile",
+                    errored = true,
+                    paused = false,
+                    failureCode = TranslationFailureCode.STORAGE,
+                )
+                val store = TranslationStore(context)
+                // Older queues can repeat an operation. Keep the pending translation and the first rerender failure.
+                val interrupted = saved.copy(method = "boxfill", errored = true, paused = false)
+                val duplicate = failed.copy(reRenderMethod = "boxfill", failureCode = TranslationFailureCode.RENDER)
+                store.save(
+                    listOf(interrupted, failed, saved, duplicate),
+                    paused = true,
+                    nightPaused = store.restoreNightPaused(),
+                )
+                store.flushPendingWrites()
+                ledger.put("processDeathQueueRetry", position)
+            }
             harness.requirePersistedOwnedStorage(ledger)
             // Sources, completed output/materials and pending journal/mask are independently read.
             harness.verifyOriginals(ledger)
@@ -259,6 +282,9 @@ class TranslationProcessDeathRecoveryTest {
             harness.requirePersistedOwnedStorage(ledger)
             harness.manager.ensureRestored() // Real startup singleton; never construct a substitute manager.
             val chapterId = ledger.getLong("chapterId")
+            if (ledger.has("processDeathQueueRetry")) {
+                harness.verifyRestoredRetry(ledger, report)
+            }
             harness.requirePaused(chapterId)
             harness.requireColdService()
             harness.requireNoDownloads()
@@ -281,6 +307,16 @@ class TranslationProcessDeathRecoveryTest {
             check(sha(harness.store().readRawMask(old)) == ledger.getString("pendingRawMaskSha256"))
             check(harness.completedPages() == setOf("001.png"))
             val beforeFirst = firstPageFiles(harness.chapterDirectory)
+            if (arguments.getString("processDeathReaderReopen") == "true") {
+                report.put(
+                    "readerReopen",
+                    verifyColdLocalReader(ledger.getLong("mangaId"), chapterId, harness.chapterDirectory),
+                )
+                report.put("actualReaderActivity", true)
+                harness.requireColdService()
+                harness.requirePaused(chapterId)
+                check(fileHashes(harness.chapterDirectory).toString() == checkpoint.toString())
+            }
             val secondPage = File(harness.chapterDirectory, "002.png")
             val beforeSuccessfulPixels = savedSuccessfulRegionPixelHash(secondPage)
             report.put("preInjectionRestoredPausedQueue", true).put("preInjectionEngineAbsentColdAndIdle", true)
@@ -692,6 +728,59 @@ class TranslationProcessDeathRecoveryTest {
             check(item.getString("method") == METHOD && item.getBoolean("paused"))
             val restored = TranslationStore(context).restore().single()
             check(restored.chapter.id == chapterId && restored.paused && !restored.nightRender)
+        }
+
+        suspend fun verifyRestoredRetry(ledger: JSONObject, report: JSONObject) {
+            val (failed, paused) = manager.queueState.value.also { check(it.size == 2) }
+            val chapter = paused.chapter
+            check(chapter.id == ledger.getLong("chapterId") && failed.chapter == chapter && paused.manga.url == title)
+            check(failed.kind == TranslationItem.Kind.RERENDER && failed.status == TranslationItem.Status.ERROR)
+            check(failed.method == "auto_tile" && failed.failureCode == TranslationFailureCode.STORAGE)
+            check(paused.kind == TranslationItem.Kind.TRANSLATE && paused.paused && manager.isTranslatePaused.value)
+            requireColdService()
+            val front = ledger.getString("processDeathQueueRetry") == "front"
+            drainMutex.withLock {
+                preferences.translationMasterEnabled.set(true)
+                try {
+                    manager.translate(paused.manga, listOf(chapter, chapter), atFront = front, method = METHOD)
+                    val queued = paused.copy(paused = false)
+                    val expected = if (front) listOf(queued, failed) else listOf(failed, queued)
+                    check(manager.queueState.value == expected) {
+                        "Translation enqueue changed a restored job of another kind: " +
+                            manager.queueState.value.map { Triple(it.kind, it.status, it.paused) }
+                    }
+                    manager.reRender(paused.manga, listOf(chapter), "auto_whole")
+                    val retry = failed.copy(
+                        status = TranslationItem.Status.QUEUE,
+                        method = "auto_whole",
+                        failureCode = null,
+                    )
+                    check(manager.queueState.value == if (front) listOf(queued, retry) else listOf(retry, queued))
+                    TranslationStore(context).flushPendingWrites()
+                    val rows = readSelectedPreferences("active_translations", setOf("0", "1", "2"))
+                    check(rows.keys == setOf("0", "1"))
+                    val saved = listOf("0", "1").map { JSONObject(rows.getValue(it) as String) }
+                    check(
+                        saved.all {
+                            it.getLong("chapterId") == chapter.id && !it.optBoolean("errored") &&
+                                !it.optBoolean("paused") && it.isNull("failureCode")
+                        },
+                    )
+                    check(saved[if (front) 1 else 0].getString("reRenderMethod") == "auto_whole")
+                    val translation = saved[if (front) 0 else 1]
+                    check(translation.isNull("reRenderMethod") && translation.getString("method") == METHOD)
+                    manager.cancel(listOf(chapter.id), TranslationItem.Kind.RERENDER)
+                    manager.pauseChapter(chapter.id, TranslationItem.Kind.TRANSLATE)
+                    manager.pause(false)
+                } finally {
+                    preferences.translationMasterEnabled.set(false)
+                    manager.haltForMasterOff()
+                }
+            }
+            joinDrains()
+            cancelOnlyNewWork(ledger)
+            report.put("restoredQueueRetry", ledger.getString("processDeathQueueRetry"))
+                .put("retriedReRenderMethod", "auto_whole").put("distinctPersistedJobs", 2)
         }
 
         fun requirePaused(chapterId: Long) {

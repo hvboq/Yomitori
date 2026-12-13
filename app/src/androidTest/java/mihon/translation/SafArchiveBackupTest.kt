@@ -6,8 +6,12 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.translation.TranslationManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import mihon.testprovider.SafAliasDocumentsProvider
 import org.junit.Assert.assertArrayEquals
@@ -22,6 +26,7 @@ import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -34,6 +39,23 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 @RunWith(AndroidJUnit4::class)
 class SafArchiveBackupTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test(timeout = 30_000)
+    fun unchangedStagingVerifiesLiveArchiveWithoutOpeningWriterOrCreatingBackup(): Unit = runBlocking {
+        withFixture { fixture ->
+            assertTrue(rewrite(fixture.archive) { })
+            assertFalse(rewrite(fixture.archive, success = false) { })
+            assertArrayEquals(fixture.initialArchive, fixture.read(fixture.archive))
+
+            val concurrent = fixture.initialArchive + byteArrayOf(1)
+            val error = runCatching {
+                rewrite(fixture.archive) { fixture.archiveFile.writeBytes(concurrent) }
+            }.exceptionOrNull()
+            assertTrue(error is IllegalArgumentException && error.message == "Archive changed during processing")
+            assertArrayEquals(concurrent, fixture.read(fixture.archive))
+            assertTrue(fixture.session.createRequests.isEmpty() && fixture.session.writeModes.isEmpty())
+        }
+    }
 
     @Test(timeout = 30_000)
     fun completeRewriteKeepsExactNamedOpaqueBackupAndVerifiedOriginalBytes(): Unit = runBlocking {
@@ -65,7 +87,7 @@ class SafArchiveBackupTest {
     }
 
     @Test(timeout = 30_000)
-    fun targetProviderFailureAfterTruncateRestoresOriginalFromVerifiedExactBackup(): Unit = runBlocking {
+    fun targetProviderFailureAfterTruncateRestoresOriginalAndKeepsVerifiedBackup(): Unit = runBlocking {
         withFixture { fixture ->
             fixture.session.failNextWriteDocumentId.set(fixture.archiveId)
             var failure: IOException? = null
@@ -96,6 +118,93 @@ class SafArchiveBackupTest {
                     null,
                     zip.getEntry(".yakuyomi/opaque-pending.fixture"),
                 )
+            }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun targetTruncationWithUnreadableBackupRestoresChapterBeforeRetry(): Unit = runBlocking {
+        withFixture { fixture ->
+            val session = fixture.session
+            val gate = session.gateNextWrite(fixture.archiveFile)
+            val worker = async(Dispatchers.IO) {
+                runCatching { rewrite(fixture.archive) { fixture.changeFirstPage(it) } }.exceptionOrNull()
+            }
+            try {
+                assertTrue("Target writer must be reached", gate.awaitEntered(10_000))
+                val backup = File(session.chapter, session.createRequests.single().second)
+                assertTrue(session.documentId(backup) in session.reads)
+                session.failNextRead(backup, SafAliasDocumentsProvider.ReadFaultMode.OPEN, count = 2).use {
+                    val document = requireNotNull(fixture.archive.parentFile?.findFile(backup.name))
+                    assertTrue(runCatching { fixture.read(document) }.exceptionOrNull() is IOException)
+                    session.failNextWriteDocumentId.set(fixture.archiveId)
+                    gate.release()
+                    val failure = worker.await()
+                    assertTrue(failure is IOException)
+                    assertEquals("Archive replacement failed; verified original backup retained", failure?.message)
+                    assertEquals(null, session.failNextWriteDocumentId.get())
+                    assertArrayEquals(
+                        "Truncated target must recover while its provider backup is unreadable",
+                        fixture.initialArchive,
+                        fixture.read(fixture.archive),
+                    )
+                }
+            } finally {
+                gate.release()
+                worker.join()
+            }
+            fixture.assertBackup()
+            fixture.assertTargetWrites(2)
+            fixture.assertPacked(fixture.archiveFile, "001.jpg", ORIGINAL_PAGE)
+            fixture.assertPacked(fixture.archiveFile, "002.jpg", SECOND_PAGE)
+            assertTrue(rewrite(fixture.archive) { fixture.changeFirstPage(it) })
+            fixture.assertReplacement()
+            fixture.assertTargetWrites(3)
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun hardCancellationAtTargetOpenRestoresReadableArchiveBeforeRetry(): Unit = runBlocking {
+        withFixture { fixture ->
+            val gate = fixture.session.gateNextWrite(fixture.archiveFile)
+            val cancellation = CancellationException("Cancel during archive replacement")
+            val observed = AtomicReference<CancellationException>()
+            val worker = launch(Dispatchers.IO) {
+                try {
+                    rewrite(fixture.archive) { fixture.changeFirstPage(it) }
+                } catch (failure: CancellationException) {
+                    observed.set(failure)
+                    throw failure
+                }
+            }
+            try {
+                assertTrue("Target writer must be reached", gate.awaitEntered(10_000))
+            } finally {
+                worker.cancel(cancellation)
+                gate.release()
+                worker.join()
+            }
+
+            assertEquals(cancellation.message, observed.get()?.message)
+            assertEquals(1, gate.exitedCount)
+            assertFalse(gate.timedOut || gate.interrupted)
+            fixture.assertBackup()
+            assertArrayEquals(
+                "Cancelled replacement must restore the visible CBZ",
+                fixture.initialArchive,
+                fixture.read(fixture.archive),
+            )
+            fixture.assertTargetWrites(2)
+            fixture.assertPacked(fixture.archiveFile, "001.jpg", ORIGINAL_PAGE)
+            fixture.assertPacked(fixture.archiveFile, "002.jpg", SECOND_PAGE)
+
+            assertTrue(rewrite(fixture.archive) { fixture.changeFirstPage(it) })
+            fixture.assertReplacement()
+            fixture.assertTargetWrites(3)
+            val backupNames = fixture.session.createRequests.map { it.second }.toSet()
+            assertEquals(2, backupNames.size)
+            for (name in backupNames) {
+                assertArrayEquals(fixture.initialArchive, File(fixture.session.chapter, name).readBytes())
             }
         }
     }

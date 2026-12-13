@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.backup
 
 import eu.kanade.tachiyomi.data.backup.create.creators.PreferenceBackupCreator
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
+import eu.kanade.tachiyomi.data.backup.models.BooleanPreferenceValue
 import eu.kanade.tachiyomi.data.backup.models.StringPreferenceValue
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
@@ -78,17 +79,45 @@ class TranslationCredentialBackupPolicyTest {
             val store = MutableStringPreferenceStore()
             store.getString("translation_api_base").set("https://trusted.example/v1")
             store.getString("translation_api_key_enc__custom").set("current")
+            store.getBoolean("translation_privacy_ack").set(true)
             TranslationCredentialBackupPolicy.prepareRestore(backup, store)
             store.getString("translation_api_key_enc__custom").get() shouldBe "current"
+            store.getBoolean("translation_privacy_ack").get() shouldBe true
         }
+    }
+
+    @Test
+    fun `changing endpoint deletes and drops translation_privacy_ack even when backup supplies true`() {
+        val store = MutableStringPreferenceStore()
+        store.getString("translation_api_base").set("https://trusted.example/v1")
+        store.getString("translation_api_key_enc__custom").set("current")
+        store.getBoolean("translation_privacy_ack").set(true)
+
+        val backup = listOf(
+            BackupPreference("translation_api_base", StringPreferenceValue("https://other.example/v1")),
+            BackupPreference("translation_privacy_ack", BooleanPreferenceValue(true)),
+            BackupPreference("translation_model", StringPreferenceValue("restored-model")),
+        )
+
+        val restored = TranslationCredentialBackupPolicy.prepareRestore(backup, store)
+        restored.map { it.key } shouldBe listOf("translation_api_base", "translation_model")
+        store.getBoolean("translation_privacy_ack").isSet() shouldBe false
+        store.getString("translation_api_key_enc__custom").isSet() shouldBe false
     }
 }
 
 internal class MutableStringPreferenceStore : PreferenceStore by InMemoryPreferenceStore() {
-    private val values = mutableMapOf<String, Preference<String>>()
+    private val strings = mutableMapOf<String, Preference<String>>()
+    private val booleans = mutableMapOf<String, Preference<Boolean>>()
 
     override fun getString(key: String, defaultValue: String): Preference<String> =
-        values.getOrPut(key) { InMemoryPreferenceStore.InMemoryPreference(key, null, defaultValue) }
+        strings.getOrPut(key) { InMemoryPreferenceStore.InMemoryPreference(key, null, defaultValue) }
 
-    override fun getAll(): Map<String, *> = values.filterValues { it.isSet() }.mapValues { it.value.get() }
+    override fun getBoolean(key: String, defaultValue: Boolean): Preference<Boolean> =
+        booleans.getOrPut(key) { InMemoryPreferenceStore.InMemoryPreference(key, null, defaultValue) }
+
+    override fun getAll(): Map<String, *> = buildMap {
+        strings.filterValues { it.isSet() }.forEach { (k, v) -> put(k, v.get()) }
+        booleans.filterValues { it.isSet() }.forEach { (k, v) -> put(k, v.get()) }
+    }
 }

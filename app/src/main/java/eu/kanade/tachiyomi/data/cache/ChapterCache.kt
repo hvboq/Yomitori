@@ -152,13 +152,13 @@ class ChapterCache(
         try {
             // Get editor from md5 key.
             val key = DiskUtil.hashKeyForDisk(imageUrl)
-            editor = diskCache.edit(key) ?: return
+            editor = diskCache.edit(key) ?: throw IOException("Cache entry is currently being edited")
 
             // Get OutputStream and write image with Okio.
             response.body.source().saveTo(editor.newOutputStream(0))
 
-            diskCache.flush()
             editor.commit()
+            diskCache.flush()
         } finally {
             response.body.close()
             editor?.abortUnlessCommitted()

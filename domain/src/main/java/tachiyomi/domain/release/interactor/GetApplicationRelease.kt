@@ -22,7 +22,7 @@ class GetApplicationRelease(
         }
     }
 
-    private fun isNewVersion(
+    internal fun isNewVersion(
         isPreview: Boolean,
         commitCount: Int,
         versionName: String,
@@ -33,19 +33,21 @@ class GetApplicationRelease(
         return if (isPreview) {
             // Preview builds: based on releases in "mihonapp/mihon-preview" repo
             // tagged as something like "r1234"
-            newVersion.toInt() > commitCount
+            val newCommit = newVersion.toIntOrNull() ?: return false
+            newCommit > commitCount
         } else {
             // Release builds: based on releases in "mihonapp/mihon" repo
             // tagged as something like "v0.1.2"
             val oldVersion = versionName.replace("[^\\d.]".toRegex(), "")
 
-            val newSemVer = newVersion.split(".").map { it.toInt() }
-            val oldSemVer = oldVersion.split(".").map { it.toInt() }
+            val newSemVer = newVersion.split(".").map { it.toIntOrNull() ?: return false }
+            val oldSemVer = oldVersion.split(".").map { it.toIntOrNull() ?: return false }
 
-            oldSemVer.mapIndexed { index, i ->
-                if (newSemVer[index] > i) {
-                    return true
-                }
+            for (index in 0 until maxOf(newSemVer.size, oldSemVer.size)) {
+                val newSeg = newSemVer.getOrElse(index) { 0 }
+                val oldSeg = oldSemVer.getOrElse(index) { 0 }
+                if (newSeg > oldSeg) return true
+                if (newSeg < oldSeg) return false
             }
 
             false

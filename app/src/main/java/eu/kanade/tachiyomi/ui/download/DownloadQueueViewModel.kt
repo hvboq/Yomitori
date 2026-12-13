@@ -17,7 +17,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -53,8 +54,8 @@ class DownloadQueueViewModel(
         override fun onItemReleased(position: Int) {
             val adapter = adapter ?: return
             val downloads = adapter.headerItems.flatMap { header ->
-                adapter.getSectionItems(header).map { item ->
-                    (item as DownloadItem).download
+                adapter.getSectionItems(header).mapNotNull { item ->
+                    (item as? DownloadItem)?.download
                 }
             }
             reorder(downloads)
@@ -74,16 +75,16 @@ class DownloadQueueViewModel(
                         val headerItems = adapter?.headerItems ?: return
                         val newDownloads = mutableListOf<Download>()
                         headerItems.forEach { headerItem ->
-                            headerItem as DownloadHeaderItem
-                            if (headerItem == item.header) {
-                                headerItem.removeSubItem(item)
+                            val downloadHeader = headerItem as? DownloadHeaderItem ?: return@forEach
+                            if (downloadHeader == item.header) {
+                                downloadHeader.removeSubItem(item)
                                 if (menuItem.itemId == R.id.move_to_top) {
-                                    headerItem.addSubItem(0, item)
+                                    downloadHeader.addSubItem(0, item)
                                 } else {
-                                    headerItem.addSubItem(item)
+                                    downloadHeader.addSubItem(item)
                                 }
                             }
-                            newDownloads.addAll(headerItem.subItems.map { it.download })
+                            newDownloads.addAll(downloadHeader.subItems.orEmpty().map { it.download })
                         }
                         reorder(newDownloads)
                     }
@@ -97,6 +98,18 @@ class DownloadQueueViewModel(
                             reorder(selectedSeries + otherSeries)
                         } else {
                             reorder(otherSeries + selectedSeries)
+                        }
+                    }
+                    R.id.retry_download -> {
+                        retry(listOf(item.download))
+                    }
+                    R.id.retry_series -> {
+                        val failedForSeries = adapter?.currentItems
+                            ?.filterIsInstance<DownloadItem>()
+                            ?.map(DownloadItem::download)
+                            ?.filter { item.download.manga.id == it.manga.id && it.status == Download.State.ERROR }
+                        if (!failedForSeries.isNullOrEmpty()) {
+                            retry(failedForSeries)
                         }
                     }
                     R.id.cancel_download -> {
@@ -114,21 +127,28 @@ class DownloadQueueViewModel(
                 }
             }
         }
+
+        override fun onRetryClick(position: Int) {
+            val item = adapter?.getItem(position) as? DownloadItem ?: return
+            retry(listOf(item.download))
+        }
     }
 
     init {
         viewModelScope.launch {
             downloadManager.queueState
-                .map { downloads ->
-                    downloads
+                .collect { downloads ->
+                    val activeDownloads = downloads.toSet()
+                    progressJobs.keys.filterNot { it in activeDownloads }.forEach(::cancelProgressJob)
+                    val newList = downloads
                         .groupBy { it.source }
                         .map { entry ->
                             DownloadHeaderItem(entry.key.id, entry.key.name, entry.value.size).apply {
                                 addSubItems(0, entry.value.map { DownloadItem(it, this) })
                             }
                         }
+                    _state.update { newList }
                 }
-                .collect { newList -> _state.update { newList } }
         }
     }
 
@@ -143,11 +163,31 @@ class DownloadQueueViewModel(
     val isDownloaderRunning = downloadManager.isDownloaderRunning
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+    val hasFailed = downloadManager.queueState
+        .flatMapLatest { downloads ->
+            if (downloads.isEmpty()) {
+                flowOf(false)
+            } else {
+                combine(downloads.map(Download::statusFlow)) { states ->
+                    states.any { it == Download.State.ERROR }
+                }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     fun getDownloadStatusFlow() = downloadManager.statusFlow()
     fun getDownloadProgressFlow() = downloadManager.progressFlow()
 
     fun startDownloads() {
         downloadManager.startDownloads()
+    }
+
+    fun retry(downloads: List<Download>) {
+        downloadManager.retryFailedDownloads(downloads)
+    }
+
+    fun retryAllFailed() {
+        downloadManager.retryAllFailedDownloads()
     }
 
     fun pauseDownloads() {
@@ -170,13 +210,13 @@ class DownloadQueueViewModel(
         val adapter = adapter ?: return
         val newDownloads = mutableListOf<Download>()
         adapter.headerItems.forEach { headerItem ->
-            headerItem as DownloadHeaderItem
-            headerItem.subItems = headerItem.subItems.sortedBy(selector).toMutableList().apply {
+            val downloadHeader = headerItem as? DownloadHeaderItem ?: return@forEach
+            downloadHeader.subItems = downloadHeader.subItems.orEmpty().sortedBy(selector).toMutableList().apply {
                 if (reverse) {
                     reverse()
                 }
             }
-            newDownloads.addAll(headerItem.subItems.map { it.download })
+            newDownloads.addAll(downloadHeader.subItems.orEmpty().map { it.download })
         }
         reorder(newDownloads)
     }
@@ -190,19 +230,16 @@ class DownloadQueueViewModel(
         when (download.status) {
             Download.State.DOWNLOADING -> {
                 launchProgressJob(download)
-                // Initial update of the downloaded pages
-                onUpdateDownloadedPages(download)
             }
-            Download.State.DOWNLOADED -> {
+            Download.State.DOWNLOADED,
+            Download.State.ERROR,
+            Download.State.QUEUE,
+            Download.State.NOT_DOWNLOADED,
+            -> {
                 cancelProgressJob(download)
-                onUpdateProgress(download)
-                onUpdateDownloadedPages(download)
-            }
-            Download.State.ERROR -> cancelProgressJob(download)
-            else -> {
-                /* unused */
             }
         }
+        getHolder(download)?.notifyStatus()
     }
 
     /**
@@ -211,12 +248,18 @@ class DownloadQueueViewModel(
      * @param download the download to observe its progress.
      */
     private fun launchProgressJob(download: Download) {
-        val job = viewModelScope.launch {
-            while (download.pages == null) {
-                delay(50.milliseconds)
-            }
+        // Avoid leaking jobs
+        progressJobs.remove(download)?.cancel()
 
-            val progressFlows = download.pages!!.map(Page::progressFlow)
+        val job = viewModelScope.launch {
+            var pages = download.pages
+            while (pages == null) {
+                delay(50.milliseconds)
+                pages = download.pages
+            }
+            if (pages.isEmpty()) return@launch
+
+            val progressFlows = pages.map(Page::progressFlow)
             combine(progressFlows, Array<Int>::sum)
                 .distinctUntilChanged()
                 .debounce(50.milliseconds)
@@ -225,10 +268,9 @@ class DownloadQueueViewModel(
                 }
         }
 
-        // Avoid leaking jobs
-        progressJobs.remove(download)?.cancel()
-
-        progressJobs[download] = job
+        if (job.isActive) {
+            progressJobs[download] = job
+        }
     }
 
     /**
@@ -265,6 +307,7 @@ class DownloadQueueViewModel(
      * @return the holder of the download or null if it's not bound.
      */
     private fun getHolder(download: Download): DownloadHolder? {
+        if (!::controllerBinding.isInitialized) return null
         return controllerBinding.root.findViewHolderForItemId(download.chapter.id) as? DownloadHolder
     }
 }

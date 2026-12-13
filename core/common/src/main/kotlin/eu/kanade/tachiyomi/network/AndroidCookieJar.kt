@@ -42,7 +42,8 @@ class AndroidCookieJar : CookieJar {
         }
 
         return cookies.split(";")
-            .map { it.substringBefore("=") }
+            .map { it.substringBefore("=").trim() }
+            .filter { it.isNotEmpty() }
             .filterNames()
             .onEach { manager.setCookie(urlString, "$it=;Max-Age=$maxAge") }
             .count()

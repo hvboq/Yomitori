@@ -47,27 +47,25 @@ class OnlineChapterFlowTest {
 
     @Test
     fun `輪詢：使用者換到別話最優先`() {
-        OnlineDownloadPoll.step(stillCurrent = false, dirFound = true, isDirectory = true, timedOut = false) shouldBe
+        OnlineDownloadPoll.step(stillCurrent = false, downloadFound = true, timedOut = false) shouldBe
             Step.LEFT
-        OnlineDownloadPoll.step(stillCurrent = false, dirFound = false, isDirectory = false, timedOut = true) shouldBe
+        OnlineDownloadPoll.step(stillCurrent = false, downloadFound = false, timedOut = true) shouldBe
             Step.LEFT
     }
 
     @Test
-    fun `輪詢：章節夾出現就重載（壓縮檔就放棄），出現時不管有沒有逾時`() {
-        OnlineDownloadPoll.step(stillCurrent = true, dirFound = true, isDirectory = true, timedOut = false) shouldBe
+    fun `輪詢：找到可讀的下載就重載，不管有沒有逾時`() {
+        OnlineDownloadPoll.step(stillCurrent = true, downloadFound = true, timedOut = false) shouldBe
             Step.RELOAD
-        OnlineDownloadPoll.step(stillCurrent = true, dirFound = true, isDirectory = true, timedOut = true) shouldBe
+        OnlineDownloadPoll.step(stillCurrent = true, downloadFound = true, timedOut = true) shouldBe
             Step.RELOAD
-        OnlineDownloadPoll.step(stillCurrent = true, dirFound = true, isDirectory = false, timedOut = false) shouldBe
-            Step.ARCHIVE
     }
 
     @Test
     fun `輪詢：還沒出現就等，等太久就放棄`() {
-        OnlineDownloadPoll.step(stillCurrent = true, dirFound = false, isDirectory = false, timedOut = false) shouldBe
+        OnlineDownloadPoll.step(stillCurrent = true, downloadFound = false, timedOut = false) shouldBe
             Step.WAIT
-        OnlineDownloadPoll.step(stillCurrent = true, dirFound = false, isDirectory = false, timedOut = true) shouldBe
+        OnlineDownloadPoll.step(stillCurrent = true, downloadFound = false, timedOut = true) shouldBe
             Step.TIMEOUT
     }
 }

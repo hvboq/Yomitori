@@ -6,6 +6,10 @@ import tachiyomi.domain.manga.model.Manga
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 /**
  * Class used to create cover cache.
@@ -20,6 +24,7 @@ class CoverCache(private val context: Context) {
     companion object {
         private const val COVERS_DIR = "covers"
         private const val CUSTOM_COVERS_DIR = "covers/custom"
+        internal const val MAX_COVER_BYTES = 32L * 1024 * 1024
     }
 
     /**
@@ -52,7 +57,7 @@ class CoverCache(private val context: Context) {
     }
 
     /**
-     * Saves the given stream as the manga's custom cover to cache.
+     * Saves the manga's custom cover after the input has been copied and closed successfully.
      *
      * @param manga the manga.
      * @param inputStream the stream to copy.
@@ -60,8 +65,42 @@ class CoverCache(private val context: Context) {
      */
     @Throws(IOException::class)
     fun setCustomCoverToCache(manga: Manga, inputStream: InputStream) {
-        getCustomCoverFile(manga.id).outputStream().use {
-            inputStream.copyTo(it)
+        var temporary: File? = null
+        try {
+            val staged = inputStream.use { input ->
+                if (!customCoverCacheDir.isDirectory &&
+                    !customCoverCacheDir.mkdirs() &&
+                    !customCoverCacheDir.isDirectory
+                ) {
+                    throw IOException("Failed to create custom cover cache directory")
+                }
+                File.createTempFile(".cover-", ".tmp", customCoverCacheDir).also { file ->
+                    temporary = file
+                    val written = file.outputStream().use { output ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        var total = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > MAX_COVER_BYTES) {
+                                throw IOException("Cover image exceeds $MAX_COVER_BYTES bytes")
+                            }
+                            output.write(buffer, 0, count)
+                        }
+                        total
+                    }
+                    if (written == 0L) throw IOException("Empty cover image")
+                }
+            }
+            val target = getCustomCoverFile(manga.id).toPath()
+            try {
+                Files.move(staged.toPath(), target, ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(staged.toPath(), target, REPLACE_EXISTING)
+            }
+        } finally {
+            temporary?.delete()
         }
     }
 

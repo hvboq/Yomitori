@@ -11,16 +11,15 @@ class KavitaInterceptor(private val kavita: Kavita) : Interceptor {
         if (kavita.authentications == null) {
             kavita.loadOAuth()
         }
-        val jwtToken = kavita.authentications?.getToken(
-            kavita.api.getApiFromUrl(originalRequest.url.toString()),
-        )
+        val jwtToken = kavita.authentications?.getTokenForRequestUrl(originalRequest.url)
 
-        // Add the authorization header to the original request.
-        val authRequest = originalRequest.newBuilder()
-            .addHeader("Authorization", "Bearer $jwtToken")
+        // Add the authorization header to the original request only when a token is available.
+        val authRequestBuilder = originalRequest.newBuilder()
             .header("User-Agent", "Yakuyomi v${BuildConfig.VERSION_NAME} (${BuildConfig.APPLICATION_ID})")
-            .build()
+        if (!jwtToken.isNullOrBlank()) {
+            authRequestBuilder.addHeader("Authorization", "Bearer $jwtToken")
+        }
 
-        return chain.proceed(authRequest)
+        return chain.proceed(authRequestBuilder.build())
     }
 }

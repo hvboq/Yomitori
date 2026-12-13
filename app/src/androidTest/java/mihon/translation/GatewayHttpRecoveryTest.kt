@@ -4,7 +4,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import li.joye.yakuyomi.engine.FailureKind
 import li.joye.yakuyomi.engine.LlmTranslator
+import li.joye.yakuyomi.engine.ProcessingFailure
+import li.joye.yakuyomi.engine.ProcessingStage
 import li.joye.yakuyomi.engine.TranslatorConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -23,6 +26,9 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -122,6 +128,122 @@ class GatewayHttpRecoveryTest {
         }
     }
 
+    @Test
+    fun immediateRetryAfterStillAllowsOnlyOneAutomaticPageRetry() = verifyReplayLimit(503, 2)
+
+    @Test
+    fun requestTimeoutDoesNotSilentlyResubmitThePage() = verifyReplayLimit(408, 1)
+
+    @Test
+    fun serviceUnavailableWithShortRetryAfterWaitsBeforeAutomaticRetry() = verifyRetryAfter(2)
+
+    @Test
+    fun serviceUnavailableWithLongRetryAfterSkipsAutomaticRetryAndAllowsImmediateExplicitRetry() = verifyRetryAfter(120)
+
+    @Test
+    fun serviceUnavailableUntilHttpDateReturnsControlForExplicitRetry() = verifyRetryAfter(120, httpDate = true)
+
+    private fun verifyRetryAfter(seconds: Int, httpDate: Boolean = false) = runBlocking<Unit> {
+        val queries = listOf("一行目です。", "二行目です。")
+        val targets = listOf("첫 줄입니다.", "둘째 줄입니다.")
+        val content = targetContent(targets)
+        val header = if (httpDate) {
+            DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
+                .format(Instant.now().plusSeconds(seconds.toLong()))
+        } else {
+            seconds.toString()
+        }
+        val label = if (httpDate) "retryAfterHttpDate" else "retryAfter${seconds}s"
+        val replies = listOf(
+            errorReply(503, queries).copy(retryAfter = header),
+            successReply(queries, content, 41, 17),
+        )
+        GatewayServer(replies).use { server ->
+            translator(server).use { translator ->
+                val start = System.nanoTime()
+                val first = withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(queries) }
+                val result = if (seconds == 120) {
+                    emitOnlineReaderFlow(
+                        "gatewayRetryAfterEvidence",
+                        JSONObject().put("case", "${label}FirstCall").put("posts", server.requests.size)
+                            .put("firstElapsedMs", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                            .put("error", first.error ?: JSONObject.NULL),
+                    )
+                    assertEquals("Automatic POST count for Retry-After 120", 1, server.requests.size)
+                    assertEquals("HTTP 503", first.error)
+                    assertEquals(ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.HTTP_SERVER), first.failure)
+                    assertEquals(queries, first.translations)
+                    assertNull(first.raw)
+                    assertNull(first.usage)
+                    withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(queries) }
+                } else {
+                    first
+                }
+                server.assertFinishedAndReleased()
+                val (initial, retry) = server.requests
+                val intervalMs = TimeUnit.NANOSECONDS.toMillis(retry.completedNanos - initial.completedNanos)
+                emitOnlineReaderFlow(
+                    "gatewayRetryAfterEvidence",
+                    JSONObject().put("case", if (seconds == 120) "${label}ExplicitRetry" else label)
+                        .put("posts", server.requests.size).put("completedPostIntervalMs", intervalMs)
+                        .put("byteForByteIdentical", initial.bytes.contentEquals(retry.bytes))
+                        .put("error", result.error ?: JSONObject.NULL),
+                )
+                if (seconds == 2) assertTrue("Automatic retry after ${intervalMs}ms", intervalMs >= 2000)
+                assertArrayEquals(initial.bytes, retry.bytes)
+                assertNull(result.error)
+                assertEquals(targets, result.translations)
+                assertEquals(content, result.raw)
+                assertEquals(41, result.usage?.promptTokens)
+                assertEquals(17, result.usage?.completionTokens)
+            }
+        }
+    }
+
+    @Test
+    fun observingThePendingRegionPreservesTheSubmittedBody() = runBlocking<Unit> {
+        val queries = listOf("残った一行です。")
+        val targets = listOf("남은 한 줄입니다.")
+        val observer = LiveTranslationTimingObserver(queries.single())
+        GatewayServer(listOf(successReply(queries, targetContent(targets), 10, 5))).use { server ->
+            translator(server).use { translator ->
+                ObservedOwnedLlmClient.attach(translator, observer)
+                observer.beginLogical(1)
+                val result = withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(queries) }
+                server.assertFinishedAndReleased()
+                assertNull(result.error)
+                assertEquals(targets, result.translations)
+                val observed = observer.snapshot()
+                assertEquals(1, observed.getInt("httpExchanges"))
+                assertTrue(observed.getBoolean("complete"))
+            }
+        }
+    }
+
+    private fun verifyReplayLimit(status: Int, automaticPosts: Int) = runBlocking<Unit> {
+        val queries = listOf("一行目です。", "二行目です。")
+        val targets = listOf("첫 줄입니다.", "둘째 줄입니다.")
+        val unavailable = errorReply(status, queries).copy(retryAfter = if (status == 503) "0" else null)
+        val replies = List(automaticPosts) { unavailable } + successReply(queries, targetContent(targets), 10, 5)
+        GatewayServer(replies).use { server ->
+            translator(server).use { translator ->
+                val failed = withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(queries) }
+                assertEquals("Automatic POST count for HTTP $status", automaticPosts, server.requests.size)
+                assertEquals("HTTP $status", failed.error)
+                assertEquals(queries, failed.translations)
+                assertNull(failed.raw)
+                assertNull(failed.usage)
+
+                val recovered = withTimeout(CALL_DEADLINE_MS) { translator.translateDetailed(queries) }
+                server.assertFinishedAndReleased()
+                assertNull(recovered.error)
+                assertEquals(targets, recovered.translations)
+                assertEquals(automaticPosts + 1, server.requests.size)
+                server.requests.drop(1).forEach { assertArrayEquals(server.requests.first().bytes, it.bytes) }
+            }
+        }
+    }
+
     private fun translator(server: GatewayServer) = LlmTranslator(
         "",
         TranslatorConfig(
@@ -160,16 +282,21 @@ class GatewayHttpRecoveryTest {
             .toString(),
     )
 
-    private data class Reply(val status: Int, val queries: List<String>, val content: String)
+    private data class Reply(
+        val status: Int,
+        val queries: List<String>,
+        val content: String,
+        val retryAfter: String? = null,
+    )
 
-    private data class RecordedRequest(val bytes: ByteArray, val json: JSONObject)
+    private data class RecordedRequest(val bytes: ByteArray, val json: JSONObject, val completedNanos: Long)
 
     /** Bounded script and one owned thread; requests and replies contain synthetic text only. */
     private class GatewayServer(private val replies: List<Reply>) : AutoCloseable {
         init {
             require(replies.size in 1..3)
             replies.forEach {
-                require(it.status in setOf(200, 502, 503, 504))
+                require(it.status in setOf(200, 408, 502, 503, 504))
                 require(it.content.toByteArray(Charsets.UTF_8).size in 1..MAX_BODY_BYTES)
             }
         }
@@ -202,10 +329,12 @@ class GatewayHttpRecoveryTest {
                             synchronized(recorded) { recorded += request }
                             val response = reply.content.toByteArray(Charsets.UTF_8)
                             check(response.size in 1..MAX_BODY_BYTES)
+                            val retryAfter = reply.retryAfter?.let { "Retry-After: $it\r\n" }.orEmpty()
                             socket.getOutputStream().apply {
                                 write(
                                     (
                                         "HTTP/1.1 ${reply.status} Synthetic\r\n" +
+                                            retryAfter +
                                             "Content-Type: application/json; charset=utf-8\r\n" +
                                             "Content-Length: ${response.size}\r\nConnection: close\r\n\r\n"
                                         ).toByteArray(Charsets.UTF_8),
@@ -268,6 +397,7 @@ class GatewayHttpRecoveryTest {
             check(length in 1..MAX_BODY_BYTES)
             val bytes = ByteArray(length)
             DataInputStream(input).readFully(bytes)
+            val completedNanos = System.nanoTime()
             val text = bytes.toString(Charsets.UTF_8)
             val json = JSONObject(text)
             check(json.getString("model") == FIXTURE_MODEL)
@@ -285,7 +415,7 @@ class GatewayHttpRecoveryTest {
                 check(region.getString("text") == query)
             }
             check("image_url" !in text && "data:image" !in text)
-            return RecordedRequest(bytes, json)
+            return RecordedRequest(bytes, json, completedNanos)
         }
 
         private fun remainingTimeoutMillis(): Int {

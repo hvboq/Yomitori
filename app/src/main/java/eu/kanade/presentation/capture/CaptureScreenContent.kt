@@ -157,22 +157,30 @@ import eu.kanade.tachiyomi.ui.capture.CAPTURE_TAP_DELAY_DEFAULT
 import eu.kanade.tachiyomi.ui.capture.CAPTURE_TAP_DELAY_MAX
 import eu.kanade.tachiyomi.ui.capture.CAPTURE_TAP_DELAY_MIN
 import eu.kanade.tachiyomi.ui.capture.CAPTURE_TAP_DELAY_STEP
+import eu.kanade.tachiyomi.ui.capture.CancellableFrameGrabber
 import eu.kanade.tachiyomi.ui.capture.CaptureBookmark
+import eu.kanade.tachiyomi.ui.capture.CaptureFolder
 import eu.kanade.tachiyomi.ui.capture.CaptureMode
 import eu.kanade.tachiyomi.ui.capture.CaptureSaveResult
 import eu.kanade.tachiyomi.ui.capture.CaptureSiteSetting
 import eu.kanade.tachiyomi.ui.capture.CaptureUrlEntry
+import eu.kanade.tachiyomi.ui.capture.CaptureWebNavigationDecision
 import eu.kanade.tachiyomi.ui.capture.FrameGrabber
 import eu.kanade.tachiyomi.ui.capture.PageTapper
 import eu.kanade.tachiyomi.ui.capture.StartContinuous
 import eu.kanade.tachiyomi.ui.capture.captureHostOf
+import eu.kanade.tachiyomi.ui.capture.decideCaptureWebViewNavigation
 import eu.kanade.tachiyomi.ui.capture.detectCropBounds
+import eu.kanade.tachiyomi.ui.capture.normalizeCaptureAddressInput
+import eu.kanade.tachiyomi.ui.capture.sanitizeCaptureWebUrl
 import eu.kanade.tachiyomi.ui.capture.suggestCaptureChapterNames
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.i18n.MR
@@ -439,10 +447,10 @@ fun CaptureScreenContent(
     bookName: String,
     onBookNameChange: (String) -> Unit,
     chapterName: String,
-    onChapterNameChange: (String) -> Unit,
+    onChapterNameChange: (name: String, existing: Boolean) -> Unit,
     onCapture: suspend (android.graphics.Bitmap, String?) -> CaptureSaveResult,
     // 「新話數」panel 用：給書名 → 回該書已截的話夾名稱（總覽 + 話數建議的來源）。
-    existingChaptersProvider: suspend (String) -> List<String> = { emptyList() },
+    existingChaptersProvider: suspend (String) -> List<String>? = { emptyList() },
     continuousRunning: Boolean,
     capturedCount: Int,
     // 本話頁數（使用者選填、per-session）：非 null＝進度顯示「已截 5/16 頁」，截滿 model 自動停止。
@@ -504,26 +512,26 @@ fun CaptureScreenContent(
     // （例：摺疊/展開工具列）就把 `state.content` 回灌進 WebView。舊碼把 content 永遠停在 about:blank（導覽全繞過它
     // 直接 webView.loadUrl）⇒ 重建＝白頁 ⇒ loadedUrl 變 about:blank ⇒ hasUrl=false（鈕鎖回 S0）⇒ meta 永不寫。
     // 沒有初始網址時用 [WebContent.NavigatorOnly]（內部 collect 是 NO-OP、也不會在歷史留一筆 about:blank）。
+    val initialSafeUrl = remember(initialUrl) { sanitizeCaptureWebUrl(initialUrl) }
     val state = remember {
-        val seed = initialUrl.trim()
-        WebViewState(if (seed.isEmpty() || seed == "about:blank") WebContent.NavigatorOnly else WebContent.Url(seed))
+        WebViewState(initialSafeUrl?.let { WebContent.Url(it) } ?: WebContent.NavigatorOnly)
     }
     // WebView 實例 screen-scoped 持有：interop 節點被重建時**復用同一顆**（頁面 / 捲動 / 登入 / JS 狀態全保留），
     // 而不是新建一顆再被 state.content 回灌初始網址（＝上面那條白頁鏈的另一半）。仿 WebViewScreenContent 的既有寫法。
     val webViewHolder = remember { CaptureWebViewHolder() }
     // 抓 onCreated 給的原生 WebView：截圖 / 手動載址都要它。
     var webView by remember { mutableStateOf<WebView?>(null) }
-    var address by remember { mutableStateOf(initialUrl) }
+    var address by remember { mutableStateOf(initialSafeUrl.orEmpty()) }
     // WebView **實際載入**的網址（不是網址列草稿）：漸進式解鎖的 S1 判準，只由 WebViewClient 的導覽回呼更新
     // ——否則使用者在網址列打幾個字（address 一路變動）就會誤判成「已有網址」。
-    var loadedUrl by remember { mutableStateOf(initialUrl) }
+    var loadedUrl by remember { mutableStateOf(initialSafeUrl.orEmpty()) }
 
     // 工具列收起/展開（收起＝只剩 WebView + 展開小鈕）。
     var toolbarExpanded by remember { mutableStateOf(true) }
     // 全新入口（initialUrl 空 / about:blank，含「繼續擷取」卻沒記到來源網址）＝自動展開「瀏覽」panel 引導使用者
     // 自己瀏覽到漫畫（loadedUrl 有值後 hasUrl=true、解鎖後續）；否則預設收合（件 1b fallback）。
     var browseExpanded by remember {
-        mutableStateOf(initialUrl.isBlank() || initialUrl.trim() == "about:blank")
+        mutableStateOf(initialSafeUrl == null)
     }
     // 「新漫畫」panel（書名輸入 + 從網頁標題帶入）展開與否。
     var mangaPanelExpanded by remember { mutableStateOf(false) }
@@ -531,9 +539,10 @@ fun CaptureScreenContent(
     var chapterPanelExpanded by remember { mutableStateOf(false) }
     // 兩個 panel 的暫存輸入：按「確定」才寫回 model 的 bookName / chapterName（panel 開啟時同步當前值）。
     var bookDraft by remember { mutableStateOf(bookName) }
-    var chapterDraft by remember { mutableStateOf(chapterName) }
+    var chapterDraft by remember(chapterPanelExpanded, bookName) { mutableStateOf(chapterName) }
     // 目前書名底下已截過的話夾名稱（開「新話數」panel 時掃一次）。
-    var existingChapters by remember { mutableStateOf(emptyList<String>()) }
+    var existingChapters by remember(chapterPanelExpanded, bookName) { mutableStateOf<List<String>?>(null) }
+    var chapterListFailed by remember(chapterPanelExpanded, bookName) { mutableStateOf(false) }
     // 全屏清單（歷史 / 我的最愛）：null＝不顯示。原本塞在瀏覽 panel 容量太小 → 改成點入口開全屏可捲清單（件 4）。
     var listSheet by remember { mutableStateOf<CaptureListSheet?>(null) }
     // 歷史清單在畫面內管理：初值來自 pref；造訪 / 刪除即時重讀刷新（件 2/3，帶標題、相容舊純 url）。
@@ -545,8 +554,11 @@ fun CaptureScreenContent(
     var bookmarkAliasDraft by remember { mutableStateOf("") }
     // 「移除最愛」確認對話框（非 null＝正要移除這一筆）：叉叉緊鄰整列點擊區，誤觸就永久少一筆常用站。
     var bookmarkDeleteTarget by remember { mutableStateOf<CaptureBookmark?>(null) }
-    // ★ 截圖當下把所有浮動 overlay 隱藏，避免進到 PixelCopy 的截圖裡。
-    var hideOverlayForCapture by remember { mutableStateOf(false) }
+    // ★ 截圖當下把所有浮動 overlay 隱藏，改以參考計數避免重疊截圖或取消時提前還原或永久隱藏。
+    var overlayHideCount by remember { mutableIntStateOf(0) }
+    val hideOverlayForCapture = overlayHideCount > 0
+    var captureInFlight by remember { mutableStateOf(false) }
+    var cleanGrabJob by remember { mutableStateOf<Job?>(null) }
     // 清除 Cookie 確認對話框（防誤觸）。
     var showClearCookiesDialog by remember { mutableStateOf(false) }
     // ── 封面框選（件 1）─────────────────────────────────────────────────────
@@ -616,7 +628,7 @@ fun CaptureScreenContent(
         object : AccompanistWebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                url?.let {
+                sanitizeCaptureWebUrl(url)?.let {
                     address = it
                     loadedUrl = it
                     // 造訪即記 url；此時 WebView 原生 title 多半還是前一頁的 → 先不帶標題，onPageFinished 補正確的。
@@ -627,7 +639,7 @@ fun CaptureScreenContent(
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                url?.let {
+                sanitizeCaptureWebUrl(url)?.let {
                     address = it
                     loadedUrl = it
                     // 頁面載完＝WebView 原生 title 可讀（非 JS/DOM）→ 補標題（件 3）；歷史清單開著就即時刷新（件 2）。
@@ -638,20 +650,29 @@ fun CaptureScreenContent(
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
-                url?.let {
+                sanitizeCaptureWebUrl(url)?.let {
                     address = it
                     loadedUrl = it
                 }
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val target = request?.url?.toString() ?: return false
-                if (target.startsWith("intent://")) return true
-                if ((target.startsWith("http") || target.startsWith("https")) && target != view?.url) {
-                    view?.loadUrl(target)
-                    return true
+                val target = request?.url?.toString()
+                return when (
+                    decideCaptureWebViewNavigation(
+                        url = target,
+                        isForMainFrame = request?.isForMainFrame == true,
+                        method = request?.method,
+                        currentMainUrl = view?.url,
+                    )
+                ) {
+                    CaptureWebNavigationDecision.BLOCK -> true
+                    CaptureWebNavigationDecision.LOAD_MAIN_FRAME -> {
+                        sanitizeCaptureWebUrl(target)?.let { view?.loadUrl(it) }
+                        true
+                    }
+                    CaptureWebNavigationDecision.ALLOW_DEFAULT -> false
                 }
-                return false
             }
         }
     }
@@ -661,10 +682,7 @@ fun CaptureScreenContent(
      * 網址）；兩者都無效（空 / about:blank）回 null。截圖記網址、連續擷取 urlProvider、記漫畫來源網址三處共用，
      * 避免其中一處漏了 fallback 就寫不出 meta。
      */
-    fun currentUrl(): String? {
-        fun String?.valid(): String? = this?.trim()?.takeIf { it.isNotEmpty() && it != "about:blank" }
-        return webView?.url.valid() ?: loadedUrl.valid()
-    }
+    fun currentUrl(): String? = sanitizeCaptureWebUrl(webView?.url) ?: sanitizeCaptureWebUrl(loadedUrl)
 
     /**
      * 導覽單一入口（★ 2026-07 修）：一律透過 [WebViewState] 下指令，**不要裸 `webView.loadUrl`**——
@@ -672,14 +690,13 @@ fun CaptureScreenContent(
      * 同一個網址再載一次時 `snapshotFlow` 會去重（不會再發），改叫 [WebViewNavigator] 直接載（重截同一頁要能重載）。
      */
     fun navigate(url: String) {
-        val target = WebContent.Url(url)
-        if (state.content == target) navigator.loadUrl(url) else state.content = target
+        val safeUrl = sanitizeCaptureWebUrl(url) ?: return
+        val target = WebContent.Url(safeUrl)
+        if (state.content == target) navigator.loadUrl(safeUrl) else state.content = target
     }
 
     fun go(urlOverride: String? = null) {
-        val trimmed = (urlOverride ?: address).trim()
-        if (trimmed.isEmpty()) return
-        val normalized = if (trimmed.startsWith("http")) trimmed else "https://$trimmed"
+        val normalized = normalizeCaptureAddressInput(urlOverride ?: address) ?: return
         address = normalized
         // 載入後收起瀏覽 panel + 關掉全屏清單（回到乾淨看漫畫視野）。
         browseExpanded = false
@@ -698,21 +715,40 @@ fun CaptureScreenContent(
         onSaveSiteSetting(currentUrl() ?: loadedUrl, updated)
     }
 
-    fun capture() {
-        scope.launch {
+    suspend fun grabCleanBitmap(targetWebView: WebView? = webView): Bitmap? {
+        overlayHideCount++
+        return try {
             // ★ 先隱藏所有浮動 overlay，等兩個 frame 讓「隱藏」那次重繪畫上螢幕，PixelCopy 才不會抓到工具列。
-            hideOverlayForCapture = true
             withFrameNanos {}
             withFrameNanos {}
             val window = context.findActivity()?.window
-            // WebView 網址須在主執行緒讀；captureWebView 回呼在主執行緒，這裡先取好再帶進存檔。
-            val url = currentUrl()
-            captureWebView(webView, window) { bitmap ->
-                // 拿到（含失敗的 null）像素後即可還原 overlay，存檔在背景進行。
-                hideOverlayForCapture = false
+            suspendCancellableCoroutine { cont ->
+                captureWebView(targetWebView, window) { bitmap ->
+                    if (cont.isActive) {
+                        cont.resume(bitmap) { _, undelivered, _ ->
+                            if (undelivered != null && !undelivered.isRecycled) undelivered.recycle()
+                        }
+                    } else if (bitmap != null && !bitmap.isRecycled) {
+                        bitmap.recycle()
+                    }
+                }
+            }
+        } finally {
+            overlayHideCount = (overlayHideCount - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun capture() {
+        if (captureInFlight) return
+        captureInFlight = true
+        scope.launch {
+            try {
+                val bitmap = grabCleanBitmap()
+                // WebView 網址須在主執行緒讀；grabCleanBitmap 在主執行緒恢復，這裡取好再帶進存檔。
+                val url = currentUrl()
                 if (bitmap == null) {
                     context.toast(context.contextStringResource(MR.strings.webview_capture_failed))
-                    return@captureWebView
+                    return@launch
                 }
                 scope.launchOwnedCaptureBitmap(bitmap) {
                     when (val result = onCapture(bitmap, url)) {
@@ -741,7 +777,9 @@ fun CaptureScreenContent(
                         is CaptureSaveResult.Failed ->
                             context.toast(context.contextStringResource(result.reason.messageRes))
                     }
-                }
+                }.join()
+            } finally {
+                captureInFlight = false
             }
         }
     }
@@ -764,42 +802,35 @@ fun CaptureScreenContent(
         }
         val book = bookDraft.trim()
         scope.launch {
-            // ★ 先隱藏所有浮動 overlay（含框選框），等兩 frame 讓「隱藏」重繪上螢幕，PixelCopy 才乾淨。
-            hideOverlayForCapture = true
-            withFrameNanos {}
-            withFrameNanos {}
-            val window = context.findActivity()?.window
             val wv = webView
-            captureWebView(wv, window) { bitmap ->
-                hideOverlayForCapture = false
-                if (bitmap == null || wv == null) {
-                    coverCropMode = false
-                    cropStart = null
-                    cropEnd = null
-                    if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+            val bitmap = grabCleanBitmap(wv)
+            if (bitmap == null || wv == null) {
+                coverCropMode = false
+                cropStart = null
+                cropEnd = null
+                if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+                context.toast(context.contextStringResource(MR.strings.capture_cover_failed))
+                return@launch
+            }
+            // ★ 座標換算：overlay 局部 → window（+ overlay 在 window 的原點）→ bitmap（- WebView 在 window 左上）。
+            val loc = IntArray(2)
+            wv.getLocationInWindow(loc)
+            fun toBitmapX(v: Float) = (v + cropOverlayOrigin.x).roundToInt().minus(loc[0]).coerceIn(0, bitmap.width)
+            fun toBitmapY(v: Float) =
+                (v + cropOverlayOrigin.y).roundToInt().minus(loc[1]).coerceIn(0, bitmap.height)
+            val rect = Rect(toBitmapX(selLeft), toBitmapY(selTop), toBitmapX(selRight), toBitmapY(selBottom))
+            scope.launchOwnedCaptureBitmap(bitmap) {
+                val uri = onSaveCover(bitmap, rect, book)
+                coverCropMode = false
+                cropStart = null
+                cropEnd = null
+                if (uri != null) {
+                    coverPreviewUri = uri
+                    coverReloadKey++
+                    mangaPanelExpanded = true // 回新漫畫 panel 看縮圖預覽
+                    context.toast(context.contextStringResource(MR.strings.capture_cover_saved))
+                } else {
                     context.toast(context.contextStringResource(MR.strings.capture_cover_failed))
-                    return@captureWebView
-                }
-                // ★ 座標換算：overlay 局部 → window（+ overlay 在 window 的原點）→ bitmap（- WebView 在 window 左上）。
-                val loc = IntArray(2)
-                wv.getLocationInWindow(loc)
-                fun toBitmapX(v: Float) = (v + cropOverlayOrigin.x).roundToInt().minus(loc[0]).coerceIn(0, bitmap.width)
-                fun toBitmapY(v: Float) =
-                    (v + cropOverlayOrigin.y).roundToInt().minus(loc[1]).coerceIn(0, bitmap.height)
-                val rect = Rect(toBitmapX(selLeft), toBitmapY(selTop), toBitmapX(selRight), toBitmapY(selBottom))
-                scope.launchOwnedCaptureBitmap(bitmap) {
-                    val uri = onSaveCover(bitmap, rect, book)
-                    coverCropMode = false
-                    cropStart = null
-                    cropEnd = null
-                    if (uri != null) {
-                        coverPreviewUri = uri
-                        coverReloadKey++
-                        mangaPanelExpanded = true // 回新漫畫 panel 看縮圖預覽
-                        context.toast(context.contextStringResource(MR.strings.capture_cover_saved))
-                    } else {
-                        context.toast(context.contextStringResource(MR.strings.capture_cover_failed))
-                    }
                 }
             }
         }
@@ -809,19 +840,13 @@ fun CaptureScreenContent(
     // **預先擺好**（寫進草稿），不直接套用；使用者確認/微調後才按儲存。偵測不到就維持 0（不裁）。
     fun autoDetectCrop() {
         if (cropAutoBusy) return
+        cropAutoBusy = true
         scope.launch {
-            cropAutoBusy = true
-            // 與截圖同一套護欄：先藏 overlay（含兩條線）、等兩 frame 讓隱藏重繪上螢幕，抓到的才是純網頁畫面。
-            hideOverlayForCapture = true
-            withFrameNanos {}
-            withFrameNanos {}
-            val window = context.findActivity()?.window
-            captureWebView(webView, window) { bitmap ->
-                hideOverlayForCapture = false
+            try {
+                val bitmap = grabCleanBitmap()
                 if (bitmap == null) {
-                    cropAutoBusy = false
                     context.toast(context.contextStringResource(MR.strings.webview_capture_failed))
-                    return@captureWebView
+                    return@launch
                 }
                 scope.launchOwnedCaptureBitmap(bitmap) {
                     val (top, bottom) = withContext(Dispatchers.Default) { detectCropBounds(bitmap) }
@@ -831,8 +856,9 @@ fun CaptureScreenContent(
                         cropTopDraft = top
                         cropBottomDraft = bottom
                     }
-                    cropAutoBusy = false
-                }
+                }.join()
+            } finally {
+                cropAutoBusy = false
             }
         }
     }
@@ -877,6 +903,8 @@ fun CaptureScreenContent(
     // 只有使用者「按停止」才進確認模式；生命週期 ON_STOP / onDispose 直接呼叫 onStopContinuous、不切模式。
     fun toggleContinuous() {
         if (continuousRunning) {
+            cleanGrabJob?.cancel()
+            cleanGrabJob = null
             onStopContinuous()
             onEnterReview()
             return
@@ -892,16 +920,24 @@ fun CaptureScreenContent(
             captureWebView(webView, window) { bmp -> onResult(bmp) }
         }
         // ② 乾淨幀抓取器：只有真的要存那一刻才用——隱藏 overlay、等兩 frame（讓隱藏那次重繪上螢幕）、
-        // 截圖、還原 → 落地的截圖零工具列（護欄不破）。
-        val cleanGrabber: FrameGrabber = { onResult ->
-            scope.launch {
-                hideOverlayForCapture = true
-                withFrameNanos {}
-                withFrameNanos {}
-                captureWebView(webView, window) { bmp ->
-                    hideOverlayForCapture = false
+        // 截圖、還原 → 落地的截圖零工具列（護欄不破）；追蹤 in-flight job 讓取消時立即還原 overlay。
+        val cleanGrabber = object : CancellableFrameGrabber {
+            override fun invoke(onResult: (Bitmap?) -> Unit) {
+                cleanGrabJob?.cancel()
+                lateinit var job: Job
+                job = scope.launch {
+                    val bmp = grabCleanBitmap()
                     onResult(bmp)
                 }
+                cleanGrabJob = job
+                job.invokeOnCompletion {
+                    if (cleanGrabJob === job) cleanGrabJob = null
+                }
+            }
+
+            override fun cancelPending() {
+                cleanGrabJob?.cancel()
+                cleanGrabJob = null
             }
         }
         // ③ 自動翻頁點擊器：開關開著且該站設過位置才給（否則 null＝維持原本的「手動翻頁」行為，零回歸）。
@@ -931,9 +967,10 @@ fun CaptureScreenContent(
 
     // 進單張模式（重截 / 插入）：該頁有記網址才開回去；沒有就**保持 WebView 現狀**（讓使用者自己捲到位）。
     LaunchedEffect(singleShotToken) {
-        if (mode == CaptureMode.SINGLE_SHOT && !singleShotUrl.isNullOrBlank()) {
-            address = singleShotUrl
-            navigate(singleShotUrl)
+        val safeSingleShot = sanitizeCaptureWebUrl(singleShotUrl)
+        if (mode == CaptureMode.SINGLE_SHOT && safeSingleShot != null) {
+            address = safeSingleShot
+            navigate(safeSingleShot)
         }
     }
 
@@ -993,9 +1030,11 @@ fun CaptureScreenContent(
     // 開「新話數」panel（或書名換了）＝掃該書已截的話夾；章名還空就用第一個建議話數預填草稿。
     LaunchedEffect(chapterPanelExpanded, bookName) {
         if (!chapterPanelExpanded) return@LaunchedEffect
-        existingChapters = existingChaptersProvider(bookName)
-        chapterDraft = chapterName.ifBlank {
-            suggestCaptureChapterNames(existingChapters).firstOrNull().orEmpty()
+        val names = existingChaptersProvider(bookName)
+        existingChapters = names
+        chapterListFailed = names == null
+        if (names != null && chapterDraft.isEmpty()) {
+            chapterDraft = suggestCaptureChapterNames(names).firstOrNull().orEmpty()
         }
     }
 
@@ -1003,15 +1042,28 @@ fun CaptureScreenContent(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) onStopContinuous()
+            if (event == Lifecycle.Event.ON_STOP) {
+                cleanGrabJob?.cancel()
+                cleanGrabJob = null
+                onStopContinuous()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            cleanGrabJob?.cancel()
+            cleanGrabJob = null
             onStopContinuous()
             // Yakuyomi：離開擷取畫面時把 session cookie 寫盤（對照 WebViewScreenContent 的 onDispose）。
             // 擷取正是最常在裡面登入的流程，漏了 flush＝行程被殺前未持久化的登入 cookie 遺失＝每次都要重登入。
             CookieManager.getInstance().flush()
+            webViewHolder.webView?.let { wv ->
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.stopLoading()
+                wv.destroy()
+            }
+            webViewHolder.webView = null
+            webView = null
         }
     }
 
@@ -1088,6 +1140,9 @@ fun CaptureScreenContent(
                 navigator = navigator,
                 onCreated = { wv ->
                     wv.setDefaultSettings()
+                    wv.settings.allowFileAccess = false
+                    wv.settings.allowContentAccess = false
+                    wv.settings.setSupportMultipleWindows(false)
                     // 透明背景：未載入頁面時讓底層系統色透出（不是全白 html 畫布）。
                     wv.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                     webView = wv
@@ -1707,9 +1762,6 @@ fun CaptureScreenContent(
                                     Button(
                                         onClick = {
                                             val newBook = bookDraft.trim()
-                                            // 換一本書＝原本的章名不再適用（避免誤截進 <新書>/<舊章名>）→ 清空，
-                                            // 使用者接著走「新話數」panel（該書的已截話數/建議也才對得上）。
-                                            if (newBook != bookName) onChapterNameChange("")
                                             onBookNameChange(newBook)
                                             // 記漫畫來源網址（當下網址＝漫畫首頁/目錄頁），供日後「繼續擷取」。
                                             // 取址走共用的 currentUrl()（webView.url 空 → 退回 loadedUrl）；
@@ -1738,7 +1790,12 @@ fun CaptureScreenContent(
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
-                                if (existingChapters.isEmpty()) {
+                                val names = existingChapters
+                                if (chapterListFailed) {
+                                    Text(text = stringResource(MR.strings.capture_save_error_chapter_dir))
+                                } else if (names == null) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                } else if (names.isEmpty()) {
                                     Text(
                                         text = stringResource(MR.strings.capture_no_chapters),
                                         style = MaterialTheme.typography.bodySmall,
@@ -1751,8 +1808,9 @@ fun CaptureScreenContent(
                                             .verticalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        existingChapters.forEach { name ->
+                                        names.forEach { name ->
                                             Surface(
+                                                onClick = { chapterDraft = name },
                                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 shape = MaterialTheme.shapes.small,
@@ -1781,7 +1839,7 @@ fun CaptureScreenContent(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    suggestCaptureChapterNames(existingChapters).forEach { suggestion ->
+                                    names?.let(::suggestCaptureChapterNames).orEmpty().forEach { suggestion ->
                                         OutlinedButton(onClick = { chapterDraft = suggestion }) {
                                             Text(text = suggestion)
                                         }
@@ -1802,12 +1860,14 @@ fun CaptureScreenContent(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Spacer(modifier = Modifier.weight(1f))
+                                    val canUseUnlistedName = chapterListFailed &&
+                                        CaptureFolder(chapterDraft).folderName == chapterDraft
                                     Button(
                                         onClick = {
-                                            onChapterNameChange(chapterDraft.trim())
+                                            onChapterNameChange(chapterDraft, chapterDraft in names.orEmpty())
                                             chapterPanelExpanded = false
                                         },
-                                        enabled = chapterDraft.isNotBlank(),
+                                        enabled = chapterDraft.isNotBlank() && (names != null || canUseUnlistedName),
                                     ) {
                                         Text(text = stringResource(MR.strings.action_ok))
                                     }
@@ -2160,7 +2220,7 @@ fun CaptureScreenContent(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Button(onClick = { capture() }) {
+                                Button(onClick = { capture() }, enabled = !captureInFlight) {
                                     Icon(imageVector = Icons.Outlined.PhotoCamera, contentDescription = null)
                                     Text(
                                         text = if (reCaptureMode) {

@@ -16,5 +16,30 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
+
+        <!-- Read-only, UID-guarded model-cache fixtures; no roots are advertised to the picker. -->
+        <provider
+            android:name="mihon.testprovider.ModelCacheTestDocumentsProvider"
+            android:authorities="${applicationId}.modelcachefixture"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+
+        <!-- Explicit audit sessions only; the real system picker selects a UUID-owned JSON destination. -->
+        <provider
+            android:name="mihon.testprovider.DiagnosticExportTestDocumentsProvider"
+            android:authorities="${applicationId}.diagnosticexportfixture"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:label="Yomitori diagnostic audit"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

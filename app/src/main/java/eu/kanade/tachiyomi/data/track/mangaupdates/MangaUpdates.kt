@@ -34,7 +34,7 @@ class MangaUpdates(id: Long) : BaseTracker(id, "MangaUpdates"), DeletableTracker
             }
     }
 
-    private val interceptor by lazy { MangaUpdatesInterceptor(this) }
+    internal val interceptor by lazy { MangaUpdatesInterceptor(this) }
 
     private val api by lazy { MangaUpdatesApi(interceptor, client) }
 
@@ -111,6 +111,11 @@ class MangaUpdates(id: Long) : BaseTracker(id, "MangaUpdates"), DeletableTracker
         val currentUser = api.getCurrentUser()
         saveDisplayUsername(currentUser.username)
         saveCredentials(authenticated.uid.toString(), authenticated.sessionToken)
+    }
+
+    override fun logout() {
+        super.logout()
+        interceptor.newAuth(null)
     }
 
     fun restoreSession(): String? {

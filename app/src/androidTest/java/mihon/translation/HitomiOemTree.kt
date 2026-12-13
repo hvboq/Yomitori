@@ -22,7 +22,9 @@ internal class HitomiOemTree(
     private val rootName = "hitomi-downloader-$uuid"
     private val rootId = "primary:Download/$rootName"
     private val expectedTree = DocumentsContract.buildTreeDocumentUri(AUTHORITY, rootId)
+    val initialPickerUri: Uri = DocumentsContract.buildDocumentUri(AUTHORITY, rootId)
     private val contract = linkedMapOf("" to true)
+    private val splitContracts = mutableMapOf<String, SplitProducts>()
     private var accepted = false
     private var acquired = false
     private var mayHaveWrites = false
@@ -76,7 +78,13 @@ internal class HitomiOemTree(
         persist("persistedGrant", emptyList())
     }
 
-    fun reserveProducts(source: String, manga: String, chapter: String) {
+    fun reserveProducts(
+        source: String,
+        manga: String,
+        chapter: String,
+        firstPageSplit: SplitProducts? = null,
+        archive: Boolean = false,
+    ) {
         check(accepted && acquired && !mayHaveWrites)
         for (name in listOf(source, manga, chapter)) {
             check(name.isNotBlank() && '/' !in name && '\\' !in name && name !in setOf(".", ".."))
@@ -86,13 +94,20 @@ internal class HitomiOemTree(
         contract["downloads/.nomedia"] = false
         contract["downloads/$source"] = true
         contract[mangaPath] = true
-        for (directory in listOf("$mangaPath/$chapter", "$mangaPath/${chapter}_tmp")) {
+        val loose = "$mangaPath/$chapter"
+        val staging = "${loose}_tmp"
+        if (archive) contract["$loose.cbz"] = false
+        for (directory in if (archive) listOf(staging) else listOf(loose, staging)) {
             contract[directory] = true
             for (name in listOf(".nomedia", "ComicInfo.xml")) contract["$directory/$name"] = false
             for (index in 1..2) {
                 for (extension in listOf("tmp", "avif", "webp", "jpg", "jpeg", "png", "gif")) {
                     contract["$directory/00$index.$extension"] = false
                 }
+            }
+            if (firstPageSplit != null) {
+                splitContracts[directory] = firstPageSplit
+                for (index in 1..firstPageSplit.count) contract["$directory/001__00$index.jpg"] = false
             }
         }
         persist("productNamesReservedBeforeWrite", emptyList())
@@ -145,17 +160,34 @@ internal class HitomiOemTree(
 
     private fun snapshot(): List<Entry> {
         val output = mutableListOf<Entry>()
+        val expected = contract.toMutableMap()
         fun visit(id: String, relative: String) {
             check(output.size < 24) { "OEM_DOCUMENT_COUNT_BUDGET" }
             val observed = row(id)
-            check(contract[relative] == observed.directory) { "OEM_UNRECORDED_DOCUMENT_PRESERVED" }
+            check(expected[relative] == observed.directory) { "OEM_UNRECORDED_DOCUMENT_PRESERVED" }
             check(observed.name == relative.substringAfterLast('/').ifEmpty { rootName }) {
                 "OEM_DOCUMENT_NAME_MISMATCH"
             }
             val sha = if (observed.directory) null else digest(id)
             output += Entry(relative, id, observed, sha)
             if (observed.directory) {
-                for (child in children(id)) {
+                val children = children(id)
+                splitContracts[relative]?.let { split ->
+                    val receiptPattern = Regex(
+                        "\\.yomitori-split-001-v1-${split.count}-${split.sourceSha256}-($TOKEN)\\.tmp",
+                    )
+                    val receipts = children.mapNotNull { child ->
+                        receiptPattern.matchEntire(child.name)?.let { child to it.groupValues[1] }
+                    }
+                    check(receipts.size <= 1) { "OEM_SPLIT_RECEIPT_IDENTITY_AMBIGUOUS" }
+                    receipts.singleOrNull()?.let { (receipt, token) ->
+                        check(!receipt.directory && receipt.id == "$id/${receipt.name}" && receipt.length == 0L)
+                        check(digest(receipt.id) == EMPTY_SHA256) { "OEM_SPLIT_RECEIPT_IS_NOT_EMPTY" }
+                        expected["$relative/${receipt.name}"] = false
+                        expected["$relative/.yomitori-split-work-001-$token.tmp"] = false
+                    }
+                }
+                for (child in children) {
                     check(child.name.isNotEmpty() && '/' !in child.name && child.name !in setOf(".", ".."))
                     check(child.id == "$id/${child.name}") { "OEM_CHILD_ID_BOUNDARY_MISMATCH" }
                     val path = if (relative.isEmpty()) child.name else "$relative/${child.name}"
@@ -246,10 +278,17 @@ internal class HitomiOemTree(
 
     data class Entry(val path: String, val id: String, val row: Row, val sha256: String?)
     data class Row(val id: String, val name: String, val directory: Boolean, val length: Long, val flags: Int)
+    data class SplitProducts(val count: Int, val sourceSha256: String) {
+        init {
+            require(count in 2..3 && sourceSha256.matches(Regex("[0-9a-f]{64}")))
+        }
+    }
     private data class Grant(val uri: String, val read: Boolean, val write: Boolean, val persistedTime: Long)
 
     companion object {
         private const val AUTHORITY = "com.android.externalstorage.documents"
         private const val RW = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        private const val TOKEN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+        private const val EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     }
 }

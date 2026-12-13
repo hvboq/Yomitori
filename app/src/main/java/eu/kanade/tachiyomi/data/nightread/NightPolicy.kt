@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.nightread
 
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
 import eu.kanade.tachiyomi.data.translation.NightTextBoxes
 import eu.kanade.tachiyomi.data.translation.OriginalMaterial
 import eu.kanade.tachiyomi.data.translation.PageIdentity
@@ -12,6 +13,7 @@ import java.io.InputStream
 internal object NightPolicy {
     private const val HEADER = "night-source-policy-v2"
     private const val MAX_PROOF_BYTES = 512
+    private val HEX32 = Regex("[a-f0-9]{32}")
     private val HEX64 = Regex("[a-f0-9]{64}")
     private val STAMP =
         Regex(
@@ -52,7 +54,7 @@ internal object NightPolicy {
     }
 
     fun names(page: String, generation: String, moreDistinct: Boolean): List<String> {
-        require(Regex("[a-f0-9]{32}").matches(generation))
+        require(HEX32.matches(generation))
         val prefix = "night-${NightSourceRevision.pageKey(page)}.rules${NightPages.RULES_VERSION}"
         return listOf(
             "$prefix.std.rgb.${NightReadRenderer.INPUT_RGB_POLICY_ID}.g$generation",
@@ -65,28 +67,41 @@ internal object NightPolicy {
         return stamp.pageKey == NightSourceRevision.pageKey(page)
     }
 
-    fun recipe(names: Set<String>, page: String, level: NightLevel): Recipe? {
-        val standard = NightPages.levelName(page, NightLevel.STANDARD)
-        if (standard !in names) return null
-        val key = NightSourceRevision.pageKey(page)
-        val stamps = names.mapNotNull { name -> parse(name)?.let { name to it } }.filter { it.second.pageKey == key }
-        if (stamps.any { (_, stamp) ->
-                stamp.version != NightPages.RULES_VERSION ||
-                    stamp.policy != NightReadRenderer.INPUT_RGB_POLICY_ID
+    /** Build once for a chapter scan; decode normally supplies only the selected page's files. */
+    class Recipes(private val names: Set<String>) {
+        private val byPage = names.mapNotNull { name -> parse(name)?.let { name to it } }.groupBy { it.second.pageKey }
+
+        fun forPage(page: String, level: NightLevel): Recipe? {
+            val standard = NightPages.levelName(page, NightLevel.STANDARD)
+            if (standard !in names) return null
+            return resolve(
+                NightSourceRevision.pageKey(page),
+                standard,
+                NightPages.levelName(page, NightLevel.MORE),
+                level,
+            )
+        }
+
+        fun resolve(key: String, standard: String, moreName: String, level: NightLevel): Recipe? {
+            if (standard !in names) return null
+            val stamps = byPage[key] ?: return null
+            if (stamps.size != 2 || stamps.any { (_, stamp) ->
+                    stamp.version != NightPages.RULES_VERSION || stamp.policy != NightReadRenderer.INPUT_RGB_POLICY_ID
+                }
+            ) {
+                return null
             }
-        ) {
-            return null
+            val std = stamps.singleOrNull { it.second.level == NightLevel.STANDARD } ?: return null
+            val more = stamps.singleOrNull { it.second.level == NightLevel.MORE } ?: return null
+            if (std.second.generation != more.second.generation || more.second.same == (moreName in names)) return null
+            val image = if (level == NightLevel.MORE && !more.second.same) moreName else standard
+            return Recipe(image, listOf(std.first, more.first), std.second.generation)
         }
-        val std = stamps.filter { it.second.level == NightLevel.STANDARD }.singleOrNull() ?: return null
-        val more = stamps.filter { it.second.level == NightLevel.MORE }.singleOrNull() ?: return null
-        if (std.second.generation != more.second.generation) return null
-        val moreName = NightPages.levelName(page, NightLevel.MORE)
-        val image = when {
-            more.second.same && moreName !in names -> standard
-            !more.second.same && moreName in names -> if (level == NightLevel.STANDARD) standard else moreName
-            else -> return null
-        }
-        return Recipe(image, listOf(std.first, more.first), std.second.generation)
+    }
+
+    fun recipe(names: Set<String>, page: String, level: NightLevel): Recipe? {
+        if (NightPages.levelName(page, NightLevel.STANDARD) !in names) return null
+        return Recipes(names).forPage(page, level)
     }
 
     fun encode(stamp: Stamp, witness: Witness): ByteArray {
@@ -105,6 +120,10 @@ internal object NightPolicy {
 
     fun reusable(names: Set<String>, page: String, io: ReadIo): Boolean {
         val recipe = recipe(names, page, NightLevel.MORE) ?: return false
+        return reusable(recipe, io)
+    }
+
+    fun reusable(recipe: Recipe, io: ReadIo): Boolean {
         val before = io.witness()
         return recipe.proofs.all { matches(it, io.proof(it), before) } && io.witness() == before
     }
@@ -116,12 +135,26 @@ internal object NightPolicy {
         if (!recipe.proofs.all { matches(it, io.proof(it), before) }) return null
         val input = io.image(recipe.imageName)
         var transferred = false
+        var primaryFailure: Throwable? = null
         try {
             if (io.witness() != before || !recipe.proofs.all { matches(it, io.proof(it), before) }) return null
             transferred = true
             return "${recipe.generation}:${recipe.imageName}" to input
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
-            if (!transferred) input.close()
+            if (!transferred) {
+                try {
+                    input.close()
+                } catch (closeFailure: Throwable) {
+                    if (primaryFailure != null) {
+                        if (closeFailure !== primaryFailure) primaryFailure.addSuppressed(closeFailure)
+                    } else {
+                        throw closeFailure
+                    }
+                }
+            }
         }
     }
 
@@ -159,13 +192,15 @@ internal object NightPolicy {
 
         override fun image(name: String): InputStream {
             if (name !in NightPages.currentNames(page)) throw IOException("Night image mismatch")
-            return files[name]?.openInputStream() ?: throw IOException("Cannot open Night image")
+            val file = files[name] ?: throw IOException("Cannot open Night image")
+            return LocalChapterStorage.openInputStreamNoFollow(file) ?: throw IOException("Cannot open Night image")
         }
     }
 
     /** Publication repair reads only current metadata, never infers original/journal authority. */
     fun protectedWitness(chapter: UniFile, materials: UniFile, page: String, baseId: String, epoch: String?): Witness {
-        val source = chapter.findFile(page) ?: throw IOException("Missing Night source")
+        val source = LocalChapterStorage.findContainedFile(chapter, page, allowDotFile = false)
+            ?: throw IOException("Missing Night source")
         val files = NightSourceRevision.inventory(materials)
         return metadataWitness(
             page,
@@ -222,12 +257,17 @@ internal object NightPolicy {
     }
 
     /** Initial/explicit refresh only; [files] is an already acquired single material inventory. */
-    fun entry(source: UniFile, page: String, files: Map<String, UniFile>): Entry {
+    fun entry(
+        source: UniFile,
+        page: String,
+        files: Map<String, UniFile>,
+        captureNames: Set<String>? = null,
+    ): Entry {
         val revisionFile =
             files[NightSourceRevision.fileName(page)] ?: throw IOException("Missing Night source revision")
         val before = NightSourceRevision.read(revisionFile)
         if (!before.committed) throw IOException("Pending Night source revision")
-        val epoch = NightSourceRevision.capturedEpoch(files, page)
+        val epoch = NightSourceRevision.capturedEpoch(files, page, captureNames)
         if (before.capturedEpoch != epoch) throw IOException("Night capture authority mismatch")
         val selected = selectedMaterials(page, files)
         val result = Entry(page, source, selected, revisionFile, before, files)
@@ -238,7 +278,8 @@ internal object NightPolicy {
 
     /** Producer convenience; never used by decode. Caller owns the shared page lock. */
     fun snapshot(chapter: UniFile, materials: UniFile, page: String): Witness {
-        val source = chapter.findFile(page) ?: throw IOException("Missing Night source")
+        val source = LocalChapterStorage.findContainedFile(chapter, page, allowDotFile = false)
+            ?: throw IOException("Missing Night source")
         return entry(source, page, NightSourceRevision.inventory(materials)).witness()
     }
 

@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import li.joye.yakuyomi.engine.NcnnForwardAbortedException
 import java.util.PriorityQueue
+import java.util.concurrent.atomic.AtomicReference
 
 /** 一頁在 worker 上跑完的結果（[NightPump] 依此決定要不要丟回待做或補跑）。 */
 enum class NightPageOutcome {
@@ -131,7 +132,7 @@ class NightPump<P : Any, N : AutoCloseable>(
         fun hasWork() = synchronized(queue) { queue.isNotEmpty() || oomPages.isNotEmpty() }
         var swapEnabled = true
         var kind = governor.wantedNets(NetKind.LOCKED)
-        var nets: N? = null
+        val nets = AtomicReference<N?>(null)
 
         // 用 k 組、swappable（這章還能換組）時，讓路已久該換成 FREE 了（LOCKED 組的推論／暖機該放棄）
         fun wantsFree(k: NetKind, swappable: Boolean) =
@@ -142,21 +143,21 @@ class NightPump<P : Any, N : AutoCloseable>(
         // 暫停／取消或 wantsFree：放棄的暖機由 open 自己吞掉、組照樣回傳，主迴圈頂端隨即收工或換組。
         suspend fun openOnWorker(k: NetKind, swappable: Boolean) {
             onWorker({ shouldStop() || wantsFree(k, swappable) }) {
-                nets?.let { n ->
-                    nets = null
-                    runCatching { n.close() }
-                }
-                nets = open(k)
+                nets.getAndSet(null)?.let { n -> runCatching { n.close() } }
+                nets.set(open(k))
             }
         }
 
         try {
+            if (shouldStop()) return
             // 章首：想要的組開不起來 → 改開另一組、這章不再換（兩組都開不起來才往外拋）
             try {
                 openOnWorker(kind, swappable = true)
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
+                if (t is Error && t !is OutOfMemoryError) throw t
+                if (shouldStop()) return
                 val other = kind.other()
                 governor.log(
                     "nets open ${kind.tag} FAILED ${t.javaClass.simpleName}: ${t.message}; fall back to ${other.tag}",
@@ -165,7 +166,7 @@ class NightPump<P : Any, N : AutoCloseable>(
                 try {
                     openOnWorker(other, swappable = false)
                 } catch (t2: Throwable) {
-                    if (t2 !is CancellationException) t2.addSuppressed(t)
+                    if (t2 !is CancellationException && t2 !== t) t2.addSuppressed(t)
                     throw t2
                 }
                 kind = other
@@ -191,6 +192,8 @@ class NightPump<P : Any, N : AutoCloseable>(
                         } catch (c: CancellationException) {
                             throw c
                         } catch (t: Throwable) {
+                            if (t is Error && t !is OutOfMemoryError) throw t
+                            if (shouldStop()) break
                             governor.log(
                                 "nets swap ${old.tag}→${want.tag} FAILED " +
                                     "${t.javaClass.simpleName}: ${t.message}; reopen ${old.tag}",
@@ -200,7 +203,7 @@ class NightPump<P : Any, N : AutoCloseable>(
                             try {
                                 openOnWorker(old, swappable = false)
                             } catch (t2: Throwable) {
-                                if (t2 !is CancellationException) t2.addSuppressed(t)
+                                if (t2 !is CancellationException && t2 !== t) t2.addSuppressed(t)
                                 throw t2
                             }
                             old
@@ -243,6 +246,10 @@ class NightPump<P : Any, N : AutoCloseable>(
 
                     val est = try {
                         estimate(next.value)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: Error) {
+                        throw e
                     } catch (t: Throwable) {
                         onError(next.value, t)
                         continue
@@ -258,7 +265,7 @@ class NightPump<P : Any, N : AutoCloseable>(
                         synchronized(queue) { queue += next }
                         continue
                     }
-                    val pageNets = checkNotNull(nets)
+                    val pageNets = checkNotNull(nets.get())
                     val pageKind = kind
                     val canSwap = swapEnabled
                     // 這頁的工作：引擎每次推論前、等翻譯讓出鎖時問——暫停／取消、讓路時不是最早放行的那頁，或（LOCKED 組）
@@ -275,6 +282,10 @@ class NightPump<P : Any, N : AutoCloseable>(
                             throw c
                         } catch (e: NcnnForwardAbortedException) {
                             NightPageOutcome.DROPPED
+                        } catch (e: OutOfMemoryError) {
+                            NightPageOutcome.OOM
+                        } catch (e: Error) {
+                            throw e
                         } catch (t: Throwable) {
                             onError(next.value, t)
                             NightPageOutcome.DONE
@@ -305,7 +316,7 @@ class NightPump<P : Any, N : AutoCloseable>(
                 }
             }
         } finally {
-            nets?.let { n -> withContext(NonCancellable) { onWorker { n.close() } } }
+            nets.getAndSet(null)?.let { n -> withContext(NonCancellable) { onWorker { n.close() } } }
             if (!gate.idle()) governor.log("LEAK running=${gate.running}")
         }
     }

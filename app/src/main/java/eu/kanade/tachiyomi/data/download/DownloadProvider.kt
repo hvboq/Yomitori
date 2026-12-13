@@ -2,6 +2,10 @@ package eu.kanade.tachiyomi.data.download
 
 import android.content.Context
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.translation.DownloadLookupDiagnostic
+import eu.kanade.tachiyomi.data.translation.DownloadLookupRootState
+import eu.kanade.tachiyomi.data.translation.DownloadLookupScanlatorState
+import eu.kanade.tachiyomi.data.translation.diagnosticLookupStringSha256
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.util.lang.Hash.md5
 import eu.kanade.tachiyomi.util.storage.DiskUtil
@@ -155,11 +159,31 @@ class DownloadProvider(
      */
     fun findChapterDirs(chapters: List<Chapter>, manga: Manga, source: Source): Pair<UniFile?, List<UniFile>> {
         val mangaDir = findMangaDir(manga.title, source) ?: return null to emptyList()
-        return mangaDir to chapters.mapNotNull { chapter ->
-            findChapterCandidates(mangaDir, chapter.name, chapter.scanlator, chapter.url).let { candidates ->
-                preferredChapterCandidate(candidates)
+        val files = mutableListOf<UniFile>()
+        val deletedCbzNames = mutableSetOf<String>()
+        for (chapter in chapters) {
+            val candidates = findChapterCandidates(mangaDir, chapter.name, chapter.scanlator, chapter.url)
+            val readable = candidates.filter(chapterContent::hasReadablePage)
+            val targets = readable.ifEmpty { candidates.take(1) }
+            files.addAll(targets)
+            targets.forEach { target ->
+                val name = target.name
+                if (target.isFile && name != null && name.endsWith(".cbz", ignoreCase = true)) {
+                    deletedCbzNames.add(name)
+                }
             }
         }
+        if (deletedCbzNames.isNotEmpty()) {
+            mangaDir.listFiles().orEmpty()
+                .filter { sibling ->
+                    val name = sibling.name
+                    sibling.isFile && name != null && deletedCbzNames.any { cbz ->
+                        name.startsWith("$cbz.yomitori-original-") && name.endsWith(".bak")
+                    }
+                }
+                .forEach { files.add(it) }
+        }
+        return mangaDir to files.distinctBy { it.uri }
     }
 
     /**
@@ -167,10 +191,13 @@ class DownloadProvider(
      *
      * @param source the source to query.
      */
-    fun getSourceDirName(source: Source): String {
+    fun getSourceDirName(
+        source: Source,
+        disallowNonAsciiFilenames: Boolean = libraryPreferences.disallowNonAsciiFilenames.get(),
+    ): String {
         return DiskUtil.buildValidFilename(
             source.toString(),
-            disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
+            disallowNonAscii = disallowNonAsciiFilenames,
         )
     }
 
@@ -179,10 +206,13 @@ class DownloadProvider(
      *
      * @param mangaTitle the title of the manga to query.
      */
-    fun getMangaDirName(mangaTitle: String): String {
+    fun getMangaDirName(
+        mangaTitle: String,
+        disallowNonAsciiFilenames: Boolean = libraryPreferences.disallowNonAsciiFilenames.get(),
+    ): String {
         return DiskUtil.buildValidFilename(
             mangaTitle,
-            disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get(),
+            disallowNonAscii = disallowNonAsciiFilenames,
         )
     }
 
@@ -222,6 +252,7 @@ class DownloadProvider(
         chapterName: String,
         chapterScanlator: String?,
         chapterUrl: String,
+        disallowNonAsciiFilenames: Boolean,
     ): List<String> {
         val sanitizedChapterName = sanitizeChapterName(chapterName)
         val chapterNameV1 = DiskUtil.buildValidFilename(
@@ -240,7 +271,7 @@ class DownloadProvider(
                 chapterName,
                 chapterScanlator,
                 chapterUrl,
-                !libraryPreferences.disallowNonAsciiFilenames.get(),
+                !disallowNonAsciiFilenames,
             )
 
         return buildList(3) {
@@ -273,9 +304,15 @@ class DownloadProvider(
      *
      * @param chapter the domain chapter object.
      */
-    fun getValidChapterDirNames(chapterName: String, chapterScanlator: String?, chapterUrl: String): List<String> {
-        val chapterDirName = getChapterDirName(chapterName, chapterScanlator, chapterUrl)
-        val legacyChapterDirNames = getLegacyChapterDirNames(chapterName, chapterScanlator, chapterUrl)
+    fun getValidChapterDirNames(
+        chapterName: String,
+        chapterScanlator: String?,
+        chapterUrl: String,
+        disallowNonAsciiFilenames: Boolean = libraryPreferences.disallowNonAsciiFilenames.get(),
+    ): List<String> {
+        val chapterDirName = getChapterDirName(chapterName, chapterScanlator, chapterUrl, disallowNonAsciiFilenames)
+        val legacyChapterDirNames =
+            getLegacyChapterDirNames(chapterName, chapterScanlator, chapterUrl, disallowNonAsciiFilenames)
 
         return buildList {
             // Folder of images
@@ -294,5 +331,82 @@ class DownloadProvider(
                 add("$it.cbz")
             }
         }
+    }
+
+    /**
+     * Current read-only lookup, not the lookup that originally selected the Reader's loader.
+     * Existing naming rules and alias order are reused with one frozen ASCII preference. No
+     * directory creation, cache invalidation, journal recovery, image decode, or inference occurs.
+     * Body presence has the normal resolver's limited name/header semantics, not full decode proof.
+     */
+    internal fun captureReadOnlyDiagnosticLookup(
+        chapterName: String,
+        chapterScanlator: String?,
+        chapterUrl: String,
+        mangaTitle: String,
+        source: Source,
+    ): DownloadLookupDiagnostic {
+        val disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get()
+        val sourceName = getSourceDirName(source, disallowNonAscii)
+        val mangaName = getMangaDirName(mangaTitle, disallowNonAscii)
+        val candidates = getValidChapterDirNames(chapterName, chapterScanlator, chapterUrl, disallowNonAscii)
+        val root = storageManager.peekDownloadsDirectory()
+        val rootUri = root?.uri
+        val sourceDirectory = root?.findFile(sourceName)?.takeIf { it.isDirectory }
+        val mangaDirectory = sourceDirectory?.findFile(mangaName)?.takeIf { it.isDirectory }
+        val match = probeReadOnlyDownloadCandidates(
+            candidates,
+            find = { mangaDirectory?.findFile(it) },
+            identity = { it.uri },
+            readable = chapterContent::hasReadablePage,
+        )
+        check(
+            storageManager.peekDownloadsDirectory()?.uri == rootUri &&
+                libraryPreferences.disallowNonAsciiFilenames.get() == disallowNonAscii,
+        ) { "Diagnostic download lookup changed" }
+        return DownloadLookupDiagnostic(
+            rootState = if (root == null) DownloadLookupRootState.ABSENT else DownloadLookupRootState.PRESENT,
+            rootUriSha256 = rootUri?.toString()?.let(::diagnosticLookupStringSha256),
+            sourceFolderNameSha256 = diagnosticLookupStringSha256(sourceName),
+            mangaFolderNameSha256 = diagnosticLookupStringSha256(mangaName),
+            chapterNameSha256 = diagnosticLookupStringSha256(chapterName),
+            chapterUrlSha256 = diagnosticLookupStringSha256(chapterUrl),
+            scanlatorState = when {
+                chapterScanlator == null -> DownloadLookupScanlatorState.NULL
+                chapterScanlator.isBlank() -> DownloadLookupScanlatorState.BLANK
+                else -> DownloadLookupScanlatorState.VALUE
+            },
+            scanlatorSha256 = chapterScanlator?.let(::diagnosticLookupStringSha256),
+            disallowNonAscii = disallowNonAscii,
+            orderedCandidateNameSha256 = candidates.map(::diagnosticLookupStringSha256),
+            found = match.found,
+            readable = match.firstReadableCandidateOrdinal != null,
+            firstReadableCandidateOrdinal = match.firstReadableCandidateOrdinal,
+        )
+    }
+
+    /** Same metadata/recovery candidate preference as findChapterDir, without creating storage. */
+    internal fun findChapterDirReadOnly(
+        chapterName: String,
+        chapterScanlator: String?,
+        chapterUrl: String,
+        mangaTitle: String,
+        source: Source,
+    ): UniFile? {
+        val disallowNonAscii = libraryPreferences.disallowNonAsciiFilenames.get()
+        val root = storageManager.peekDownloadsDirectory()
+        val rootUri = root?.uri
+        val sourceDirectory = root?.findFile(getSourceDirName(source, disallowNonAscii))?.takeIf { it.isDirectory }
+        val mangaDirectory = sourceDirectory?.findFile(getMangaDirName(mangaTitle, disallowNonAscii))
+            ?.takeIf { it.isDirectory }
+        val candidates = getValidChapterDirNames(chapterName, chapterScanlator, chapterUrl, disallowNonAscii)
+            .mapNotNull { mangaDirectory?.findFile(it) }
+            .distinctBy { it.uri }
+        val preferred = preferredChapterCandidate(candidates)
+        check(
+            storageManager.peekDownloadsDirectory()?.uri == rootUri &&
+                libraryPreferences.disallowNonAsciiFilenames.get() == disallowNonAscii,
+        ) { "Diagnostic chapter lookup changed" }
+        return preferred
     }
 }

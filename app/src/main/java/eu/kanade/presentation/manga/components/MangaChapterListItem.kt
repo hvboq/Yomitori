@@ -1,5 +1,6 @@
 package eu.kanade.presentation.manga.components
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -36,10 +37,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.download.model.DownloadFailure
+import eu.kanade.tachiyomi.data.download.model.formatDownloadFailure
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
+import eu.kanade.tachiyomi.ui.translation.translationFailureBadgeText
+import eu.kanade.tachiyomi.ui.translation.translationFailureMessage
 import me.saket.swipe.SwipeableActionsBox
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.i18n.MR
@@ -75,6 +82,10 @@ fun MangaChapterListItem(
     nightProgressProvider: () -> Float?,
     onChapterSwipe: (LibraryPreferences.ChapterSwipeAction) -> Unit,
     modifier: Modifier = Modifier,
+    downloadFailureProvider: () -> DownloadFailure? = { null },
+    translationFailureCodeProvider: () -> TranslationFailureCode? = { null },
+    translationFailureHttpCodeProvider: () -> Int? = { null },
+    nightFailureCodeProvider: () -> TranslationFailureCode? = { null },
 ) {
     val start = getSwipeAction(
         action = chapterSwipeStartAction,
@@ -179,6 +190,52 @@ fun MangaChapterListItem(
                             )
                         }
                     }
+                }
+                if (showDownloadIndicator && downloadStateProvider() == Download.State.ERROR) {
+                    val context = LocalContext.current
+                    val failureText = formatDownloadFailure(context, downloadFailureProvider())
+                    Text(
+                        text = failureText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable(enabled = downloadIndicatorEnabled && onDownloadClick != null) {
+                            onDownloadClick?.invoke(ChapterDownloadAction.START)
+                        },
+                    )
+                }
+                if (translationStateProvider() == ChapterTranslationState.ERROR) {
+                    val code = translationFailureCodeProvider()
+                    val httpCode = translationFailureHttpCodeProvider()
+                    Text(
+                        text = "${translationFailureBadgeText(
+                            code,
+                            httpCode,
+                        )} ${stringResource(translationFailureMessage(code))}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable(enabled = !selected && onTranslate != null) {
+                            onTranslate?.invoke()
+                        },
+                    )
+                }
+                if (nightStateProvider() == ChapterNightStatus.ERROR) {
+                    val code = nightFailureCodeProvider()
+                    Text(
+                        text = "${translationFailureBadgeText(
+                            code,
+                        )} ${stringResource(translationFailureMessage(code))}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable(enabled = !selected && onNightRender != null) {
+                            onNightRender?.invoke()
+                        },
+                    )
                 }
             }
 

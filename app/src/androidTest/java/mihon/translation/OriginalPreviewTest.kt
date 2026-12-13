@@ -86,6 +86,80 @@ class OriginalPreviewTest {
     }
 
     @Test
+    fun livePersistenceRejectsTruncatedSourceBeforeSavingTranslation() =
+        checkLivePersistence(Bitmap.CompressFormat.PNG, "png", 12)
+
+    @Test
+    fun livePersistenceRejectsTruncatedJpegBeforeSavingTranslation() =
+        checkLivePersistence(Bitmap.CompressFormat.JPEG, "jpg", 2)
+
+    private fun checkLivePersistence(
+        format: Bitmap.CompressFormat,
+        extension: String,
+        missingBytes: Int,
+    ) = runBlocking {
+        val dir = File(context.cacheDir, "original-persist-${System.nanoTime()}").apply { check(mkdir()) }
+        val original = Bitmap.createBitmap(80, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val translated = Bitmap.createBitmap(80, 120, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        try {
+            val page = File(dir, "001.$extension")
+            page.outputStream().use { assertTrue(original.compress(format, 100, it)) }
+            val complete = page.readBytes()
+            val broken = complete.copyOf(complete.size - missingBytes)
+            page.writeBytes(broken)
+            val chapter = checkNotNull(UniFile.fromFile(dir))
+            val file = checkNotNull(UniFile.fromFile(page))
+            val translator = PageTranslator(context)
+            suspend fun persist() = translator.persistLivePage(chapter, file, original, translated, null, "boxfill")
+
+            assertFalse(persist())
+            assertArrayEquals(broken, page.readBytes())
+            assertFalse(File(dir, ".yakuyomi/001.orig.$extension").exists())
+            assertFalse(translator.isPageTranslated(chapter, page.name))
+            page.writeBytes(complete)
+            assertTrue(persist())
+            assertArrayEquals(complete, File(dir, ".yakuyomi/001.orig.$extension").readBytes())
+        } finally {
+            original.recycle()
+            translated.recycle()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun previewRejectsAnIncompletePngEvenWhenAndroidRecognizesItsDimensions() =
+        checkPreview(Bitmap.CompressFormat.PNG, "001.orig.png", 12)
+
+    @Test
+    fun previewRejectsATruncatedLegacyWebp() =
+        checkPreview(Bitmap.CompressFormat.WEBP_LOSSY, "001.orig.webp", 1)
+
+    private fun checkPreview(format: Bitmap.CompressFormat, materialName: String, missingBytes: Int) {
+        val dir = File(context.cacheDir, "original-preview-${System.nanoTime()}").apply { check(mkdir()) }
+        try {
+            val chapter = checkNotNull(UniFile.fromFile(dir))
+            val page = File(dir, "001.png").apply { writeBytes(failureEncoded(Color.BLUE)) }
+            val before = page.readBytes()
+            val material = File(dir, ".yakuyomi").apply { check(mkdir()) }
+            val saved = File(material, materialName)
+            val complete = failureEncoded(Color.GREEN, format)
+            saved.writeBytes(complete.copyOf(complete.size - missingBytes))
+            val translator = PageTranslator(context)
+            assertNull(translator.originalForPreview(chapter, page.name))
+            assertArrayEquals(before, page.readBytes())
+            saved.writeBytes(complete)
+            assertArrayEquals(
+                complete,
+                checkNotNull(translator.originalForPreview(chapter, page.name)).openInputStream().use {
+                    it.readBytes()
+                },
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun splitPageSharesTheParentComparisonAndReturnsToLatestTranslatedStream() {
         val parent = ReaderPage(0, stream = { byteArrayOf(1).inputStream() }).apply {
             chapter = ReaderChapter(Chapter.create())

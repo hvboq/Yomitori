@@ -11,6 +11,7 @@ import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.DocumentsProvider
 import android.webkit.MimeTypeMap
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.nio.file.Files
@@ -45,7 +46,7 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
     override fun queryDocument(documentId: String, projection: Array<out String>?): Cursor {
         val (session, file) = resolve(documentId)
         session.reads.add(documentId)
-        return MatrixCursor(projection ?: COLUMNS).apply { include(documentId, file) }
+        return MatrixCursor(projection ?: COLUMNS).apply { include(session, documentId, file) }
     }
 
     override fun queryChildDocuments(
@@ -57,9 +58,17 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
         check(directory.isDirectory)
         session.childQueries.incrementAndGet()
         session.reads.add(parentDocumentId)
-        return MatrixCursor(projection ?: COLUMNS).apply {
-            for (child in requireNotNull(directory.listFiles()).sortedBy { it.name }) {
-                include(session.documentId(child), session.checked(child))
+        val children = requireNotNull(directory.listFiles())
+        if (children.isEmpty()) session.onEmptyChildQuery(parentDocumentId)
+        val columns = projection ?: COLUMNS
+        val listed = if (session.omitChildMimeType.get()) {
+            columns.filterNot { it == DocumentsContract.Document.COLUMN_MIME_TYPE }.toTypedArray()
+        } else {
+            columns
+        }
+        return MatrixCursor(listed).apply {
+            for (child in children.sortedBy { it.name }) {
+                include(session, session.documentId(child), session.checked(child))
             }
         }
     }
@@ -96,6 +105,32 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
             }
         } else {
             session.reads.add(documentId)
+            session.readOpens.add(documentId)
+            val pendingReadFailure = session.consumeReadFault(documentId)
+            if (pendingReadFailure != null) {
+                session.readFaultHits.incrementAndGet()
+                if (pendingReadFailure.mode != ReadFaultMode.OPEN) {
+                    val prefix = ByteArray(257)
+                    DataInputStream(file.inputStream()).use { it.readFully(prefix) }
+                    // A small prefix fits in the pipe before the reader receives the descriptor.
+                    val (input, output) = ParcelFileDescriptor.createReliablePipe()
+                    try {
+                        ParcelFileDescriptor.AutoCloseOutputStream(output).use {
+                            it.write(prefix)
+                            if (pendingReadFailure.mode == ReadFaultMode.STREAM_ERROR) {
+                                output.closeWithError("Owned fixture interrupted the model stream")
+                            }
+                        }
+                        session.shortReadBytes.set(prefix.size)
+                        return input
+                    } catch (error: Throwable) {
+                        input.close()
+                        throw error
+                    }
+                }
+                session.readOpenFailures.incrementAndGet()
+                throw FileNotFoundException("Intentional owned-fixture read failure")
+            }
             if (file == session.page) session.sourceImageOpens.incrementAndGet()
             if (file.name.startsWith("capture-")) session.captureHistoryOpens.incrementAndGet()
         }
@@ -135,6 +170,14 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
     override fun deleteDocument(documentId: String) {
         val (session, file) = resolve(documentId)
         check(file != session.directory) { "Cannot delete the fixture root" }
+        val pendingDeleteFailure = session.failNextDeleteDocumentId.get()
+        // Provider arguments may be equal strings carried across Binder, not the same object.
+        if (
+            pendingDeleteFailure == documentId &&
+            session.failNextDeleteDocumentId.compareAndSet(pendingDeleteFailure, null)
+        ) {
+            throw FileNotFoundException("Intentional owned-fixture delete failure")
+        }
         if (session.recursiveDelete && file.isDirectory) {
             deleteOwnedSubtree(session, file)
         } else {
@@ -178,10 +221,11 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
         val destination = session.checked(File(requireNotNull(file.parentFile), displayName))
         val pending = session.pendingRenameObservation.get()
         if (
-            pending != null && pending.documentId == documentId && pending.displayName == displayName &&
+            pending != null && pending.destinationId == session.documentId(destination) &&
+            (pending.sourceId == null || pending.sourceId == documentId) &&
             session.pendingRenameObservation.compareAndSet(pending, null)
         ) {
-            pending.observe()
+            pending.observe(file)
         }
         check(!destination.exists() && file.renameTo(destination))
         return session.documentId(destination)
@@ -215,7 +259,7 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
         check(Binder.getCallingUid() == Process.myUid()) { "Private fixture provider" }
     }
 
-    private fun MatrixCursor.include(id: String, file: File) {
+    private fun MatrixCursor.include(session: Session, id: String, file: File) {
         newRow().apply {
             for (column in columnNames) {
                 add(
@@ -228,7 +272,8 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
                             file.extension.equals("jpg", true) -> "image/jpeg"
                             else -> "application/octet-stream"
                         }
-                        DocumentsContract.Document.COLUMN_SIZE -> file.length()
+                        DocumentsContract.Document.COLUMN_SIZE ->
+                            if (session.unknownSizeDocumentId.get() == id) null else file.length()
                         DocumentsContract.Document.COLUMN_LAST_MODIFIED -> file.lastModified()
                         DocumentsContract.Document.COLUMN_FLAGS -> if (file.isDirectory) {
                             DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
@@ -285,20 +330,22 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
         }
     }
 
-    /** One exact owned-document rename observation; the callback never waits or changes the file. */
+    /** One rename to an exact owned destination, optionally restricted to a known source. */
     class RenameObservation internal constructor(
-        val documentId: String,
-        val displayName: String,
-        callback: () -> Unit,
+        val sourceId: String?,
+        val destinationId: String,
+        callback: (File) -> Unit,
     ) {
-        private val callback = AtomicReference<(() -> Unit)?>(callback)
+        private val callback = AtomicReference<((File) -> Unit)?>(callback)
 
-        internal fun observe() = checkNotNull(callback.getAndSet(null)).invoke()
+        internal fun observe(source: File) = checkNotNull(callback.getAndSet(null)).invoke(source)
 
         internal fun discard() {
             callback.set(null)
         }
     }
+
+    enum class ReadFaultMode { OPEN, SHORT_STREAM, STREAM_ERROR }
 
     class Session @JvmOverloads internal constructor(
         val directory: File,
@@ -309,23 +356,83 @@ class SafAliasDocumentsProvider : DocumentsProvider() {
         val page = checked(File(chapter, "target.png"))
         val failNextPageWrite = AtomicBoolean(false)
         val failNextWriteDocumentId = AtomicReference<String?>(null)
+        val failNextDeleteDocumentId = AtomicReference<String?>(null)
+        val unknownSizeDocumentId = AtomicReference<String?>(null)
+        class ReadFault(val documentId: String, val mode: ReadFaultMode, internal var remaining: Int)
+
+        val nextReadFault = AtomicReference<ReadFault?>(null)
+        val shortReadBytes = AtomicInteger()
+        val readFaultHits = AtomicInteger()
+        val readOpenFailures = AtomicInteger()
         val pendingWriteGate = AtomicReference<WriteGate?>(null)
         internal val pendingRenameObservation = AtomicReference<RenameObservation?>(null)
+        private val pendingEmptyChildQuery = AtomicReference<Pair<String, () -> Unit>?>(null)
         val writeModes = CopyOnWriteArrayList<Pair<String, String>>()
         val createRequests = CopyOnWriteArrayList<Pair<String, String>>()
         val reads = CopyOnWriteArrayList<String>()
+        val readOpens = CopyOnWriteArrayList<String>()
         val childQueries = AtomicInteger()
+        val omitChildMimeType = AtomicBoolean(false)
         val sourceImageOpens = AtomicInteger()
         val captureHistoryOpens = AtomicInteger()
 
         fun documentId(file: File): String = "$id|${checked(file).relativeTo(directory).invariantSeparatorsPath}"
 
+        fun hideDocumentSize(file: File): AutoCloseable {
+            require(checked(file) != directory && file.isFile)
+            val id = documentId(file)
+            check(unknownSizeDocumentId.compareAndSet(null, id))
+            return AutoCloseable { unknownSizeDocumentId.compareAndSet(id, null) }
+        }
+
+        @JvmOverloads
+        fun failNextRead(file: File, mode: ReadFaultMode, count: Int = 1): AutoCloseable {
+            require(checked(file) != directory && file.isFile && count >= 1)
+            val fault = ReadFault(documentId(file), mode, count)
+            check(nextReadFault.compareAndSet(null, fault))
+            return AutoCloseable { nextReadFault.compareAndSet(fault, null) }
+        }
+
+        @Synchronized
+        internal fun consumeReadFault(documentId: String): ReadFault? {
+            val pending = nextReadFault.get() ?: return null
+            if (pending.documentId != documentId) return null
+            if (--pending.remaining == 0) nextReadFault.compareAndSet(pending, null)
+            return pending
+        }
+
+        fun failNextEmptyChildQuery(parent: File, beforeFailure: () -> Unit): AutoCloseable {
+            require(checked(parent) != directory && parent.isDirectory)
+            val fault = documentId(parent) to beforeFailure
+            check(pendingEmptyChildQuery.compareAndSet(null, fault))
+            return AutoCloseable { pendingEmptyChildQuery.compareAndSet(fault, null) }
+        }
+
+        internal fun onEmptyChildQuery(parentId: String) {
+            val fault = pendingEmptyChildQuery.get() ?: return
+            if (fault.first == parentId && pendingEmptyChildQuery.compareAndSet(fault, null)) {
+                fault.second()
+                throw FileNotFoundException("Intentional owned-directory query failure")
+            }
+        }
+
         fun observeNextRename(file: File, displayName: String, callback: () -> Unit): RenameObservation {
             require(checked(file) != directory)
             requireName(displayName)
-            return RenameObservation(documentId(file), displayName, callback).also {
-                check(pendingRenameObservation.compareAndSet(null, it)) { "An owned rename observation is pending" }
+            val destinationId = documentId(File(file.parentFile, displayName))
+            return observeRename(RenameObservation(documentId(file), destinationId) { callback() })
+        }
+
+        fun observeNextRenameTo(destination: File, callback: (File) -> Unit): RenameObservation {
+            require(checked(destination) != directory)
+            return observeRename(RenameObservation(null, documentId(destination), callback))
+        }
+
+        private fun observeRename(observation: RenameObservation): RenameObservation {
+            check(pendingRenameObservation.compareAndSet(null, observation)) {
+                "An owned rename observation is pending"
             }
+            return observation
         }
 
         /** Call only after the fixture's own downloader jobs have settled. */

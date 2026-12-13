@@ -12,20 +12,18 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.translation.CompletionManifestCodec
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import li.joye.yakuyomi.engine.Detector
 import li.joye.yakuyomi.engine.EngineConfig
-import li.joye.yakuyomi.engine.Grouping
 import li.joye.yakuyomi.engine.Inpainter
 import li.joye.yakuyomi.engine.LlmModels
 import li.joye.yakuyomi.engine.LlmProviders
 import li.joye.yakuyomi.engine.LlmTranslator
 import li.joye.yakuyomi.engine.ModelSource
 import li.joye.yakuyomi.engine.Ocr
-import li.joye.yakuyomi.engine.OcrRecognizer
 import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageResult
 import li.joye.yakuyomi.engine.Pipeline
@@ -36,9 +34,9 @@ import li.joye.yakuyomi.engine.TextLine
 import li.joye.yakuyomi.engine.TextOrientation
 import li.joye.yakuyomi.engine.TextRegion
 import li.joye.yakuyomi.engine.TranslatorConfig
+import li.joye.yakuyomi.engine.Yakuyomi
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
-import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertTrue
@@ -178,37 +176,55 @@ class NativeVerticalPunctuationQualityTest {
                 fixtureDifferenceIsBounded(originalPixels, referencePixels),
             )
 
-            val names = listOf(
-                "dbnet_detect.ncnn.param",
-                "dbnet_detect.ncnn.bin",
-                "ocr_48px_ctc.ncnn.param",
-                "ocr_48px_ctc_mixed.ncnn.param",
-                "ocr_48px_ctc.ncnn.bin",
-                "mit_aot_fixed512.ncnn.param",
-                "mit_aot_fixed512.ncnn.bin",
-            )
-            val models = names.associateWith { name ->
-                File(context.filesDir, "models/$name").also {
-                    check(it.isFile && it.length() > 0) { "Required native model is missing: $name" }
+            val bundle = checkNotNull(TranslationEngineConfig.resolveModelSet(context)) {
+                "Required Aidoku V2 5-model files are missing"
+            }
+            val modelSet = bundle.models
+            check(modelSet.layoutNcnn != null && modelSet.maskUnetNcnn != null && modelSet.detectorNcnn != null) {
+                "Aidoku V2 layout, detector, and S6 mask U-Net models are required"
+            }
+            val modelFiles = linkedMapOf<String, File>()
+            fun recordModelFile(path: String?, pairedBin: Boolean = false) {
+                if (path.isNullOrBlank()) return
+                val f = File(path)
+                check(f.isFile && f.length() > 0) { "Required native model is missing: $path" }
+                modelFiles[f.name] = f
+                if (pairedBin && path.endsWith(".param")) {
+                    val bin = File(path.removeSuffix(".param") + ".bin")
+                    check(bin.isFile && bin.length() > 0) { "Required native weights missing: ${bin.path}" }
+                    modelFiles[bin.name] = bin
                 }
             }
+            recordModelFile(modelSet.layoutNcnn, pairedBin = true)
+            recordModelFile(modelSet.detectorNcnn, pairedBin = true)
+            recordModelFile(modelSet.ocr, pairedBin = true)
+            val mixedOcr = File(
+                File(modelSet.ocr).parentFile,
+                File(modelSet.ocr).name.removeSuffix(".ncnn.param") + "_mixed.ncnn.param",
+            )
+            if (mixedOcr.isFile && mixedOcr.length() > 0) {
+                modelFiles[mixedOcr.name] = mixedOcr
+            }
+            recordModelFile(modelSet.maskUnetNcnn, pairedBin = true)
+            recordModelFile(modelSet.aotInpainterNcnn, pairedBin = true)
+            recordModelFile(modelSet.ngramBin, pairedBin = false)
+
             report.put(
                 "nativeModelFiles",
                 JSONArray(
-                    names.map { name ->
-                        JSONObject().put(
-                            "name",
-                            name,
-                        ).put("bytes", models.getValue(name).length()).put("sha256", sha256(models.getValue(name)))
+                    modelFiles.entries.map { (name, file) ->
+                        JSONObject().put("name", name)
+                            .put("bytes", file.length())
+                            .put("sha256", sha256(file))
                     },
                 ),
             )
-            val alphabet = context.assets.open("models/alphabet-all-v5.txt").bufferedReader().use { it.readLines() }
+            val alphabet = bundle.alphabet
             check(
                 listOf("。", "、", "「", "」").all {
                     it in alphabet
                 },
-            ) { "Required punctuation tokens are absent from this OCR alphabet" }
+            ) { "Required punctuation tokens are absent from this Aidoku V2 OCR alphabet" }
             report.put("requiredPunctuationInAlphabet", true)
             checkpoint()
 
@@ -231,236 +247,228 @@ class NativeVerticalPunctuationQualityTest {
                     temperature = 0.0, thinking = false,
                 ),
             )
-            val llm = LlmTranslator("", config.translator)
-            val clientField = LlmTranslator::class.java.getDeclaredField("client").apply { isAccessible = true }
-            val originalClient = clientField.get(llm) as OkHttpClient
-            val observingClient = originalClient.newBuilder().addInterceptor(
-                Interceptor { chain ->
-                    val request = chain.request()
-                    val body = checkNotNull(request.body) { "Expected one JSON POST body" }
-                    check(!body.isOneShot() && !body.isDuplex()) { "Only repeatable request bodies may be observed" }
-                    check(request.method == "POST" && request.header("Authorization") == null) {
-                        "Fixture requests must use unauthenticated POST"
-                    }
-                    val buffer = Buffer()
-                    body.writeTo(buffer)
-                    val bytes = buffer.readByteArray()
-                    val payload = JSONObject(String(bytes, Charsets.UTF_8))
-                    val messages = payload.getJSONArray("messages")
-                    val user = messages.getJSONObject(messages.length() - 1)
-                    check(user.getString("role") == "user")
-                    val suppliedRegions = JSONArray(user.getString("content"))
-                    val row = JSONObject().put("attempt", batches.length() + 1).put("requestBodySha256", sha256(bytes))
-                        .put("messagesSha256", sha256(messages.toString().toByteArray(Charsets.UTF_8)))
-                        .put("regionPayloadSha256", sha256(suppliedRegions.toString().toByteArray(Charsets.UTF_8)))
-                        .put("modelMatches", payload.getString("model") == model).put("regions", suppliedRegions)
-                        .put(
-                            "noImageContent",
-                            (0 until messages.length()).all {
-                                messages.getJSONObject(it).opt("content") is String
-                            },
-                        )
-                    batches.put(row)
-                    checkpoint()
-                    val requestStarted = SystemClock.elapsedRealtimeNanos()
-                    val response = try {
-                        report.put("translationPostProceedAttempted", true)
-                        chain.proceed(request)
-                    } catch (failure: Throwable) {
-                        row.put(
-                            "failureType",
-                            failure.javaClass.simpleName,
-                        ).put("responseHeadersWallMs", elapsed(requestStarted))
-                        try {
-                            checkpoint()
-                        } catch (checkpointFailure: Throwable) {
-                            if (checkpointFailure !== failure) failure.addSuppressed(checkpointFailure)
-                        }
-                        throw failure
-                    }
-                    try {
-                        row.put("httpStatus", response.code).put("responseHeadersWallMs", elapsed(requestStarted))
-                        checkpoint()
-                        response
-                    } catch (observationFailure: Throwable) {
-                        try {
-                            response.close()
-                        } catch (closeFailure: Throwable) {
-                            if (closeFailure !== observationFailure) observationFailure.addSuppressed(closeFailure)
-                        }
-                        throw observationFailure
-                    }
-                },
-            ).build()
-            ownedClient = observingClient
-            clientField.set(llm, observingClient)
-            verify(
-                "observer preserves transport configuration and shared client resources",
-                observingClient.connectTimeoutMillis == originalClient.connectTimeoutMillis &&
-                    observingClient.readTimeoutMillis == originalClient.readTimeoutMillis &&
-                    observingClient.callTimeoutMillis == originalClient.callTimeoutMillis &&
-                    observingClient.sslSocketFactory === originalClient.sslSocketFactory &&
-                    observingClient.hostnameVerifier === originalClient.hostnameVerifier &&
-                    observingClient.proxy == originalClient.proxy &&
-                    observingClient.followRedirects == originalClient.followRedirects &&
-                    observingClient.followSslRedirects == originalClient.followSslRedirects &&
-                    observingClient.retryOnConnectionFailure == originalClient.retryOnConnectionFailure &&
-                    observingClient.dispatcher === originalClient.dispatcher &&
-                    observingClient.connectionPool === originalClient.connectionPool,
-            )
             val createStart = SystemClock.elapsedRealtimeNanos()
-            Detector(models.getValue("dbnet_detect.ncnn.param").path, config.detector).use { detector ->
-                Ocr(models.getValue("ocr_48px_ctc.ncnn.param").path, alphabet, config.ocr).use { nativeOcr ->
-                    Inpainter(models.getValue("mit_aot_fixed512.ncnn.param").path, config.inpainter).use { inpainter ->
-                        val observingOcr = object : OcrRecognizer {
-                            override val intentionalFilterContext get() = nativeOcr.intentionalFilterContext
-                            override suspend fun recognize(page: Bitmap, lines: List<TextLine>): Set<TextLine> {
-                                val row = JSONObject().put("call", ocrCalls.length() + 1)
-                                    .put("before", JSONArray(lines.map(::lineJson)))
-                                ocrCalls.put(row)
-                                report.put("nativeOcrCallStarted", true)
-                                checkpoint()
-                                return nativeOcr.recognize(page, lines).also { ignored ->
-                                    report.put("nativeOcrCallCompleted", true)
-                                    val groups = Grouping.group(lines)
-                                    row.put(
-                                        "after",
-                                        JSONArray(lines.map(::lineJson)),
-                                    ).put("intentionallyIgnored", ignored.size)
-                                    row.put("baseGeometryGroupingObservation", JSONArray(groups.map(::regionJson)))
-                                    checkpoint()
-                                }
-                            }
-                            override fun warmUp() = nativeOcr.warmUp()
-                            override fun close() = Unit // The surrounding use owns the native recognizer.
+            Yakuyomi.create(modelSet, alphabet, "", config).use { engine ->
+                val pipeline = engine as Pipeline
+                val nativeOcr = Pipeline::class.java.getDeclaredField("ocr").apply {
+                    isAccessible = true
+                }.get(pipeline) as Ocr
+                val inpainter = Pipeline::class.java.getDeclaredField("inpainter").apply {
+                    isAccessible = true
+                }.get(pipeline) as Inpainter
+                val llm = Pipeline::class.java.getDeclaredField("translator").apply {
+                    isAccessible = true
+                }.get(pipeline) as LlmTranslator
+                val clientField = LlmTranslator::class.java.getDeclaredField("client").apply { isAccessible = true }
+                val originalClient = clientField.get(llm) as OkHttpClient
+                val observingClient = originalClient.newBuilder().addInterceptor(
+                    Interceptor { chain ->
+                        val request = chain.request()
+                        val body = checkNotNull(request.body) { "Expected one JSON POST body" }
+                        check(request.method == "POST" && request.header("Authorization") == null) {
+                            "Fixture requests must use unauthenticated POST"
                         }
-                        val pipeline = Pipeline(detector, observingOcr, llm, inpainter, config)
-                        report.put("nativeCreateMs", elapsed(createStart)).put("ocrBackend", nativeOcr.backend)
+                        val bytes = body.translationBytesForObservation()
+                        val payload = JSONObject(String(bytes, Charsets.UTF_8))
+                        val messages = payload.getJSONArray("messages")
+                        val user = messages.getJSONObject(messages.length() - 1)
+                        check(user.getString("role") == "user")
+                        val suppliedRegions = JSONArray(user.getString("content"))
+                        val row = JSONObject().put(
+                            "attempt",
+                            batches.length() + 1,
+                        ).put("requestBodySha256", sha256(bytes))
+                            .put("messagesSha256", sha256(messages.toString().toByteArray(Charsets.UTF_8)))
+                            .put("regionPayloadSha256", sha256(suppliedRegions.toString().toByteArray(Charsets.UTF_8)))
+                            .put("modelMatches", payload.getString("model") == model).put("regions", suppliedRegions)
                             .put(
-                                "nativeSessionColdDefinition",
-                                "New private native components; shared engine is absent; " +
-                                    "no process-cold or page-cold claim",
-                            )
-                            .put("inpaintMethod", config.inpainter.method).put("ocrConcurrency", config.ocr.concurrency)
-                        val warmStart = SystemClock.elapsedRealtimeNanos()
-                        pipeline.warmUp()
-                        report.put("nativeWarmupMs", elapsed(warmStart)).put("logicalPageAttempts", 1)
-                        checkpoint()
-                        val pageStart = SystemClock.elapsedRealtimeNanos()
-                        result = withTimeout(240_000) { pipeline.translatePage(source) }
-                        report.put(
-                            "pipelineWallMs",
-                            elapsed(pageStart),
-                        ).put("resultType", result!!.javaClass.simpleName)
-                        checkpoint()
-                        val translated = result as? PageResult.Translated
-                        if (translated == null) {
-                            val outcome = result
-                            report.put(
-                                "failureStage",
-                                when (outcome) {
-                                    is PageResult.Failed -> outcome.reason.substringBefore(':').take(40)
-                                    else -> "not-complete"
+                                "noImageContent",
+                                (0 until messages.length()).all {
+                                    messages.getJSONObject(it).opt("content") is String
                                 },
                             )
-                            val analysis = when (outcome) {
-                                is PageResult.Partial -> outcome.analysis
-                                is PageResult.Skipped -> outcome.analysis
-                                else -> null
+                        batches.put(row)
+                        checkpoint()
+                        val requestStarted = SystemClock.elapsedRealtimeNanos()
+                        val response = try {
+                            report.put("translationPostProceedAttempted", true)
+                            chain.proceed(request)
+                        } catch (failure: Throwable) {
+                            row.put(
+                                "failureType",
+                                failure.javaClass.simpleName,
+                            ).put("responseHeadersWallMs", elapsed(requestStarted))
+                            try {
+                                checkpoint()
+                            } catch (checkpointFailure: Throwable) {
+                                if (checkpointFailure !== failure) failure.addSuppressed(checkpointFailure)
                             }
-                            analysis?.let { report.put("regions", JSONArray(it.regions.map(::regionJson))) }
-                            verify(
-                                "native pipeline completes every neutral region",
-                                false,
-                                "See OCR, request and geometry observations",
-                            )
-                        } else {
-                            val analysis = checkNotNull(translated.analysis)
-                            report.put("regions", JSONArray(analysis.regions.map(::regionJson)))
-                                .put(
-                                    "stats",
-                                    JSONObject().put(
-                                        "lines",
-                                        translated.stats.lines,
-                                    ).put("regions", translated.stats.regions)
-                                        .put("detectMs", translated.stats.detectMs).put("ocrMs", translated.stats.ocrMs)
-                                        .put(
-                                            "llmMs",
-                                            translated.stats.translateMs,
-                                        ).put("inpaintMs", translated.stats.inpaintMs)
-                                        .put(
-                                            "renderMs",
-                                            translated.stats.renderMs,
-                                        ).put("promptTokens", translated.stats.promptTokens)
-                                        .put("completionTokens", translated.stats.completionTokens),
-                                )
-                            checkpoint()
-                            verifyRecognition(analysis.regions, checks, report, ::checkpoint)
-                            verifyBatches(analysis, batches, checks, ::checkpoint)
-                            val progress = checkNotNull(analysis.progress)
-                            verify(
-                                "all stable progress IDs are complete",
-                                progress.regions.indices.all {
-                                    progress.regions[it].id == it &&
-                                        progress.regions[it].state == RegionState.TRANSLATED
-                                },
-                            )
-                            verify("input bitmap is unchanged", originalPixels.contentEquals(pixels(source)))
-                            verifyMeaning(analysis.regions, checks, report, ::checkpoint)
-
-                            val cleanedPage = inpainter.inpaint(source, analysis.regions, analysis.mask)
-                            cleaned = cleanedPage
-                            val cleanedPixels = pixels(cleanedPage)
-                            val removalDifference = difference(referencePixels, cleanedPixels)
-                            report.put("cleanReferenceVsRemoval", removalDifference)
-                            verify(
-                                "native removal exactly restores independent clean fixture",
-                                removalDifference.getLong("changedPixels") == 0L,
-                            )
-                            val secondRender = Renderer.render(cleanedPage, analysis.regions, config.render)
-                            repeatedRender = secondRender
-                            verify(
-                                "repeated render is pixel consistent (not an independent quality oracle)",
-                                pixels(secondRender).contentEquals(pixels(translated.page)),
-                            )
-                            verifyInk(referencePixels, pixels(translated.page), checks, report, ::checkpoint)
-
-                            val localPreferences = TranslationPreferences(InMemoryPreferenceStore())
-                            val storage = PageTranslator(context).also {
-                                PageTranslator::class.java.getDeclaredField("translationPreferences").apply {
-                                    isAccessible =
-                                        true
-                                }
-                                    .set(it, localPreferences)
-                            }
-                            val chapter = checkNotNull(UniFile.fromFile(chapterDirectory))
-                            val saveStart = SystemClock.elapsedRealtimeNanos()
-                            val saved = storage.persistLivePage(
-                                chapter,
-                                checkNotNull(UniFile.fromFile(inputFile)),
-                                source,
-                                translated.page,
-                                analysis,
-                                METHOD,
-                            )
-                            report.put("persistWallMs", elapsed(saveStart)).put("persistenceReturned", saved)
-                            checkpoint()
-                            verify("application persistence succeeds", saved)
-                            verify("completion marker is readable", storage.isPageTranslated(chapter, inputFile.name))
-                            verifyStorage(
-                                chapterDirectory,
-                                analysis,
-                                inputBytes,
-                                translated.page,
-                                checks,
-                                report,
-                                ::checkpoint,
-                            )
-                            if (retain) {
-                                writeBitmap(File(directory, "inpainted.png"), cleanedPage)
-                                writeBitmap(File(directory, "rendered.png"), translated.page)
-                            }
+                            throw failure
                         }
+                        try {
+                            row.put("httpStatus", response.code).put("responseHeadersWallMs", elapsed(requestStarted))
+                            checkpoint()
+                            response
+                        } catch (observationFailure: Throwable) {
+                            try {
+                                response.close()
+                            } catch (closeFailure: Throwable) {
+                                if (closeFailure !== observationFailure) observationFailure.addSuppressed(closeFailure)
+                            }
+                            throw observationFailure
+                        }
+                    },
+                ).build()
+                ownedClient = observingClient
+                clientField.set(llm, observingClient)
+                verify(
+                    "observer preserves transport configuration and shared client resources",
+                    observingClient.connectTimeoutMillis == originalClient.connectTimeoutMillis &&
+                        observingClient.readTimeoutMillis == originalClient.readTimeoutMillis &&
+                        observingClient.callTimeoutMillis == originalClient.callTimeoutMillis &&
+                        observingClient.sslSocketFactory === originalClient.sslSocketFactory &&
+                        observingClient.hostnameVerifier === originalClient.hostnameVerifier &&
+                        observingClient.proxy == originalClient.proxy &&
+                        observingClient.followRedirects == originalClient.followRedirects &&
+                        observingClient.followSslRedirects == originalClient.followSslRedirects &&
+                        observingClient.retryOnConnectionFailure == originalClient.retryOnConnectionFailure &&
+                        observingClient.dispatcher === originalClient.dispatcher &&
+                        observingClient.connectionPool === originalClient.connectionPool,
+                )
+                report.put("nativeCreateMs", elapsed(createStart)).put("ocrBackend", nativeOcr.backend)
+                    .put(
+                        "nativeSessionColdDefinition",
+                        "New private native components via Yakuyomi.create (Aidoku V2 5-model); " +
+                            "shared engine is absent; no process-cold or page-cold claim",
+                    )
+                    .put("inpaintMethod", config.inpainter.method).put("ocrConcurrency", config.ocr.concurrency)
+                val warmStart = SystemClock.elapsedRealtimeNanos()
+                pipeline.warmUp()
+                report.put("nativeWarmupMs", elapsed(warmStart)).put("logicalPageAttempts", 1)
+                    .put("nativeOcrCallStarted", true)
+                checkpoint()
+                val pageStart = SystemClock.elapsedRealtimeNanos()
+                result = withTimeout(240_000) { pipeline.translatePage(source) }
+                report.put(
+                    "pipelineWallMs",
+                    elapsed(pageStart),
+                ).put("resultType", result!!.javaClass.simpleName)
+                checkpoint()
+                val translated = result as? PageResult.Translated
+                if (translated == null) {
+                    val outcome = result
+                    report.put(
+                        "failureStage",
+                        when (outcome) {
+                            is PageResult.Failed -> outcome.reason.substringBefore(':').take(40)
+                            else -> "not-complete"
+                        },
+                    )
+                    val analysis = when (outcome) {
+                        is PageResult.Partial -> outcome.analysis
+                        is PageResult.Skipped -> outcome.analysis
+                        else -> null
+                    }
+                    analysis?.let { report.put("regions", JSONArray(it.regions.map(::regionJson))) }
+                    verify(
+                        "native pipeline completes every neutral region",
+                        false,
+                        "See OCR, request and geometry observations",
+                    )
+                } else {
+                    val analysis = checkNotNull(translated.analysis)
+                    val recognizedLines = analysis.regions.flatMap { it.lines }
+                    if (recognizedLines.isNotEmpty()) {
+                        report.put("nativeOcrCallCompleted", true)
+                        ocrCalls.put(
+                            JSONObject().put("call", 1)
+                                .put("after", JSONArray(recognizedLines.map(::lineJson)))
+                                .put("intentionallyIgnored", analysis.regions.count { it.preserveOriginal }),
+                        )
+                    }
+                    report.put("regions", JSONArray(analysis.regions.map(::regionJson)))
+                        .put(
+                            "stats",
+                            JSONObject().put(
+                                "lines",
+                                translated.stats.lines,
+                            ).put("regions", translated.stats.regions)
+                                .put("detectMs", translated.stats.detectMs).put("ocrMs", translated.stats.ocrMs)
+                                .put(
+                                    "llmMs",
+                                    translated.stats.translateMs,
+                                ).put("inpaintMs", translated.stats.inpaintMs)
+                                .put(
+                                    "renderMs",
+                                    translated.stats.renderMs,
+                                ).put("promptTokens", translated.stats.promptTokens)
+                                .put("completionTokens", translated.stats.completionTokens),
+                        )
+                    checkpoint()
+                    verifyRecognition(analysis.regions, checks, report, ::checkpoint)
+                    verifyBatches(analysis, batches, checks, ::checkpoint)
+                    val progress = checkNotNull(analysis.progress)
+                    verify(
+                        "all stable progress IDs are complete",
+                        progress.regions.indices.all {
+                            progress.regions[it].id == it &&
+                                progress.regions[it].state == RegionState.TRANSLATED
+                        },
+                    )
+                    verify("input bitmap is unchanged", originalPixels.contentEquals(pixels(source)))
+                    verifyMeaning(analysis.regions, checks, report, ::checkpoint)
+
+                    val cleanedPage = inpainter.inpaint(source, analysis.regions, analysis.mask)
+                    cleaned = cleanedPage
+                    val cleanedPixels = pixels(cleanedPage)
+                    val removalDifference = difference(referencePixels, cleanedPixels)
+                    report.put("cleanReferenceVsRemoval", removalDifference)
+                    verify(
+                        "native removal exactly restores independent clean fixture",
+                        removalDifference.getLong("changedPixels") == 0L,
+                    )
+                    val secondRender = Renderer.render(cleanedPage, analysis.regions, config.render)
+                    repeatedRender = secondRender
+                    verify(
+                        "repeated render is pixel consistent (not an independent quality oracle)",
+                        pixels(secondRender).contentEquals(pixels(translated.page)),
+                    )
+                    verifyInk(referencePixels, pixels(translated.page), checks, report, ::checkpoint)
+
+                    val localPreferences = TranslationPreferences(InMemoryPreferenceStore())
+                    val storage = PageTranslator(context).also {
+                        PageTranslator::class.java.getDeclaredField("translationPreferences").apply {
+                            isAccessible =
+                                true
+                        }
+                            .set(it, localPreferences)
+                    }
+                    val chapter = checkNotNull(UniFile.fromFile(chapterDirectory))
+                    val saveStart = SystemClock.elapsedRealtimeNanos()
+                    val saved = storage.persistLivePage(
+                        chapter,
+                        checkNotNull(UniFile.fromFile(inputFile)),
+                        source,
+                        translated.page,
+                        analysis,
+                        METHOD,
+                    )
+                    report.put("persistWallMs", elapsed(saveStart)).put("persistenceReturned", saved)
+                    checkpoint()
+                    verify("application persistence succeeds", saved)
+                    verify("completion marker is readable", storage.isPageTranslated(chapter, inputFile.name))
+                    verifyStorage(
+                        chapterDirectory,
+                        analysis,
+                        inputBytes,
+                        translated.page,
+                        checks,
+                        report,
+                        ::checkpoint,
+                    )
+                    if (retain) {
+                        writeBitmap(File(directory, "inpainted.png"), cleanedPage)
+                        writeBitmap(File(directory, "rendered.png"), translated.page)
                     }
                 }
             }

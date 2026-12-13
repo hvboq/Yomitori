@@ -28,12 +28,15 @@ import eu.kanade.tachiyomi.data.translation.TranslationStatsStore
 import eu.kanade.tachiyomi.data.translation.TranslationStore
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -142,9 +145,12 @@ class PublicCbzPauseResumeTest {
             assertTrue(manager.queueState.value.isEmpty())
             check(root.parentFile == context.filesDir.canonicalFile && root.mkdir())
             rootCreated = true
-            // Disable automatic loading before opening the master gate. Never edit endpoint/key.
+            // The scripted engine needs a valid provider configuration even on a fresh audit install.
             settings.set(preferences.liveTranslate, false)
             settings.set(preferences.translationEnabled, false)
+            settings.set(preferences.provider, "custom")
+            settings.set(preferences.apiBase, "http://127.0.0.1:1/v1/")
+            settings.set(preferences.model, "scripted-cbz")
             settings.set(preferences.nightReadEnabled, false)
             settings.set(preferences.keepMaterials, false)
             settings.set(preferences.inpaintMethod, METHOD)
@@ -190,8 +196,24 @@ class PublicCbzPauseResumeTest {
             statsField.set(queueTranslator, TranslationStatsStore(privateStatsContext))
             val existingStaging = context.cacheDir.listFiles().orEmpty()
                 .filter { it.isDirectory && it.name.startsWith("yakutr_") }.map { it.canonicalFile }.toSet()
-            withInjectedEngine(manager, service, preferences, firstEngine) {
+            withTimeout(15_000) {
+                // Pause on the publishing thread before the worker starts copying the CBZ.
+                launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    manager.queueState.first { entries ->
+                        entries.any { it.chapter.id == chapter.id && it.status == TranslationItem.Status.TRANSLATING }
+                    }
+                    manager.pauseChapter(chapter.id, TranslationItem.Kind.TRANSLATE)
+                }
                 manager.translate(manga, listOf(chapter), method = METHOD)
+            }
+            joinDrain(manager)
+            val stagedPause = manager.queueState.value.single()
+            assertTrue(stagedPause.paused)
+            assertEquals(TranslationItem.Status.QUEUE, stagedPause.status)
+            assertEquals(null, stagedPause.failureCode)
+            assertArrayEquals(originalArchive, archive.readBytes())
+            withInjectedEngine(manager, service, preferences, firstEngine) {
+                manager.resumeChapter(chapter.id, TranslationItem.Kind.TRANSLATE)
             }
             withTimeout(10_000) { firstEngine.secondEntered.await() }
             awaitCondition("first page durably processed before pause") {

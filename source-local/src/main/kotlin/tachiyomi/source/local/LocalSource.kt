@@ -1,6 +1,7 @@
 package tachiyomi.source.local
 
 import android.content.Context
+import android.provider.DocumentsContract
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.UnmeteredSource
@@ -11,12 +12,17 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.supervisorScope
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import logcat.LogPriority
+import mihon.core.archive.ArchiveReader
 import mihon.core.archive.archiveReader
 import mihon.core.archive.epubReader
 import nl.adaptivity.xmlutil.core.AndroidXmlReader
@@ -29,6 +35,7 @@ import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.core.metadata.comicinfo.COMIC_INFO_FILE
 import tachiyomi.core.metadata.comicinfo.ComicInfo
+import tachiyomi.core.metadata.comicinfo.ComicInfoPublishingStatus
 import tachiyomi.core.metadata.comicinfo.copyFromComicInfo
 import tachiyomi.core.metadata.comicinfo.getComicInfo
 import tachiyomi.core.metadata.tachiyomi.MangaDetails
@@ -40,9 +47,15 @@ import tachiyomi.source.local.image.LocalCoverManager
 import tachiyomi.source.local.io.Archive
 import tachiyomi.source.local.io.Format
 import tachiyomi.source.local.io.LocalSourceFileSystem
+import tachiyomi.source.local.io.LocalSourcePath
 import tachiyomi.source.local.metadata.fillMetadata
-import uy.kohesive.injekt.injectLazy
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.nio.charset.CharacterCodingException
 import java.nio.charset.StandardCharsets
 import kotlin.time.Duration.Companion.days
 import tachiyomi.domain.source.model.Source as DomainSource
@@ -51,10 +64,24 @@ class LocalSource(
     private val context: Context,
     private val fileSystem: LocalSourceFileSystem,
     private val coverManager: LocalCoverManager,
+    private val maxMetadataBytes: Int = MAX_METADATA_BYTES,
+    private val jsonProvider: () -> Json = { Injekt.get() },
+    private val xmlProvider: () -> XML = { Injekt.get() },
+    private val comicInfoParser: (ByteArray) -> ComicInfo = { bytes ->
+        parseComicInfoXml(bytes, xmlProvider())
+    },
+    private val archiveComicInfoReader: (UniFile, (InputStream) -> Unit) -> Boolean = { chapter, block ->
+        chapter.archiveReader(context).use { reader ->
+            reader.getInputStream(COMIC_INFO_FILE)?.use { stream ->
+                block(stream)
+                true
+            } ?: false
+        }
+    },
 ) : Source, UnmeteredSource {
 
-    private val json: Json by injectLazy()
-    private val xml: XML by injectLazy()
+    private val json: Json by lazy { jsonProvider() }
+    private val xml: XML by lazy { xmlProvider() }
 
     @Suppress("PrivatePropertyName")
     private val PopularFilters = FilterList(OrderBy.Popular(context))
@@ -86,7 +113,7 @@ class LocalSource(
 
         var mangaDirs = fileSystem.getFilesInBaseDirectory()
             // Filter out files that are hidden and is not a folder
-            .filter { it.isDirectory && !it.name.orEmpty().startsWith('.') }
+            .filter { it.isDirectory && LocalSourcePath.isValidSegment(it.name.orEmpty()) }
             .distinctBy { it.name }
             .filter {
                 if (lastModifiedLimit == 0L && query.isBlank()) {
@@ -144,73 +171,58 @@ class LocalSource(
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = supervisorScope {
-        val asyncManga = if (fetchDetails) async { getMangaDetails(manga) } else null
-        val asyncChapters = if (fetchChapters) async { getChapterList(manga) } else null
-        SMangaUpdate(asyncManga?.await() ?: manga, asyncChapters?.await() ?: chapters)
+    ): SMangaUpdate {
+        // A combined refresh can reuse the chapter XML already inspected while finding the series details.
+        val inspected = if (fetchDetails && fetchChapters) mutableMapOf<String, ComicInfo?>() else null
+        val updatedManga = if (fetchDetails) getMangaDetails(manga, inspected) else manga
+        val updatedChapters = if (fetchChapters) getChapterList(updatedManga, inspected.orEmpty()) else chapters
+        return SMangaUpdate(updatedManga, updatedChapters)
     }
 
     // Manga details related
-    private suspend fun getMangaDetails(manga: SManga): SManga = withIOContext {
+    private suspend fun getMangaDetails(
+        manga: SManga,
+        inspected: MutableMap<String, ComicInfo?>?,
+    ): SManga = withIOContext {
         coverManager.find(manga.url)?.let {
             manga.thumbnail_url = it.uri.toString()
         }
 
         // Augment manga details based on metadata files
         try {
-            val mangaDir = fileSystem.getMangaDirectory(manga.url) ?: error("${manga.url} is not a valid directory")
-            val mangaDirFiles = mangaDir.listFiles().orEmpty()
+            if (fileSystem.getMangaDirectory(manga.url) == null) {
+                error("${manga.url} is not a valid directory")
+            }
+            val mangaDirFiles = fileSystem.getFilesInMangaDirectory(manga.url)
 
             val comicInfoFile = mangaDirFiles
-                .firstOrNull { it.name == COMIC_INFO_FILE }
+                .firstOrNull { it.isFile && it.name == COMIC_INFO_FILE }
             val noXmlFile = mangaDirFiles
                 .firstOrNull { it.name == ".noxml" }
-            val legacyJsonDetailsFile = mangaDirFiles
-                .firstOrNull { it.extension == "json" }
 
-            when {
-                // Top level ComicInfo.xml
-                comicInfoFile != null -> {
-                    noXmlFile?.delete()
-                    setMangaDetailsFromComicInfoFile(comicInfoFile.openInputStream(), manga)
+            if (comicInfoFile != null) {
+                comicInfoFile.openInputStream().use { setMangaDetailsFromComicInfoFile(it, manga) }
+            } else {
+                if (migrateLegacyDetails(manga, mangaDirFiles)) return@withIOContext manga
+                // A previous miss says nothing about the current contents of an externally editable chapter.
+                val (folders, files) = mangaDirFiles.filter {
+                    LocalSourcePath.isValidSegment(it.name.orEmpty())
+                }.partition { it.isDirectory }
+                val archives = files.filter(Archive::isSupported)
+                val copied = copyComicInfoFileFromChapters(archives + folders, manga.url, inspected)
+                if (copied == null) {
+                    if (noXmlFile == null) createContainedFile(manga.url, ".noxml", allowDotFile = true)
+                    return@withIOContext manga
                 }
-
-                // Old custom JSON format
-                // TODO: remove support for this entirely after a while
-                legacyJsonDetailsFile != null -> {
-                    json.decodeFromStream<MangaDetails>(legacyJsonDetailsFile.openInputStream()).run {
-                        title?.let { manga.title = it }
-                        author?.let { manga.author = it }
-                        artist?.let { manga.artist = it }
-                        description?.let { manga.description = it }
-                        genre?.let { manga.genre = it.joinToString() }
-                        status?.let { manga.status = it }
-                    }
-                    // Replace with ComicInfo.xml file
-                    val comicInfo = manga.getComicInfo()
-                    mangaDir
-                        .createFile(COMIC_INFO_FILE)
-                        ?.openOutputStream()
-                        ?.use {
-                            val comicInfoString = xml.encodeToString(ComicInfo.serializer(), comicInfo)
-                            it.write(comicInfoString.toByteArray())
-                            legacyJsonDetailsFile.delete()
-                        }
-                }
-
-                // Copy ComicInfo.xml from chapter archive to top level if found
-                noXmlFile == null -> {
-                    val chapterArchives = mangaDirFiles.filter(Archive::isSupported)
-
-                    val copiedFile = copyComicInfoFileFromChapters(chapterArchives, mangaDir)
-                    if (copiedFile != null) {
-                        setMangaDetailsFromComicInfoFile(copiedFile.openInputStream(), manga)
-                    } else {
-                        // Avoid re-scanning
-                        mangaDir.createFile(".noxml")
-                    }
-                }
+                manga.copyFromComicInfo(copied)
             }
+            if (noXmlFile?.isFile == true && noXmlFile.openInputStream().use { it.read() == -1 }) {
+                noXmlFile.delete()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e) { "Error setting manga details from local metadata for ${manga.title}" }
         }
@@ -218,58 +230,199 @@ class LocalSource(
         return@withIOContext manga
     }
 
-    private fun <T> getComicInfoForChapter(chapter: UniFile, block: (InputStream) -> T): T? {
-        return if (chapter.isDirectory) {
-            chapter.findFile(COMIC_INFO_FILE)?.openInputStream()?.use(block)
-        } else {
-            chapter.archiveReader(context).use { reader ->
-                reader.getInputStream(COMIC_INFO_FILE)?.use(block)
+    private fun migrateLegacyDetails(manga: SManga, files: List<UniFile>): Boolean {
+        val candidates = files.filter {
+            it.isFile && it.extension == "json" && it.name != LEGACY_CAPTURE_URL_FILE
+        }.sortedBy { it.name != "details.json" }
+
+        for (file in candidates) {
+            val bytes = try {
+                file.openInputStream().use { readBoundedMetadataBytes(it, maxMetadataBytes) }
+            } catch (_: MetadataTooLargeException) {
+                continue
             }
+            val fields: JsonObject
+            val details = try {
+                fields = json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
+                    ?: continue
+                if (fields.none { (key, value) -> key in legacyDetailKeys && value != JsonNull }) continue
+                // Other tools also store JSON here. A shared key such as "title" is ambiguous outside details.json.
+                if (file.name != "details.json" && fields.keys.any { it !in legacyDetailKeys }) continue
+                json.decodeFromJsonElement<MangaDetails>(fields)
+            } catch (_: SerializationException) {
+                continue
+            } catch (_: CharacterCodingException) {
+                continue
+            }
+            if (details.status != null &&
+                ComicInfoPublishingStatus.entries.none { it.sMangaModelValue == details.status }
+            ) {
+                continue
+            }
+            details.title?.let { manga.title = it }
+            details.author?.let { manga.author = it }
+            details.artist?.let { manga.artist = it }
+            details.description?.let { manga.description = it }
+            details.genre?.let { manga.genre = it.joinToString() }
+            details.status?.let { manga.status = it }
+
+            val xmlBytes = xml.encodeToString(ComicInfo.serializer(), manga.getComicInfo()).toByteArray()
+            if (xmlBytes.size > maxMetadataBytes) throw MetadataTooLargeException(maxMetadataBytes)
+            val written = writeNewComicInfo(manga.url, xmlBytes)
+            // A custom file name or extra fields may belong to another application.
+            if (written != null && file.name == "details.json" && fields.keys.all { it in legacyDetailKeys } &&
+                file.openInputStream().use { readBoundedMetadataBytes(it, maxMetadataBytes) }.contentEquals(bytes)
+            ) {
+                file.delete()
+            }
+            return true
+        }
+        return false
+    }
+
+    private class MetadataTooLargeException(limit: Int) : IOException(
+        "Local metadata exceeds maximum size ($limit bytes)",
+    )
+
+    private fun createContainedFile(
+        mangaUrl: String,
+        fileName: String,
+        allowDotFile: Boolean = false,
+    ): UniFile? {
+        val folder = fileSystem.getMangaDirectory(mangaUrl) ?: return null
+        if (!LocalSourcePath.isSafeWriteTarget(folder, fileName, allowDotFile)) return null
+        val created = folder.createFile(fileName) ?: return null
+        return created.takeIf {
+            LocalSourcePath.isContainedChild(folder, it, expectedName = fileName, allowDotFile = allowDotFile)
         }
     }
 
-    private fun copyComicInfoFileFromChapters(chapterArchives: List<UniFile>, folder: UniFile): UniFile? {
-        for (chapter in chapterArchives) {
-            val file = getComicInfoForChapter(chapter) f@{ stream ->
-                return@f copyComicInfoFile(stream, folder)
-            }
-            if (file != null) return file
+    private fun writeNewComicInfo(mangaUrl: String, bytes: ByteArray): UniFile? {
+        val folder = fileSystem.getMangaDirectory(mangaUrl) ?: return null
+        if (!LocalSourcePath.isSafeWriteTarget(folder, COMIC_INFO_FILE) || folder.findFile(COMIC_INFO_FILE) != null) {
+            return null
         }
+        val rawParent = LocalSourcePath.rawFileOrNull(folder)
+        var createdSafUri: android.net.Uri? = null
+        val file = if (rawParent != null) {
+            val raw = LocalSourcePath.resolveSafeDirectChildFile(rawParent, COMIC_INFO_FILE) ?: return null
+            if (!raw.createNewFile()) return null
+            folder.findFile(COMIC_INFO_FILE)
+        } else {
+            // UniFile.createFile can return an existing document. Only write and clean up a newly created one.
+            val uri = DocumentsContract.createDocument(context.contentResolver, folder.uri, "text/xml", COMIC_INFO_FILE)
+                ?: return null
+            createdSafUri = uri
+            folder.findFile(COMIC_INFO_FILE)?.takeIf { it.uri == uri }.also { matched ->
+                if (matched == null) {
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+            }
+        } ?: return null
+        if (!LocalSourcePath.isContainedChild(folder, file, expectedName = COMIC_INFO_FILE)) {
+            if (createdSafUri != null) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, createdSafUri) }
+            } else {
+                runCatching { file.delete() }
+            }
+            return null
+        }
+        try {
+            file.openOutputStream().use { it.write(bytes) }
+            val written = file.openInputStream().use { readBoundedMetadataBytes(it, maxMetadataBytes) }
+            if (!written.contentEquals(bytes)) throw IOException("Incomplete ComicInfo.xml write")
+            return file
+        } catch (e: Throwable) {
+            runCatching { file.delete() }.exceptionOrNull()?.let { cleanup ->
+                if (cleanup !== e) e.addSuppressed(cleanup)
+            }
+            throw e
+        }
+    }
+
+    private fun <T> getComicInfoForChapter(chapter: UniFile, block: (InputStream) -> T): T? {
+        return if (chapter.isDirectory) {
+            val comicInfo = chapter.findFile(COMIC_INFO_FILE)?.takeIf {
+                it.isFile && LocalSourcePath.isContainedChild(chapter, it, expectedName = COMIC_INFO_FILE)
+            }
+            comicInfo?.openInputStream()?.use(block)
+        } else {
+            var result: T? = null
+            val found = archiveComicInfoReader(chapter) { stream ->
+                result = block(stream)
+            }
+            if (found) result else null
+        }
+    }
+
+    private fun copyComicInfoFileFromChapters(
+        chapters: List<UniFile>,
+        mangaUrl: String,
+        inspected: MutableMap<String, ComicInfo?>?,
+    ): ComicInfo? {
+        var readError: Exception? = null
+        for (chapter in chapters) {
+            val entry = try {
+                getComicInfoForChapter(chapter) { stream ->
+                    val bytes = readBoundedMetadataBytes(stream, maxMetadataBytes)
+                    comicInfoParser(bytes) to bytes
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                readError = e
+                continue
+            }
+            inspected?.put(chapter.uri.toString(), entry?.first)
+            if (entry == null) continue
+            val (info, bytes) = entry
+            if (!info.hasSeriesDetails()) continue
+            if (writeNewComicInfo(mangaUrl, bytes) == null) throw IOException("Cannot create series ComicInfo.xml")
+            return info
+        }
+        // A failed inspection is not evidence that every chapter lacks metadata.
+        if (readError != null) throw readError
         return null
     }
 
-    private fun copyComicInfoFile(comicInfoFileStream: InputStream, folder: UniFile): UniFile? {
-        return folder.createFile(COMIC_INFO_FILE)?.apply {
-            openOutputStream().use { outputStream ->
-                comicInfoFileStream.use { it.copyTo(outputStream) }
-            }
-        }
-    }
+    private fun ComicInfo.hasSeriesDetails(): Boolean = listOf(
+        series?.value, summary?.value, writer?.value, penciller?.value, inker?.value, colorist?.value,
+        letterer?.value, coverArtist?.value, genre?.value, tags?.value, categories?.value, publishingStatus?.value,
+    ).any { !it.isNullOrBlank() }
 
     private fun parseComicInfo(stream: InputStream): ComicInfo {
-        return AndroidXmlReader(stream, StandardCharsets.UTF_8.name()).use {
-            xml.decodeFromReader<ComicInfo>(it)
-        }
+        val bytes = readBoundedMetadataBytes(stream, maxMetadataBytes)
+        return comicInfoParser(bytes)
     }
 
     private fun setMangaDetailsFromComicInfoFile(stream: InputStream, manga: SManga) {
         manga.copyFromComicInfo(parseComicInfo(stream))
     }
 
-    private fun setChapterDetailsFromComicInfoFile(stream: InputStream, chapter: SChapter) {
-        val comicInfo = parseComicInfo(stream)
-
+    private fun setChapterDetails(comicInfo: ComicInfo, chapter: SChapter) {
         comicInfo.title?.let { chapter.name = it.value }
         comicInfo.number?.value?.toFloatOrNull()?.let { chapter.chapter_number = it }
         comicInfo.translator?.let { chapter.scanlator = it.value }
     }
 
     // Chapters
-    private suspend fun getChapterList(manga: SManga): List<SChapter> = withIOContext {
-        val chapters = fileSystem.getFilesInMangaDirectory(manga.url)
-            // Only keep supported formats
-            .filterNot { it.name.orEmpty().startsWith('.') }
+    fun getChapterFiles(mangaUrl: String): List<UniFile> {
+        if (!LocalSourcePath.isValidSegment(mangaUrl)) {
+            return emptyList()
+        }
+        return fileSystem.getFilesInMangaDirectory(mangaUrl)
+            .filter { LocalSourcePath.isValidSegment(it.name.orEmpty()) }
             .filter { it.isDirectory || Archive.isSupported(it) || it.extension.equals("epub", true) }
+    }
+
+    private suspend fun getChapterList(
+        manga: SManga,
+        inspected: Map<String, ComicInfo?>,
+    ): List<SChapter> = withIOContext {
+        val chapters = getChapterFiles(manga.url)
+            .sortedWith { f1, f2 ->
+                f1.name.orEmpty().compareToCaseInsensitiveNaturalOrder(f2.name.orEmpty())
+            }
             .map { chapterFile ->
                 SChapter.create().apply {
                     url = "${manga.url}/${chapterFile.name}"
@@ -283,14 +436,28 @@ class LocalSource(
                         .parseChapterNumber(manga.title, this.name, this.chapter_number.toDouble())
                         .toFloat()
 
-                    val format = Format.valueOf(chapterFile)
-                    if (format is Format.Epub) {
-                        format.file.epubReader(context).use { epub ->
-                            epub.fillMetadata(manga, this)
+                    try {
+                        val format = Format.valueOf(chapterFile)
+                        if (format is Format.Epub) {
+                            format.file.epubReader(context).use { epub ->
+                                epub.fillMetadata(manga, this)
+                            }
+                        } else {
+                            val key = chapterFile.uri.toString()
+                            val info = if (key in inspected) {
+                                inspected[key]
+                            } else {
+                                getComicInfoForChapter(chapterFile, ::parseComicInfo)
+                            }
+                            if (info != null) setChapterDetails(info, this)
                         }
-                    } else {
-                        getComicInfoForChapter(chapterFile) { stream ->
-                            setChapterDetailsFromComicInfoFile(stream, this)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Error) {
+                        throw e
+                    } catch (e: Throwable) {
+                        logcat(LogPriority.WARN, e) {
+                            "Error reading local chapter metadata for ${chapterFile.name}"
                         }
                     }
                 }
@@ -299,11 +466,11 @@ class LocalSource(
                 c2.name.compareToCaseInsensitiveNaturalOrder(c1.name)
             }
 
-        // Copy the cover from the first chapter found if not available
-        if (manga.thumbnail_url.isNullOrBlank()) {
-            chapters.lastOrNull()?.let { chapter ->
-                updateCover(chapter, manga)
-            }
+        val cover = coverManager.find(manga.url)
+        if (cover != null) {
+            manga.thumbnail_url = cover.uri.toString()
+        } else {
+            chapters.lastOrNull()?.let { updateCover(it, manga) }
         }
 
         chapters
@@ -315,14 +482,16 @@ class LocalSource(
     // Unused stuff
     override suspend fun getPageList(chapter: SChapter): List<Page> = throw UnsupportedOperationException("Unused")
 
-    fun getFormat(chapter: SChapter): Format {
+    fun getFormat(chapter: SChapter): Format = resolveFormat(chapter, expectedMangaUrl = null)
+
+    fun getFormat(chapter: SChapter, expectedMangaUrl: String): Format =
+        resolveFormat(chapter, expectedMangaUrl = expectedMangaUrl)
+
+    private fun resolveFormat(chapter: SChapter, expectedMangaUrl: String?): Format {
         try {
-            val (mangaDirName, chapterName) = chapter.url.split('/', limit = 2)
-            return fileSystem.getBaseDirectory()
-                ?.findFile(mangaDirName)
-                ?.findFile(chapterName)
-                ?.let(Format.Companion::valueOf)
+            val chapterFile = fileSystem.getChapterFile(chapter.url, expectedMangaUrl)
                 ?: throw Exception(context.stringResource(MR.strings.chapter_not_found))
+            return Format.valueOf(chapterFile)
         } catch (e: Format.UnknownFormatException) {
             throw Exception(context.stringResource(MR.strings.local_invalid_format))
         } catch (e: Exception) {
@@ -332,7 +501,7 @@ class LocalSource(
 
     private fun updateCover(chapter: SChapter, manga: SManga): UniFile? {
         return try {
-            when (val format = getFormat(chapter)) {
+            when (val format = getFormat(chapter, manga.url)) {
                 is Format.Directory -> {
                     val entry = format.file.listFiles()
                         ?.sortedWith { f1, f2 ->
@@ -341,30 +510,44 @@ class LocalSource(
                             )
                         }
                         ?.find {
-                            !it.isDirectory && ImageUtil.isImage(it.name) { it.openInputStream() }
+                            !it.isDirectory &&
+                                !it.name.orEmpty().startsWith('.') &&
+                                LocalSourcePath.isContainedChild(format.file, it) &&
+                                ImageUtil.isImage(it.name) { it.openInputStream() }
                         }
 
-                    entry?.let { coverManager.update(manga, it.openInputStream()) }
+                    entry?.let { coverManager.createIfMissing(manga, it.openInputStream()) }
                 }
                 is Format.Archive -> {
                     format.file.archiveReader(context).use { reader ->
-                        val entry = reader.useEntries { entries ->
-                            entries
-                                .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
-                                .find { it.isFile && ImageUtil.isImage(it.name) { reader.getInputStream(it.name)!! } }
+                        val entryName = findArchiveCoverEntryName(reader)
+                        entryName?.let { name ->
+                            reader.getInputStream(name)?.use { stream ->
+                                coverManager.createIfMissing(manga, stream)
+                            }
                         }
-
-                        entry?.let { coverManager.update(manga, reader.getInputStream(it.name)!!) }
                     }
                 }
                 is Format.Epub -> {
                     format.file.epubReader(context).use { epub ->
-                        val entry = epub.getImagesFromPages().firstOrNull()
+                        var probeCount = 0
+                        val entry = epub.getCoverImagePath { path ->
+                            if (++probeCount > ArchiveReader.MAX_IMAGE_PROBES) {
+                                throw IOException("EPUB cover probe limit exceeded (${ArchiveReader.MAX_IMAGE_PROBES})")
+                            }
+                            epub.getInputStream(path)?.use { ImageUtil.findImageType(it) } != null
+                        }
 
-                        entry?.let { coverManager.update(manga, epub.getInputStream(it)!!) }
+                        entry?.let {
+                            epub.getInputStream(it)?.use { stream -> coverManager.createIfMissing(manga, stream) }
+                        }
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e) { "Error updating cover for ${manga.title}" }
             null
@@ -373,9 +556,69 @@ class LocalSource(
 
     companion object {
         const val ID = 0L
+        const val LEGACY_CAPTURE_URL_FILE = ".yakuyomi_manga.json"
         const val HELP_URL = "https://mihon.app/docs/guides/local-source/"
+        const val MAX_METADATA_BYTES = 1 * 1024 * 1024
 
+        private val legacyDetailKeys = MangaDetails.serializer().descriptor.elementNames.toSet()
+        private const val METADATA_READ_BUFFER_BYTES = 8 * 1024
         private val LATEST_THRESHOLD = 7.days.inWholeMilliseconds
+
+        fun readBoundedMetadataBytes(
+            stream: InputStream,
+            maxBytes: Int = MAX_METADATA_BYTES,
+        ): ByteArray {
+            require(maxBytes >= 0) { "maxBytes must be non-negative" }
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(METADATA_READ_BUFFER_BYTES)
+            var total = 0
+            while (true) {
+                val remaining = maxBytes - total
+                val toRead = minOf(buffer.size.toLong(), remaining.toLong() + 1L).toInt()
+                val count = stream.read(buffer, 0, toRead)
+                if (count < 0) return output.toByteArray()
+                if (count == 0) continue
+                if (count > remaining) {
+                    throw MetadataTooLargeException(maxBytes)
+                }
+                output.write(buffer, 0, count)
+                total += count
+            }
+        }
+
+        fun findArchiveCoverEntryName(
+            reader: ArchiveReader,
+            maxEntries: Int = ArchiveReader.MAX_ENTRIES,
+            maxImageProbes: Int = ArchiveReader.MAX_IMAGE_PROBES,
+            isImageStream: (InputStream) -> Boolean = { ImageUtil.findImageType(it) != null },
+        ): String? {
+            require(maxImageProbes >= 0) { "maxImageProbes must be non-negative" }
+            var bestName: String? = null
+            var probeCount = 0
+            reader.forEachEntry(maxEntries) { entry, openCurrentStream ->
+                if (!entry.isFile || entry.isTranslationMaterial()) return@forEachEntry
+                val currentBest = bestName
+                if (currentBest != null && entry.name.compareToCaseInsensitiveNaturalOrder(currentBest) >= 0) {
+                    return@forEachEntry
+                }
+                val isImage = ImageUtil.isImage(entry.name) || run {
+                    if (++probeCount > maxImageProbes) {
+                        throw IOException("Archive image probe limit exceeded ($maxImageProbes)")
+                    }
+                    openCurrentStream().use(isImageStream)
+                }
+                if (isImage) {
+                    bestName = entry.name
+                }
+            }
+            return bestName
+        }
+
+        private fun parseComicInfoXml(bytes: ByteArray, xml: XML): ComicInfo {
+            return AndroidXmlReader(ByteArrayInputStream(bytes), StandardCharsets.UTF_8.name()).use {
+                xml.decodeFromReader<ComicInfo>(it)
+            }
+        }
     }
 }
 

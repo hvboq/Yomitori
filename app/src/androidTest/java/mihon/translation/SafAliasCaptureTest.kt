@@ -6,14 +6,18 @@ import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Bundle
 import android.provider.DocumentsContract
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.translation.OcrProgressCodec
 import eu.kanade.tachiyomi.data.translation.OriginalMaterial
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.PartialPageStore
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
+import eu.kanade.tachiyomi.util.storage.findChildFileByUri
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import li.joye.yakuyomi.engine.PageAnalysis
+import li.joye.yakuyomi.engine.PageProgress
 import li.joye.yakuyomi.engine.PageResult
 import li.joye.yakuyomi.engine.PageStats
 import li.joye.yakuyomi.engine.TranslationContext
@@ -35,6 +40,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -49,6 +55,181 @@ import java.io.File
 /** Actual target ContentResolver/DocumentsProvider, synthetic trees; no picker, Activity or native. */
 @RunWith(AndroidJUnit4::class)
 class SafAliasCaptureTest {
+    @Test(timeout = 60_000)
+    fun selectedPageJournalLookupSkipsSiblingDocuments() = runBlocking<Unit> {
+        withFixture { f ->
+            val session = f.session
+            val raw = PartialPageStore.forUniFile(
+                f.context,
+                checkNotNull(UniFile.fromFile(session.chapter)),
+                checkNotNull(UniFile.fromFile(f.materials)),
+            )
+            val bytes = f.initial
+            val progress = OcrProgressCodec.encode(PageProgress(32, 32, emptyList(), noTextDetected = true))
+            repeat(8) { i ->
+                val name = "sibling-$i.png"
+                File(session.chapter, name).writeBytes(bytes)
+                val original = File(f.materials, OriginalMaterial.exactName(name)).apply { writeBytes(bytes) }
+                raw.commit(
+                    name, PartialPageStore.Original(original.name, PartialPageStore.sha256(bytes), bytes.size.toLong()),
+                    32, 32, progress, bytes, bytes, baseRevision = null, complete = true,
+                )
+            }
+            val siblings = f.materials.listFiles().orEmpty().filter { it.name.startsWith("partial-") }
+                .mapTo(mutableSetOf(), session::documentId)
+            assertEquals(32, siblings.size)
+            val page = f.pageA
+            val materials = checkNotNull(f.chapterA.findFile(".yakuyomi"))
+            val store = PartialPageStore.forUniFile(f.context, f.chapterA, materials)
+            session.reads.clear()
+            session.readOpens.clear()
+            assertFalse(PageTranslator.hasPendingOcr(f.context, f.chapterA, page))
+            val readerQueries = session.reads.count { it in siblings }
+            session.reads.clear()
+            assertNull(store.load(PAGE, recover = false))
+            val resumeQueries = session.reads.count { it in siblings }
+            assertTrue(session.readOpens.none { it in siblings })
+            assertTrue(store.load("sibling-0.png", recover = false)?.complete == true)
+            assertEquals(
+                "Sibling document queries for reader hint and resume validation",
+                0 to 0,
+                readerQueries to resumeQueries,
+            )
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun reRenderEligibilityListsSafMetadataWithoutQueryingEverySibling() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        val session = SafAliasDocumentsProvider.createSession(target)
+        try {
+            val authority = target.packageManager.getProviderInfo(
+                ComponentName(target, SafAliasDocumentsProvider::class.java),
+                0,
+            ).authority
+            val tree = DocumentsContract.buildTreeDocumentUri(authority, "${session.id}|root-a")
+            val chapterUri = DocumentsContract.buildDocumentUriUsingTree(tree, session.documentId(session.chapter))
+            val chapter = checkNotNull(UniFile.fromUri(target, chapterUri))
+            val translator = PageTranslator(target)
+            val source = encoded(Color.WHITE)
+            session.page.writeBytes(source)
+            val materials = File(session.chapter, ".yakuyomi").apply { check(mkdir()) }
+            val json = File(materials, "target.json").apply { writeText("""{"method":"boxfill","regions":[]}""") }
+            val mask = File(materials, "target.mask.png").apply { writeBytes(source) }
+            File(materials, "target.orig.png").writeBytes(source)
+            check(File(session.chapter, "fake.png").mkdir())
+            File(materials, "fake.orig.png").writeBytes(source)
+            File(materials, "fake.mask.png").writeBytes(source)
+            File(materials, "fake.json").writeText(json.readText())
+
+            fun probe(label: String, expected: Boolean): Int {
+                session.reads.clear()
+                session.readOpens.clear()
+                session.childQueries.set(0)
+                assertEquals(expected, translator.hasChapterReRenderMaterials(chapter))
+                assertEquals(listOf(session.documentId(json)), session.readOpens.toList())
+                assertTrue(session.createRequests.isEmpty() && session.writeModes.isEmpty())
+                val listings = session.childQueries.get()
+                val queries = session.reads.size - listings - session.readOpens.size
+                InstrumentationRegistry.getInstrumentation().sendStatus(
+                    2,
+                    Bundle().apply {
+                        putString("eligibilityProbe", label)
+                        putInt("childListings", listings)
+                        putInt("individualMetadataQueries", queries)
+                    },
+                )
+                return listings + queries
+            }
+            val small = probe("small", true)
+            repeat(40) { index ->
+                File(session.chapter, "extra-$index.png").writeBytes(source)
+                File(materials, "extra-$index.orig.png").writeBytes(source)
+                File(materials, "extra-$index.mask.png").writeBytes(source)
+            }
+            val large = probe("large", true)
+            check(mask.delete() && mask.mkdir())
+            val noMask = probe("directory-as-mask", false)
+            assertEquals("Sibling pages and assets must not add provider queries", small, large)
+            assertEquals(large, noMask)
+            session.omitChildMimeType.set(true)
+            probe("fallback-directory-as-mask", false)
+            check(mask.delete())
+            mask.writeBytes(source)
+            probe("fallback-file-mask", true)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun byUriLookupQueriesOnlyTheMatchedListedChild() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        check(target.packageName == "app.yomitori.yakuyomi.audit") { "Isolated audit installation required" }
+        val session = SafAliasDocumentsProvider.createSession(target)
+        try {
+            session.page.writeBytes(byteArrayOf(1))
+            val directory = File(session.chapter, "000-directory").apply { check(mkdir()) }
+            val unrelated = (0 until 8).map { index ->
+                File(session.chapter, "00$index-unrelated.bin").apply { writeBytes(byteArrayOf(1)) }
+            }
+            val outside = File(session.directory, "target.png").apply { writeBytes(byteArrayOf(1)) }
+            val authority = target.packageManager.getProviderInfo(
+                ComponentName(target, SafAliasDocumentsProvider::class.java),
+                0,
+            ).authority
+            val tree = DocumentsContract.buildTreeDocumentUri(authority, "${session.id}|root-a")
+            fun uri(file: File): Uri = DocumentsContract.buildDocumentUriUsingTree(tree, session.documentId(file))
+            val chapter = checkNotNull(UniFile.fromUri(target, uri(session.chapter)))
+            val pageUri = uri(session.page)
+            val pageId = session.documentId(session.page)
+            val directoryId = session.documentId(directory)
+            val childIds = (unrelated + directory + session.page).map(session::documentId).toSet()
+            fun resetQueries() {
+                session.reads.clear()
+                session.childQueries.set(0)
+            }
+            fun childQueries(): List<String> = session.reads.filter { it in childIds }
+            fun assertChildQueries(expected: List<String>) {
+                assertEquals(1, session.childQueries.get())
+                assertEquals(expected, childQueries())
+            }
+
+            resetQueries()
+            val oldOrder = chapter.listFiles()?.firstOrNull { it.isFile && it.uri == pageUri }
+            assertEquals(pageUri, oldOrder?.uri)
+            assertEquals(1, session.childQueries.get())
+            assertEquals(childIds, childQueries().toSet())
+            assertEquals(childIds.size, childQueries().size)
+
+            resetQueries()
+            assertEquals(pageUri, chapter.findChildFileByUri(pageUri)?.uri)
+            assertChildQueries(listOf(pageId))
+
+            resetQueries()
+            assertNull(chapter.findChildFileByUri(uri(File(session.chapter, "missing.png"))))
+            assertChildQueries(emptyList())
+
+            resetQueries()
+            assertNull(chapter.findChildFileByUri(uri(directory)))
+            assertChildQueries(listOf(directoryId))
+
+            resetQueries()
+            assertNull(chapter.findChildFileByUri(uri(outside)))
+            assertChildQueries(emptyList())
+            assertFalse(session.documentId(outside) in session.reads)
+
+            check(session.page.delete() && session.page.mkdir())
+            resetQueries()
+            assertNull(chapter.findChildFileByUri(pageUri))
+            assertChildQueries(listOf(pageId))
+            assertTrue(session.createRequests.isEmpty() && session.writeModes.isEmpty())
+            assertEquals(0, session.sourceImageOpens.get())
+        } finally {
+            session.close()
+        }
+    }
+
     @Test(timeout = 30_000)
     fun directAndTreeAliasesShareBytesAndLegacyPersistWorksBeforeCapture(): Unit = runBlocking {
         withFixture { fixture ->
@@ -244,10 +425,7 @@ class SafAliasCaptureTest {
             val isolated = object : ContextWrapper(target) {
                 override fun getFilesDir(): File = privateFiles
             }
-            val storageField = TranslationEngineConfig::class.java.getDeclaredField("storagePreferences").apply {
-                isAccessible = true
-            }
-            val priorStorage = storageField.get(TranslationEngineConfig)
+            val priorStorage = TranslationEngineConfig.storagePreferencesOverride
             val memoryStorage = StoragePreferences(
                 object : FolderProvider {
                     override fun directory(): File = session.directory
@@ -257,7 +435,7 @@ class SafAliasCaptureTest {
             )
             var fixture: Fixture? = null
             try {
-                storageField.set(TranslationEngineConfig, memoryStorage)
+                TranslationEngineConfig.storagePreferencesOverride = memoryStorage
                 val models = File(privateFiles, "models").apply { check(mkdir()) }
                 for (base in listOf("dbnet_detect.ncnn", "ocr_48px_ctc.ncnn", "aot")) {
                     File(models, "$base.param").writeBytes(byteArrayOf(0))
@@ -270,8 +448,8 @@ class SafAliasCaptureTest {
                 try {
                     withContext(NonCancellable) { fixture?.close() }
                 } finally {
-                    storageField.set(TranslationEngineConfig, priorStorage)
-                    assertSame(priorStorage, storageField.get(TranslationEngineConfig))
+                    TranslationEngineConfig.storagePreferencesOverride = priorStorage
+                    assertSame(priorStorage, TranslationEngineConfig.storagePreferencesOverride)
                 }
             }
         } finally {
@@ -297,7 +475,7 @@ class SafAliasCaptureTest {
             requireNotNull(UniFile.fromUri(context, DocumentsContract.buildDocumentUriUsingTree(treeB, chapterId)))
         val pageA get() = requireNotNull(chapterA.findFile(PAGE))
         val pageB get() = requireNotNull(chapterB.findFile(PAGE))
-        private val preferences = TranslationPreferences(InMemoryPreferenceStore())
+        private val preferences = TranslationPreferences(fixtureProviderStore("saf-alias-capture"))
         private val service = TranslationEngineService(context).also {
             field("translationPreferences").set(it, preferences)
             val signature = TranslationEngineService::class.java.getDeclaredMethod(

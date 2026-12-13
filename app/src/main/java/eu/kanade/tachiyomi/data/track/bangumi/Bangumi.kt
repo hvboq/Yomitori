@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.bangumi.dto.BGMOAuth
+import eu.kanade.tachiyomi.data.track.executeOAuthLogin
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import kotlinx.serialization.json.Json
 import tachiyomi.i18n.MR
@@ -100,19 +101,25 @@ class Bangumi(id: Long) : BaseTracker(id, "Bangumi") {
     override suspend fun login(username: String, password: String) = login(password)
 
     suspend fun login(code: String) {
-        try {
-            val oauth = api.accessToken(code)
-            interceptor.newAuth(oauth)
-            // Users can set a 'username' (not nickname) once which effectively
-            // replaces the stringified ID in certain queries.
-            // If no username is set, the API returns the user ID as a strings
-            val currentUser = api.getCurrentUser()
-            saveDisplayUsername(currentUser.nickname?.takeIf { it.isNotBlank() } ?: currentUser.username)
-            saveCredentials(currentUser.username, oauth.accessToken)
-        } catch (_: Throwable) {
-            logout()
-        }
+        executeOAuthLogin(
+            trackerName = name,
+            authenticate = {
+                val oauth = api.accessToken(code)
+                val currentUser = api.getCurrentUser(oauth.accessToken)
+                oauth to currentUser
+            },
+            commit = { oauth, currentUser ->
+                interceptor.newAuth(oauth)
+                // Users can set a 'username' (not nickname) once which effectively
+                // replaces the stringified ID in certain queries.
+                // If no username is set, the API returns the user ID as a strings
+                saveDisplayUsername(currentUser.nickname?.takeIf { it.isNotBlank() } ?: currentUser.username)
+                saveCredentials(currentUser.username, oauth.accessToken)
+            },
+        )
     }
+
+    fun consumeOAuthState(state: String?): Boolean = api.consumeOAuthState(state)
 
     fun saveToken(oauth: BGMOAuth?) {
         trackPreferences.trackToken(this).set(json.encodeToString(oauth))

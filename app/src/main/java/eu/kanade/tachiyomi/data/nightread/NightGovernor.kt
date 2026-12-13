@@ -14,9 +14,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import li.joye.yakuyomi.engine.NcnnForwardAbortedException
 import li.joye.yakuyomi.engine.NcnnLowPriorityHook
 import java.util.TreeSet
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.coroutines.CoroutineContext
 
 /** 夜讀一章用的模型組：LOCKED＝ncnn 預設緒數、進全域鎖（翻譯一來就讓它先）；FREE＝1 緒、不進鎖（從不擋翻譯）。 */
@@ -69,6 +72,7 @@ class NightGovernor(
     enum class Mode(val tag: String) { EXCLUSIVE("EX"), YIELD("YIELD") }
 
     private val lock = Any()
+    private val nightForwardLock = ReentrantLock(true)
     private val _mode = MutableStateFlow(Mode.EXCLUSIVE)
     val mode: StateFlow<Mode> = _mode.asStateFlow()
 
@@ -132,7 +136,8 @@ class NightGovernor(
     /** 一條登記中的夜讀執行緒（頁、開關模型組都在 worker 上跑）。 */
     class Slot internal constructor(val tid: Int, val worker: String) {
         internal var nice = Int.MIN_VALUE
-        internal var inInference = false
+        internal var inferenceDepth = 0
+        internal val inInference: Boolean get() = inferenceDepth > 0
 
         /** 這段登記期間 ceiling 生效的次數（perf 行的 `ceil=`；拿到鎖時翻譯又來、放掉重等的那次也算一次）。 */
         var ceil = 0
@@ -187,21 +192,47 @@ class NightGovernor(
      */
     fun <T> lockedForward(slot: Slot?, block: () -> T): T {
         if (slot == null) return block()
-        synchronized(lock) {
-            slot.inInference = true
-            if (slot.nice != 0) {
-                applyNiceLocked(slot, 0)
-                slot.ceil++
+        var waited = false
+        if (!nightForwardLock.tryLock()) {
+            waited = true
+            val abort = currentWork.get()?.abort
+            while (true) {
+                if (abort?.invoke() == true) {
+                    throw NcnnForwardAbortedException("夜讀推論等待前一個夜讀前向時放棄")
+                }
+                val acquired = try {
+                    nightForwardLock.tryLock(FORWARD_WAIT_POLL_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw NcnnForwardAbortedException("等夜讀推論鎖時被中斷")
+                }
+                if (acquired) break
             }
         }
         try {
-            return block()
-        } finally {
-            synchronized(lock) {
-                slot.inInference = false
-                val target = niceFor(_mode.value)
-                if (slot.nice != target) applyNiceLocked(slot, target)
+            if (waited && currentWork.get()?.abort?.invoke() == true) {
+                throw NcnnForwardAbortedException("夜讀推論取得鎖後放棄")
             }
+            synchronized(lock) {
+                slot.inferenceDepth++
+                if (slot.nice != 0) {
+                    applyNiceLocked(slot, 0)
+                    slot.ceil++
+                }
+            }
+            try {
+                return block()
+            } finally {
+                synchronized(lock) {
+                    slot.inferenceDepth--
+                    if (slot.inferenceDepth == 0) {
+                        val target = niceFor(_mode.value)
+                        if (slot.nice != target) applyNiceLocked(slot, target)
+                    }
+                }
+            }
+        } finally {
+            nightForwardLock.unlock()
         }
     }
 
@@ -453,6 +484,9 @@ class NightGovernor(
 
         /** 等待者的輪詢兜底間隔。 */
         const val POLL_MS = 250L
+
+        /** Contended wait slice on [nightForwardLock] before re-checking the current work's abort predicate. */
+        const val FORWARD_WAIT_POLL_MS = 50L
 
         /** 放行等待超過這麼久才記 TraceLog（免得洗版）。 */
         const val ADMIT_LOG_MS = 1_000L

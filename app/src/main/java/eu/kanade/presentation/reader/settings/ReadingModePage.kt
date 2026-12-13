@@ -15,6 +15,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonViewer
+import tachiyomi.core.common.preference.Preference
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.CheckboxItem
 import tachiyomi.presentation.core.components.HeadingItem
@@ -109,31 +110,12 @@ private fun ColumnScope.PagerViewerSettings(viewModel: ReaderSettingsViewModel) 
         pref = viewModel.preferences.navigateToPan,
     )
 
-    val dualPageSplitPaged by viewModel.preferences.dualPageSplitPaged.collectAsState()
-    CheckboxItem(
-        label = stringResource(MR.strings.pref_dual_page_split),
-        pref = viewModel.preferences.dualPageSplitPaged,
+    WidePageSettings(
+        split = viewModel.preferences.dualPageSplitPaged,
+        invertSplit = viewModel.preferences.dualPageInvertPaged,
+        rotate = viewModel.preferences.dualPageRotateToFit,
+        invertRotation = viewModel.preferences.dualPageRotateToFitInvert,
     )
-
-    if (dualPageSplitPaged) {
-        CheckboxItem(
-            label = stringResource(MR.strings.pref_dual_page_invert),
-            pref = viewModel.preferences.dualPageInvertPaged,
-        )
-    }
-
-    val dualPageRotateToFit by viewModel.preferences.dualPageRotateToFit.collectAsState()
-    CheckboxItem(
-        label = stringResource(MR.strings.pref_page_rotate),
-        pref = viewModel.preferences.dualPageRotateToFit,
-    )
-
-    if (dualPageRotateToFit) {
-        CheckboxItem(
-            label = stringResource(MR.strings.pref_page_rotate_invert),
-            pref = viewModel.preferences.dualPageRotateToFitInvert,
-        )
-    }
 }
 
 @Composable
@@ -168,31 +150,12 @@ private fun ColumnScope.WebtoonViewerSettings(viewModel: ReaderSettingsViewModel
         pref = viewModel.preferences.cropBordersWebtoon,
     )
 
-    val dualPageSplitWebtoon by viewModel.preferences.dualPageSplitWebtoon.collectAsState()
-    CheckboxItem(
-        label = stringResource(MR.strings.pref_dual_page_split),
-        pref = viewModel.preferences.dualPageSplitWebtoon,
+    WidePageSettings(
+        split = viewModel.preferences.dualPageSplitWebtoon,
+        invertSplit = viewModel.preferences.dualPageInvertWebtoon,
+        rotate = viewModel.preferences.dualPageRotateToFitWebtoon,
+        invertRotation = viewModel.preferences.dualPageRotateToFitInvertWebtoon,
     )
-
-    if (dualPageSplitWebtoon) {
-        CheckboxItem(
-            label = stringResource(MR.strings.pref_dual_page_invert),
-            pref = viewModel.preferences.dualPageInvertWebtoon,
-        )
-    }
-
-    val dualPageRotateToFitWebtoon by viewModel.preferences.dualPageRotateToFitWebtoon.collectAsState()
-    CheckboxItem(
-        label = stringResource(MR.strings.pref_page_rotate),
-        pref = viewModel.preferences.dualPageRotateToFitWebtoon,
-    )
-
-    if (dualPageRotateToFitWebtoon) {
-        CheckboxItem(
-            label = stringResource(MR.strings.pref_page_rotate_invert),
-            pref = viewModel.preferences.dualPageRotateToFitInvertWebtoon,
-        )
-    }
 
     CheckboxItem(
         label = stringResource(MR.strings.pref_double_tap_zoom),
@@ -202,6 +165,35 @@ private fun ColumnScope.WebtoonViewerSettings(viewModel: ReaderSettingsViewModel
         label = stringResource(MR.strings.pref_webtoon_disable_zoom_out),
         pref = viewModel.preferences.webtoonDisableZoomOut,
     )
+}
+
+@Composable
+private fun WidePageSettings(
+    split: Preference<Boolean>,
+    invertSplit: Preference<Boolean>,
+    rotate: Preference<Boolean>,
+    invertRotation: Preference<Boolean>,
+) {
+    val splitEnabled by split.collectAsState()
+    val rotateEnabled by rotate.collectAsState()
+
+    CheckboxItem(
+        label = stringResource(MR.strings.pref_dual_page_split),
+        checked = splitEnabled,
+        onClick = { toggleMutuallyExclusive(split, rotate) },
+    )
+    if (splitEnabled) {
+        CheckboxItem(label = stringResource(MR.strings.pref_dual_page_invert), pref = invertSplit)
+    }
+
+    CheckboxItem(
+        label = stringResource(MR.strings.pref_page_rotate),
+        checked = rotateEnabled,
+        onClick = { toggleMutuallyExclusive(rotate, split) },
+    )
+    if (rotateEnabled) {
+        CheckboxItem(label = stringResource(MR.strings.pref_page_rotate_invert), pref = invertRotation)
+    }
 }
 
 @Composable
@@ -232,4 +224,15 @@ private fun ColumnScope.TapZonesItems(
             }
         }
     }
+}
+
+private fun toggleMutuallyExclusive(
+    target: Preference<Boolean>,
+    other: Preference<Boolean>,
+) {
+    val enabled = !target.get()
+    if (enabled && other.get()) {
+        other.set(false)
+    }
+    target.set(enabled)
 }

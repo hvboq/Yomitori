@@ -417,16 +417,16 @@ class BrowseSourceViewModel(
     }
 
     fun search(query: String? = null, filters: FilterList? = null) {
-        val input = state.value.listing as? Listing.Search
-            ?: Listing.Search(query = null, filters = source.getFilterList())
-
-        mutableState.update {
-            it.copy(
+        mutableState.update { state ->
+            val input = state.listing as? Listing.Search
+                ?: Listing.Search(query = null, filters = source.getFilterList())
+            val effectiveQuery = query ?: state.toolbarQuery ?: input.query
+            state.copy(
                 listing = input.copy(
-                    query = query ?: input.query,
+                    query = effectiveQuery,
                     filters = filters ?: input.filters,
                 ),
-                toolbarQuery = query ?: input.query,
+                toolbarQuery = effectiveQuery,
             )
         }
     }

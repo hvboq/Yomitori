@@ -71,10 +71,7 @@ class StoredPageScalingTest {
         val pendingOutput = encoded(Color.BLUE)
         val finalOutput = encoded(Color.GREEN)
         val mask = encoded(Color.BLACK)
-        val storageField = TranslationEngineConfig::class.java.getDeclaredField("storagePreferences").apply {
-            isAccessible = true
-        }
-        val originalStorage = storageField.get(TranslationEngineConfig)
+        val originalStorage = TranslationEngineConfig.storagePreferencesOverride
         val memoryStorage = StoragePreferences(
             object : FolderProvider {
                 override fun directory(): File = directory
@@ -101,8 +98,8 @@ class StoredPageScalingTest {
             .put("realModelWeightsRead", false)
             .put("samples", samples)
         try {
-            storageField.set(TranslationEngineConfig, memoryStorage)
-            assertSame(memoryStorage, storageField.get(TranslationEngineConfig))
+            TranslationEngineConfig.storagePreferencesOverride = memoryStorage
+            assertSame(memoryStorage, TranslationEngineConfig.storagePreferences)
             // Only the public entry point's presence gate is satisfied. These files are never
             // parsed: a warmed scripted engine is installed before any operation is registered.
             val models = File(isolatedFiles, "models").apply { check(mkdir()) }
@@ -141,8 +138,8 @@ class StoredPageScalingTest {
             throw failure
         } finally {
             try {
-                storageField.set(TranslationEngineConfig, originalStorage)
-                assertSame(originalStorage, storageField.get(TranslationEngineConfig))
+                TranslationEngineConfig.storagePreferencesOverride = originalStorage
+                assertSame(originalStorage, TranslationEngineConfig.storagePreferencesOverride)
                 report.put("sharedStorageObjectRestored", true)
             } finally {
                 check(directory.canonicalFile.parentFile == target.cacheDir.canonicalFile)
@@ -184,7 +181,9 @@ class StoredPageScalingTest {
             )
             assertFalse(requireNotNull(store.load(TARGET)).complete)
             verifySeeds(store, materials, directory, names, source, finalOutput)
-            val preferences = TranslationPreferences(InMemoryPreferenceStore())
+            // The public preflight rejects a missing base before model resolution or page I/O, so
+            // this case needs fixture provider values to reach the stored-page resume path.
+            val preferences = TranslationPreferences(fixtureProviderStore("stored-page-scaling"))
             val activeService = TranslationEngineService(context)
             service = activeService
             field("translationPreferences").set(activeService, preferences)

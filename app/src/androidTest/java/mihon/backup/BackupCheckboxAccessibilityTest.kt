@@ -14,7 +14,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.data.backup.models.Backup
 import eu.kanade.tachiyomi.data.backup.models.BackupCategory
-import eu.kanade.tachiyomi.data.backup.restore.RestoreOptions
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.translation.TranslationBusy
 import eu.kanade.tachiyomi.data.translation.TranslationManager
@@ -111,18 +110,32 @@ class BackupCheckboxAccessibilityTest {
 
     @Test
     fun restoreOptionsExposeCheckedStateAndEmptySelectionDisablesRestore() = runScreen("restore", restore = true) {
-        val labels = RestoreOptions.options.map { context.stringResource(it.label) }
-        labels.forEach { label ->
-            assertCheckbox(label, checked = true)
-            toggle(label, checked = false)
-        }
-        labels.forEach { label -> assertCheckbox(label, checked = false) }
+        val appSettings = context.stringResource(MR.strings.app_settings)
+        val sourceSettings = context.stringResource(MR.strings.source_settings)
+        val privateSettings = context.stringResource(MR.strings.private_settings)
+        assertCheckbox(privateSettings, checked = false)
+        toggle(privateSettings, checked = true)
+        toggle(appSettings, checked = false)
+        assertCheckbox(privateSettings, checked = true)
+        toggle(sourceSettings, checked = false)
+        assertCheckbox(privateSettings, checked = true, enabled = false)
+        rejectDisabledClick(privateSettings)
+        toggle(sourceSettings, checked = true)
+        assertCheckbox(privateSettings, checked = true)
+        toggle(privateSettings, checked = false)
+        toggle(sourceSettings, checked = false)
+        toggle(context.stringResource(MR.strings.label_library), checked = false)
+        toggle(context.stringResource(MR.strings.categories), checked = false)
+        toggle(context.stringResource(MR.strings.extensionStores), checked = false)
+        assertCheckbox(privateSettings, checked = false, enabled = false)
         val action = context.stringResource(MR.strings.action_restore)
         assertAction(action, enabled = false)
         rejectDisabledClick(action)
-        toggle(context.stringResource(MR.strings.app_settings), checked = true)
+        toggle(appSettings, checked = true)
+        assertCheckbox(privateSettings, checked = false)
         assertAction(action, enabled = true)
         report.put("allRestoreOptionsToggledThroughAccessibility", true)
+            .put("privateSettingValuePreserved", true)
             .put("emptySelectionActionDisabled", true)
     }
 

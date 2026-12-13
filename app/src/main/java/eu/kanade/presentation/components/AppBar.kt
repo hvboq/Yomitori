@@ -295,16 +295,32 @@ fun SearchToolbar(
             var editingValue by remember {
                 mutableStateOf(TextFieldValue(searchQuery, searchSelection ?: TextRange(searchQuery.length)))
             }
+            var lastExternalQuery by remember { mutableStateOf(searchQuery) }
+            var lastExternalSelection by remember { mutableStateOf(searchSelection) }
+            val pendingLocalQueries = remember { ArrayDeque<String>(16) }
             // An explicit replacement (for example a suggestion) uses its requested caret.
-            // Locally edited text keeps its selection and IME composition unchanged.
+            // Locally edited text keeps its selection and IME composition unchanged even when
+            // async StateFlow updates lag behind rapid typing or multi-step Korean IME composition.
+            val pendingIndex = if (searchQuery != lastExternalQuery) pendingLocalQueries.indexOf(searchQuery) else -1
+            val isPendingLocalEcho = pendingIndex >= 0
             val displayedValue = when {
-                editingValue.text != searchQuery ->
+                searchQuery != lastExternalQuery && !isPendingLocalEcho && editingValue.text != searchQuery ->
                     TextFieldValue(searchQuery, searchSelection ?: TextRange(searchQuery.length))
-                searchSelection != null && editingValue.selection != searchSelection ->
+                !isPendingLocalEcho &&
+                    searchSelection != lastExternalSelection &&
+                    searchSelection != null &&
+                    editingValue.selection != searchSelection ->
                     editingValue.copy(selection = searchSelection, composition = null)
                 else -> editingValue
             }
             SideEffect {
+                if (pendingIndex >= 0) {
+                    repeat(pendingIndex + 1) { pendingLocalQueries.removeFirst() }
+                } else if (searchQuery != lastExternalQuery) {
+                    pendingLocalQueries.clear()
+                }
+                lastExternalQuery = searchQuery
+                lastExternalSelection = searchSelection
                 if (editingValue != displayedValue) editingValue = displayedValue
             }
 
@@ -326,7 +342,11 @@ fun SearchToolbar(
                 onValueChange = { value ->
                     val textChanged = value.text != editingValue.text
                     editingValue = value
-                    if (textChanged) onChangeSearchQuery(value.text)
+                    if (textChanged) {
+                        if (pendingLocalQueries.size >= 16) pendingLocalQueries.removeFirst()
+                        pendingLocalQueries.addLast(value.text)
+                        onChangeSearchQuery(value.text)
+                    }
                     onSearchSelectionChange(value.selection)
                 },
                 modifier = Modifier

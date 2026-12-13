@@ -175,7 +175,7 @@ class CaptureStopStorageBoundaryTest {
                 ).also {
                     models.put("private-stop-boundary-capture", it)
                     it.bookName = BOOK
-                    it.chapterName = CHAPTER
+                    it.selectChapter(CHAPTER, existing = false)
                     it.saveSiteSetting(CAPTURE_URL, CaptureSiteSetting(autoTrim = false))
                 }
             }

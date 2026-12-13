@@ -30,9 +30,11 @@
     <string name="translation_retap_unloaded">Unloaded the translation engine</string>
     <string name="translation_retap_master_off">Translation turned off</string>
     <string name="translation_retap_master_on">Translation on — loading the engine</string>
+    <string name="translation_status_not_translated">Not translated</string>
     <string name="translation_status_queued">Queued</string>
     <string name="translation_status_translating">Translating</string>
     <string name="translation_status_error">Failed</string>
+    <string name="translation_status_ocr_pending">Text recognition incomplete</string>
     <string name="translation_epub_unsupported">EPUB chapters can\'t be translated yet — use a folder or CBZ/CBR/7z.</string>
     <string name="queue_chapters_failed">%1$d failed</string>
     <string name="queue_manga_paused">Paused</string>
@@ -406,7 +408,7 @@
     <string name="pref_translation_summary">AI translation: on-device detection/OCR/text-removal + cloud LLM</string>
     <!-- Translation onboarding / quickstart -->
     <string name="onboarding_translation_heading">Translate manga as you read</string>
-    <string name="onboarding_translation_description">Yakuyomi can detect, OCR, erase and re-typeset speech bubbles for you. Everything except the translation itself runs on this device — your images never leave it. Only the recognized text is sent to the cloud LLM you choose (your own API key — this can cost money).\n\nTranslation is off by default. Set it up now, or any time under Settings → Translation.</string>
+    <string name="onboarding_translation_description">Yakuyomi can detect, OCR, erase and re-typeset speech bubbles for you. Everything except the translation itself runs on this device — your images never leave it. Your configured translation provider receives OCR text, effective terms, notes and style guidance. Images stay on your device. You use your own API key and may incur costs.\n\nTranslation is off by default. Set it up now, or any time under Settings → Translation.</string>
     <string name="onboarding_translation_action">Open translation setup</string>
     <string name="onboarding_highlights_heading">What makes Yakuyomi different</string>
     <string name="onboarding_highlights_search_title">One-hand floating search</string>
@@ -420,11 +422,11 @@
     <string name="pref_translation_quickstart">Quickstart guide</string>
     <string name="pref_translation_quickstart_summary">How to set up and use translation</string>
     <string name="quickstart_what_title">On-device, bring-your-own-key</string>
-    <string name="quickstart_what_body">Detection, OCR and text removal all run on your phone. Only the OCR\'d text goes to the LLM provider you pick — using your own API key and endpoint. Your images, and the detection / OCR / erase steps, never leave the device. There is no analytics or telemetry.\n\nCloud translation may cost money, billed by your provider. Tapping Got it at the end means you understand this.</string>
+    <string name="quickstart_what_body">Detection, OCR and text removal all run on your phone. Your configured translation provider receives OCR text, effective terms, notes and style guidance. Images stay on your device. You use your own API key and endpoint. Your images, and the detection / OCR / erase steps, never leave the device. There is no analytics or telemetry.\n\nCloud translation may cost money, billed by your provider. Tapping Got it at the end means you understand this.</string>
     <string name="quickstart_setup_title">Three things to get ready</string>
-    <string name="quickstart_setup_body">1. Pick a provider and paste your API key.\nSettings → Translation → Provider. Default is DeepSeek; OpenAI, Gemini, Groq, Qwen, OpenRouter and self-hosted (Sakura / custom) also work. Paste the key from your provider\'s dashboard — it is encrypted on this device. For a self-hosted or custom provider, also fill in the API base.\n\n2. Get the models (detector, OCR, text-removal).\nSettings → Translation → Models → Download models (about 250 MB, verified). Or bring your own: drop the model files into the models folder in your storage location. The Model status row shows a check or cross for each.\n\n3. Pick your languages.\nDefault is Japanese → Traditional Chinese (Taiwan). Change the target or source any time.</string>
+    <string name="quickstart_setup_body">1. Set up a translation provider.\nSettings → Translation → LLM provider. Custom (OpenAI-compatible) is selected by default; DeepSeek, OpenAI, Gemini, Groq, Qwen, OpenRouter and Sakura are also available. For a self-hosted or custom server, enter its address in API base and enter or select an available Model. Enter an API key only if your provider requires one; custom servers without authentication can leave it blank. API keys are encrypted on this device.\n\n2. Get the models (detector, OCR, text-removal).\nSettings → Translation → Models → Download models (about 250 MB, verified). Or bring your own: drop the model files into the models folder in your storage location. The Model status row shows a check or cross for each.\n\n3. Pick your languages.\nDefault is Japanese → Korean. Change the target or source any time.</string>
     <string name="quickstart_workflows_title">Two ways to translate</string>
-    <string name="quickstart_workflows_body">Translate on download — turn on Translate chapters on download. Chapters you download are then translated automatically in the background, and the page images are replaced in place. Best when you download ahead and read later.\n\nLive translation — turn on Live translation, a separate switch. Online chapters translate the current page as you read and display the result when ready. Downloaded and local chapters process saved pages in the background. Use Live translation categories to include or exclude library categories. Set up a translation server and on-device models first.\n\nEntire chapter — in an online reader, long-press a page and choose Download and translate entire chapter to download every page before translating the chapter. Downloaded and local chapters can use Translate this chapter to process their saved pages.\n\nThe two automatic switches are independent: use either, both, or neither. Both are controlled by the master Enable translation switch at the top of the page.</string>
+    <string name="quickstart_workflows_body">Translate on download — turn on Translate chapters on download. Chapters you download are then translated automatically in the background, and the page images are replaced in place. Best when you download ahead and read later.\n\nLive translation — turn on Live translation, a separate switch. Chapters from online sources translate only the current page and display the result when ready, including downloaded image folders. Local chapters process saved pages in the background. For archives downloaded from online sources, use the entire chapter option. Use Live translation categories to include or exclude library categories. Set up a translation server and on-device models first.\n\nEntire chapter — long-press a page and choose Download and translate entire chapter or Translate this chapter. The app downloads the chapter if needed, then translates its saved pages. Downloaded and local chapters use their existing files.\n\nThe two automatic switches are independent: use either, both, or neither. Both are controlled by the master Enable translation switch at the top of the page.</string>
     <string name="quickstart_manual_title">By hand, and keeping it tidy</string>
     <string name="quickstart_manual_body">Manual translate — on a manga\'s chapter list, downloaded chapters show a translate button. The icon spins while running, turns the accent color when done, and red on error. Long-press to multi-select, then tap Translate in the bottom bar.\n\nQueue — the Queue tab in the bottom navigation bar lists every translation and night-page job with its status. Pause or resume, cancel, or retry failed chapters there.\n\nRe-render — already translated a chapter but want cleaner text removal? Change the method in Settings (you will be asked to update existing chapters), or long-press a page → Text removal. No re-OCR or re-translation needed.</string>
     <string name="quickstart_action_done">Got it</string>
@@ -438,7 +440,7 @@
     <string name="enhancements_guide_tr_inpaint_title">Real inpainting, not overlays</string>
     <string name="enhancements_guide_tr_inpaint_desc">Other forks paint a box over the text or stamp new text on top. Yakuyomi erases the original art, reconstructs it, then typesets the translation back into the bubble.</string>
     <string name="enhancements_guide_tr_ondevice_title">On-device, only the LLM leaves</string>
-    <string name="enhancements_guide_tr_ondevice_desc">Detection, OCR and text removal all run on your phone; only the OCR\'d text is sent to the cloud LLM. Your images never leave the device.</string>
+    <string name="enhancements_guide_tr_ondevice_desc">Detection, OCR and text removal all run on your phone. Your configured translation provider receives OCR text, effective terms, notes and style guidance. Images stay on your device.</string>
     <string name="enhancements_guide_tr_workflows_title">Two workflows</string>
     <string name="enhancements_guide_tr_workflows_desc">Translate whole chapters in the background on download, or live as you read.</string>
     <string name="enhancements_guide_tr_byok_title">Your provider, your key</string>
@@ -696,6 +698,11 @@
     <string name="extensionStoresScreen.addStoreDeeplink.bodyText">Do you wish to add the extension store below?</string>
     <string name="extensionStoresScreen.deleteStore.title">Remove extension store</string>
     <string name="extensionStoresScreen.deleteStore.body">Do you wish to remove the extension store \"%1$s\" (%2$s)?</string>
+    <string name="extensionStoresScreen.trustStatus.untrusted">Signing key not trusted yet</string>
+    <string name="extensionStoresScreen.trustStatus.changed">Signing key changed; approval required</string>
+    <string name="extensionStoresScreen.trustStore.title">Trust extension store signing key</string>
+    <string name="extensionStoresScreen.trustStore.bodyUntrusted">Extensions signed with this key from \"%1$s\" (%2$s) will be trusted automatically.\n\nSigning key:\n%3$s</string>
+    <string name="extensionStoresScreen.trustStore.bodyChanged">The signing key for \"%1$s\" (%2$s) changed. Only trust this new key if you verified the change.\n\nCurrent signing key:\n%3$s\n\nNew signing key:\n%4$s</string>
 
       <!-- Reader section -->
     <string name="pref_fullscreen">Fullscreen</string>
@@ -1440,7 +1447,7 @@
     <string name="pref_translation_on_download">Translate chapters on download</string>
     <string name="pref_translation_on_download_summary">Detection / OCR / text removal run on-device; translation uses a cloud LLM</string>
     <string name="pref_translation_live">Live translation (as you read)</string>
-    <string name="pref_translation_live_summary">Online chapters translate the current page as you read. Downloaded and local chapters process saved pages in the background. Set up a translation server and on-device models first.</string>
+    <string name="pref_translation_live_summary">Chapters from online sources translate only the current page, including downloaded image folders. Local chapters process saved pages in the background. For archives downloaded from online sources, use the entire chapter option. Set up a translation server and on-device models first.</string>
     <string name="pref_translation_live_categories">Live translation categories</string>
     <string name="pref_translation_live_categories_message">Include categories = translate only those; exclude = skip them; none = all</string>
     <string name="pref_translation_live_inpaint_method">Live text removal</string>
@@ -1457,21 +1464,23 @@
     <string name="pref_translation_api_base_summary">Self-hosted / custom endpoint, e.g. http://192.168.1.5:8080/v1</string>
     <string name="pref_translation_api_key">API key (BYOK)</string>
     <string name="pref_translation_api_key_summary">%s key (encrypted on device)</string>
+    <string name="pref_translation_api_key_save_failed">Could not encrypt the API key. Existing key was kept.</string>
     <string name="pref_translation_model">Model</string>
     <string name="pref_translation_model_default_summary">Default: %s</string>
     <string name="pref_translation_fetch_models">↻ Fetch available models</string>
     <string name="pref_translation_fetch_models_summary">Fetch the provider\'s latest model list to pick from (enter the key first)</string>
     <string name="pref_translation_fetching">Fetching…</string>
-    <string name="pref_translation_fetch_models_empty">Couldn\'t fetch the model list; enter a model id manually</string>
+    <string name="pref_translation_fetch_models_empty">No models are available to select. Enter a model ID manually.</string>
+    <string name="pref_translation_fetch_models_invalid">The server returned an unreadable model list. Check the server address or enter a model ID manually.</string>
     <string name="pref_translation_pick_model">Select model (%d)</string>
     <string name="pref_translation_privacy">Privacy</string>
-    <string name="pref_translation_privacy_summary">Only OCR\'d text leaves the device — tap for the full disclosure</string>
-    <string name="pref_translation_privacy_full">When translating:\n• Only the OCR\'d text is sent to the LLM provider you configure (your own key, your own endpoint).\n• Images, detection, OCR, and text removal all run on your device and never leave it.\n• Your API key is encrypted on-device with the Android Keystore.\n• This app adds no analytics or telemetry.\n• What you send and your usage follow your chosen provider\'s terms; cloud translation may incur costs.</string>
+    <string name="pref_translation_privacy_summary">Your configured translation provider receives OCR text, effective terms, notes and style guidance. Images stay on your device. — tap for the full disclosure</string>
+    <string name="pref_translation_privacy_full">When translating:\n• Your configured translation provider receives OCR text, effective terms, notes and style guidance. Images stay on your device. You use your own key and endpoint.\n• Images, detection, OCR, and text removal all run on your device and never leave it.\n• Your API key is encrypted on-device with the Android Keystore.\n• This app adds no analytics or telemetry.\n• What you send and your usage follow your chosen provider\'s terms; cloud translation may incur costs.</string>
     <string name="pref_translation_model_status">Model status</string>
     <string name="pref_translation_model_status_checking">Checking…</string>
     <string name="pref_translation_model_status_missing">%1$s (missing = put the models in the storage models/ folder, or tap Download models)</string>
-    <string name="translation_models_outdated_action">Old-format models — the v2 engine can\'t use them. Go to Settings → Translation and tap “Update models” to re-download.</string>
-    <string name="translation_models_missing_action">No translation models yet. Go to Settings → Translation to download them.</string>
+    <string name="translation_models_outdated_action">Model files are missing or incompatible. Check models/ or update in Settings → Translation.</string>
+    <string name="translation_models_missing_action">Select the storage folder containing models/ or download models in Settings → Translation.</string>
     <string name="pref_translation_model_status_outdated">⚠️ Old-format models detected — translation is off until you update. The v2 engine needs the NCNN model set: tap “Update models” below to re-download.</string>
     <string name="pref_translation_download_models">Download models</string>
     <string name="pref_translation_update_models">Update models</string>
@@ -1527,8 +1536,8 @@
     <string name="pref_translation_use_bicubic_desc">How the OCR crop is resampled. Bicubic recovers small kana (so sentence-final negation isn\'t translated as the opposite); slightly slower than bilinear</string>
     <string name="pref_translation_interp_bicubic">Bicubic (recommended)</string>
     <string name="pref_translation_interp_bilinear">Bilinear</string>
-    <string name="pref_translation_dbnet_size">Detection size px</string>
-    <string name="pref_translation_dbnet_size_desc">Detection resolution; 768–1536. 1024 is the sweet spot; 960 is rough, 1280+ is slower and mis-reads, 768 misses text</string>
+    <string name="pref_translation_dbnet_size">Text detection size (px)</string>
+    <string name="pref_translation_dbnet_size_desc">The text detector scales the longer edge of the page to this size. The default is 1024 px. Larger sizes may take longer.</string>
     <!-- Yakuyomi: more advanced params (OCR sharpen / removal resolution+dilation / tate-chu-yoko / LLM temperature) -->
     <string name="pref_translation_ocr_unsharp">Sharpen OCR crop</string>
     <string name="pref_translation_ocr_unsharp_summary">Sharpens the OCR crop to counter the blur from upscaling narrow columns, recovering small kana that would otherwise be misread. On by default (no downside on lines that already read cleanly); off falls back to no sharpening, which is blurrier and can miss small kana.</string>
@@ -1547,8 +1556,10 @@
     <string name="pref_translation_share_diagnostic_log">Share diagnostic log</string>
     <string name="pref_translation_share_diagnostic_log_summary">Send the recorded log (previous and current launch), plus the system crash dump from the latest native crash if one happened in the last 7 days, so problems can be investigated</string>
     <string name="pref_translation_diagnostic_log_empty">No diagnostic log yet</string>
+    <string name="model_role_layout">Layout</string>
     <string name="model_role_detect">Detector</string>
     <string name="model_role_ocr">OCR</string>
+    <string name="model_role_mask">Removal mask</string>
     <string name="model_role_inpaint">Text removal</string>
     <!-- Yakuyomi: model auto-download (manager + notifications) -->
     <string name="model_dl_preparing">Preparing…</string>
@@ -1558,7 +1569,7 @@
     <string name="model_dl_failed">Unknown error</string>
     <string name="model_dl_notif_title">Downloading models %d%%</string>
     <string name="model_dl_notif_done">Models downloaded</string>
-    <string name="model_dl_notif_done_text">All 3 models are ready</string>
+    <string name="model_dl_notif_done_text">All 5 models are ready</string>
     <string name="model_dl_notif_failed">Model download failed</string>
     <!-- Yakuyomi: notification channel names (Downloader group) -->
     <string name="channel_translation_progress">Translation &amp; night reading</string>
@@ -1583,6 +1594,7 @@
     <string name="reader_translating_progress">Translating %1$d/%2$d</string>
     <string name="reader_translating">Translating</string>
     <string name="reader_translating_queued">Translation queued</string>
+    <string name="reader_translation_paused">Translation paused</string>
     <string name="reader_translate_this_page">Translate this page</string>
     <string name="reader_stop_page_translate">Stop translating this page</string>
     <string name="reader_download_translate_chapter">Download and translate entire chapter</string>
@@ -1591,6 +1603,11 @@
     <string name="reader_original_preview_summary">Compare with the original while keeping the saved translation.</string>
     <string name="reader_original_preview_unavailable">No readable original is saved for this page.</string>
     <string name="reader_processing_record">Saved processing record</string>
+    <string name="reader_diagnostic_save">Save diagnostic information</string>
+    <string name="reader_diagnostic_preparing">Preparing diagnostic information…</string>
+    <string name="reader_diagnostic_description">Save information to help investigate this page. Images, dialogue, server addresses and keys are excluded.</string>
+    <string name="reader_diagnostic_saved">Diagnostic information saved.</string>
+    <string name="reader_diagnostic_failed">Could not save diagnostic information. Open the page again and retry.</string>
     <string name="reader_processing_record_summary">View the result recorded when this page was processed.</string>
     <string name="reader_processing_record_missing">No saved processing record matches this page.</string>
     <string name="reader_processing_record_saved_snapshot">Result and page totals recorded at the time of processing.</string>
@@ -1776,13 +1793,18 @@
     <string name="translation_failure_server_http">The translation server returned an error. Check the server status.</string>
     <string name="translation_failure_server_request">The translation server rejected the request. Check the server and model settings.</string>
     <string name="translation_failure_server_response">The translation response format or region mapping was invalid. Try again.</string>
+    <string name="translation_failure_provider_configuration">The translation server address is invalid or no model is selected. Check Translation settings.</string>
     <string name="translation_failure_model_unavailable">Required models are unavailable. Check the model settings.</string>
     <string name="translation_failure_no_pages">No image pages were found in this chapter. Check the download.</string>
     <string name="translation_failure_ocr_pending">Some text could not be recognized. Saved translations are kept and you can try again.</string>
     <string name="translation_failure_image_read">The page image could not be read. Check the file format and storage access.</string>
+    <string name="translation_failure_source_image_unavailable">The original page image could not be loaded. Check the image source and try again.</string>
+    <string name="translation_failure_unsupported_page_format">Yomitori can display this image format. To save a translation, replace the affected page with a PNG or JPEG copy and retry.</string>
+    <string name="translation_failure_page_name_conflict">Pages share a name before the file extension. Give each page a distinct name and check its saved originals and materials before retrying.</string>
     <string name="translation_failure_original_missing">Processing requires the saved original. Check the original files.</string>
     <string name="translation_failure_original_ambiguous">The original could not be matched to this page. Restore the original before trying again.</string>
-    <string name="translation_failure_storage">The result could not be saved safely. Check free space and storage access.</string>
+    <string name="translation_failure_storage">Files could not be saved safely. Check free space and storage access.</string>
+    <string name="translation_failure_rerender_page">Some pages could not be restored or re-rendered. Check the saved originals and re-render materials, then retry.</string>
     <string name="translation_failure_render">Translated text could not be laid out. Check the text layout settings and try again.</string>
     <string name="translation_failure_inpaint">Text removal failed. Check the processing method and try again.</string>
     <string name="translation_failure_detect">Text region detection failed. Try again.</string>
@@ -1790,4 +1812,73 @@
     <string name="translation_failure_not_downloaded">The chapter files could not be found. Complete the download first.</string>
     <string name="translation_failure_multiple">Several errors prevented completion. Check the settings and chapter files before trying again.</string>
     <string name="translation_failure_unknown">Processing failed. Check the settings and files before trying again.</string>
+    <string name="translation_failure_server_output_limit">The translation server stopped at a length limit. Check the server’s generation and context limits, then retry.</string>
+    <string name="download_failure_http_auth">Source rejected access or login. Open in WebView to check cookies or verification.</string>
+    <string name="download_failure_http_not_found">Chapter or images could not be found on the source. Refresh chapters and check the source.</string>
+    <string name="download_failure_http_rate_limit">Too many requests to the source. Wait a moment before retrying.</string>
+    <string name="download_failure_http_server">The source server returned an error. Try again later.</string>
+    <string name="download_failure_http_request">The source rejected the download request. Open in WebView or refresh the chapter list.</string>
+    <string name="download_failure_dns">Could not resolve the source server address. Check your network or DNS settings.</string>
+    <string name="download_failure_timeout">The source server timed out before completing the download. Try again.</string>
+    <string name="download_failure_tls">Could not establish a secure connection to the source server. Check VPN, DNS, or WebView.</string>
+    <string name="download_failure_network">Network connection interrupted while downloading. Check your connection and try again.</string>
+    <string name="download_failure_invalid_image">Downloaded response was not a valid image (may be an error page or incomplete file).</string>
+    <string name="download_failure_no_pages">No pages were returned for this chapter. Open in WebView or refresh chapters.</string>
+    <string name="download_failure_disk_full">Not enough storage space to download this chapter.</string>
+    <string name="download_failure_storage">Could not write download files to storage. Check storage location and permissions.</string>
+    <string name="download_failure_multiple">Multiple page errors prevented download completion. Retry the failed download.</string>
+    <string name="download_failure_unknown">Unexpected download error. Try again.</string>
+    <string name="download_retry_series">Retry failed for series</string>
+    <string name="translation_retry_chapter">Retry chapter</string>
+    <string name="translation_master_disabled_hint">Translation is turned off. Enable Translation in Settings first.</string>
+    <string name="reader_retry_failed_action">Retry now</string>
+    <string name="translation_glossary_title">Translation glossary</string>
+    <string name="translation_glossary_default_title">Default translation glossary</string>
+    <string name="translation_glossary_title_count">Translation glossary\nTerms in use: %1$d</string>
+    <string name="translation_glossary_title_style_only">Translation glossary\nStyle guide active</string>
+    <string name="translation_glossary_summary_unavailable">Glossary unavailable</string>
+    <string name="translation_glossary_empty">No terms saved here</string>
+    <string name="translation_glossary_source">Source term</string>
+    <string name="translation_glossary_target">Translation</string>
+    <string name="translation_glossary_note">Note (optional)</string>
+    <string name="translation_glossary_style">Style and tone</string>
+    <string name="translation_glossary_style_hint">Describe the tone or level of politeness</string>
+    <string name="translation_glossary_style_inherited">Using the default style guide</string>
+    <string name="translation_glossary_style_override">Using this manga’s style guide</string>
+    <string name="translation_glossary_scope_summary">Local: %1$d · Inherited: %2$d · Overridden: %3$d</string>
+    <string name="translation_glossary_omitted">Default terms outside the request limit: %1$d</string>
+    <string name="translation_glossary_defaults_preview">Preview default terms</string>
+    <string name="translation_glossary_override_term">Override default term</string>
+    <string name="translation_glossary_add_term">Add term</string>
+    <string name="translation_glossary_edit_term">Edit term %1$d</string>
+    <string name="translation_glossary_delete_term">Delete term %1$d</string>
+    <string name="translation_glossary_import_terms">Import terms</string>
+    <string name="translation_glossary_export_terms">Export terms</string>
+    <string name="translation_glossary_bulk_label">Terms, one per line</string>
+    <string name="translation_glossary_bulk_hint">Source = Translation # Optional note</string>
+    <string name="translation_glossary_bulk_preview">Replace terms in this draft (%1$d)</string>
+    <string name="translation_glossary_bulk_error">Line %1$d: %2$s</string>
+    <string name="translation_glossary_more_errors">Additional errors: %1$d</string>
+    <string name="translation_glossary_invalid_line">Check the separators and escapes</string>
+    <string name="translation_glossary_required">Enter a source term and translation</string>
+    <string name="translation_glossary_invalid_text">Check the text encoding</string>
+    <string name="translation_glossary_field_limit">Maximum characters: %1$d</string>
+    <string name="translation_glossary_duplicate">Conflicting entries use the same source term</string>
+    <string name="translation_glossary_limit">The entry count or text size exceeds the limit</string>
+    <string name="translation_glossary_clear_manga">Clear this manga’s glossary</string>
+    <string name="translation_glossary_clear_global">Clear the default glossary</string>
+    <string name="translation_glossary_clear_manga_body">Remove this manga’s terms and style guide? Saved changes will restore the defaults.</string>
+    <string name="translation_glossary_clear_global_body">Remove all default terms and the default style guide?</string>
+    <string name="translation_glossary_discard">Discard unsaved changes?</string>
+    <string name="translation_glossary_discard_action">Discard</string>
+    <string name="translation_glossary_conflict">This glossary changed. Reload it before saving.</string>
+    <string name="translation_glossary_reload">Reload glossary</string>
+    <string name="translation_glossary_read_error">Could not read this glossary</string>
+    <string name="translation_glossary_save_error">Could not confirm that the glossary was saved</string>
+    <string name="translation_glossary_unsupported_version">This glossary needs a newer app version</string>
+    <string name="translation_glossary_cleanup_incomplete">Glossary files awaiting cleanup: %1$d</string>
+    <string name="translation_glossary_disclosure">Your configured translation provider receives OCR text, effective terms, notes and style guidance. Images stay on your device.</string>
+    <string name="translation_glossary_storage_help">Glossaries use private device storage without extra encryption. Library backups exclude glossaries. To move terms, use Export terms.</string>
+    <string name="translation_glossary_applies_next">Changes apply to new translation attempts. Translate a completed page again to update its wording.</string>
+    <string name="translation_failure_glossary_context_unavailable">The glossary could not be applied. The previous page was preserved.</string>
 </resources>

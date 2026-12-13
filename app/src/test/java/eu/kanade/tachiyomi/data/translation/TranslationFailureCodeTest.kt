@@ -11,12 +11,26 @@ import org.junit.jupiter.api.Test
 
 class TranslationFailureCodeTest {
     @Test
+    fun glossaryFailureWireRoundTripAndMixedQueueErrors() {
+        val code = TranslationFailureCode.GLOSSARY_CONTEXT_UNAVAILABLE
+        assertEquals(code, TranslationFailureCode.fromWire("glossary_context_unavailable"))
+        assertEquals(code, TranslationFailureCode.merge(code, code))
+        assertEquals(
+            TranslationFailureCode.MULTIPLE,
+            TranslationFailureCode.merge(code, TranslationFailureCode.STORAGE),
+        )
+    }
+
+    @Test
     fun `wire vocabulary stays stable and round trips without raw diagnostic text`() {
         val expected = listOf(
             "server_dns", "server_connection", "server_timeout", "server_tls", "server_auth",
-            "server_rate_limit", "server_http", "server_request", "server_response", "model_unavailable",
+            "server_rate_limit", "server_http", "server_request", "server_response", "provider_configuration",
+            "model_unavailable",
             "no_pages", "ocr_pending", "image_read", "original_missing", "original_ambiguous", "storage",
-            "render", "inpaint", "detect", "ocr", "not_downloaded", "multiple", "unknown",
+            "glossary_context_unavailable", "render", "inpaint", "detect", "ocr", "not_downloaded", "multiple",
+            "unknown", "server_output_limit", "rerender_page", "source_image_unavailable", "page_name_conflict",
+            "unsupported_page_format",
         )
         assertEquals(expected, TranslationFailureCode.entries.map { it.wireValue })
         assertEquals(expected.size, expected.toSet().size)
@@ -72,6 +86,7 @@ class TranslationFailureCodeTest {
             FailureKind.HTTP_REQUEST to TranslationFailureCode.SERVER_REQUEST,
             FailureKind.INVALID_RESPONSE to TranslationFailureCode.SERVER_RESPONSE,
             FailureKind.UNKNOWN to TranslationFailureCode.UNKNOWN,
+            FailureKind.OUTPUT_LIMIT to TranslationFailureCode.SERVER_OUTPUT_LIMIT,
         )
         expected.forEach { (kind, code) ->
             assertEquals(

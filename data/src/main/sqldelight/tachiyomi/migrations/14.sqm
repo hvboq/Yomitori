@@ -1,0 +1,6 @@
+import kotlin.Boolean;
+
+-- Pre-change rows have no provenance separating user-approved stores from backup-restored
+-- or auto-rotated signers, so migrated rows start unapproved with their hash preserved for review.
+ALTER TABLE extension_store ADD COLUMN is_signing_key_trusted INTEGER AS Boolean DEFAULT 0 NOT NULL;
+ALTER TABLE extension_store ADD COLUMN pending_signing_key TEXT;

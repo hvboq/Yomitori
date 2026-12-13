@@ -34,7 +34,7 @@ OCR은 일부 글자를 놓치거나 잘못 읽을 수 있고, 번역 품질과 
 
 ## 개발과 출처
 
-현재 소스 버전은 `0.23.0-yomitori.51`(`versionCode 117`)입니다. 하위 모듈을 포함해 복제해야 합니다.
+현재 소스 버전은 `0.23.0-yomitori.60`(`versionCode 126`)입니다. 하위 모듈을 포함해 복제해야 합니다.
 
 ```sh
 git clone --recurse-submodules https://github.com/hvboq/Yomitori.git

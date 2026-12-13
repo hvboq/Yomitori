@@ -327,10 +327,7 @@ class AvifTranslationFlowTest {
             override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
                 target.getSharedPreferences(statsName, mode)
         }
-        val storageField = TranslationEngineConfig::class.java.getDeclaredField("storagePreferences").apply {
-            isAccessible = true
-        }
-        val previousStorage = storageField.get(TranslationEngineConfig)
+        val previousStorage = TranslationEngineConfig.storagePreferencesOverride
         val privateStorage = StoragePreferences(
             object : FolderProvider {
                 override fun directory(): File = directory
@@ -350,8 +347,8 @@ class AvifTranslationFlowTest {
             assertEquals("This regression requires actual platform AVIF decoding", "image/avif", bounds.outMimeType)
             assertWhiteAvif(avif)
             requireSharedIdle(target)
-            storageField.set(TranslationEngineConfig, privateStorage)
-            assertSame(privateStorage, storageField.get(TranslationEngineConfig))
+            TranslationEngineConfig.storagePreferencesOverride = privateStorage
+            assertSame(privateStorage, TranslationEngineConfig.storagePreferences)
             // These six owned bytes satisfy only the model-presence gate. The warmed fake engine
             // is injected before translation; no model parser, native model or server is used.
             val models = File(files, "models").apply { check(mkdir()) }
@@ -367,8 +364,8 @@ class AvifTranslationFlowTest {
                 withContext(NonCancellable) { fixture?.close() }
             } finally {
                 try {
-                    storageField.set(TranslationEngineConfig, previousStorage)
-                    assertSame(previousStorage, storageField.get(TranslationEngineConfig))
+                    TranslationEngineConfig.storagePreferencesOverride = previousStorage
+                    assertSame(previousStorage, TranslationEngineConfig.storagePreferencesOverride)
                 } finally {
                     check(directory.canonicalFile.parentFile == target.cacheDir.canonicalFile)
                     check(directory.deleteRecursively()) { "Cannot remove owned AVIF fixture" }
@@ -411,7 +408,7 @@ class AvifTranslationFlowTest {
 
     private class Fixture(val context: Context, val directory: File, val avif: ByteArray) {
         val engine = ScriptedEngine()
-        private val preferences = TranslationPreferences(InMemoryPreferenceStore())
+        private val preferences = TranslationPreferences(fixtureProviderStore("avif-translation-flow"))
         private val service = TranslationEngineService(context).also {
             serviceField("translationPreferences").set(it, preferences)
             val signature = TranslationEngineService::class.java.getDeclaredMethod(

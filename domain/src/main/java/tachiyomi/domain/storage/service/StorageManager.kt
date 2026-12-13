@@ -22,6 +22,7 @@ class StorageManager(
 
     private val scope = CoroutineScope(Dispatchers.IO)
 
+    @Volatile
     private var baseDir: UniFile? = getBaseDir(storagePreferences.baseStorageDirectory.get())
 
     private val _changes: Channel<Unit> = Channel(Channel.UNLIMITED)
@@ -33,14 +34,15 @@ class StorageManager(
             .drop(1)
             .distinctUntilChanged()
             .onEach { uri ->
-                baseDir = getBaseDir(uri)
-                baseDir?.let { parent ->
+                val resolved = getBaseDir(uri)
+                resolved?.let { parent ->
                     parent.createDirectory(AUTOMATIC_BACKUPS_PATH)
                     parent.createDirectory(LOCAL_SOURCE_PATH)
                     parent.createDirectory(DOWNLOADS_PATH).also {
                         DiskUtil.createNoMediaFile(it, context)
                     }
                 }
+                baseDir = resolved
                 _changes.send(Unit)
             }
             .launchIn(scope)
@@ -51,12 +53,21 @@ class StorageManager(
             .takeIf { it?.exists() == true }
     }
 
+    fun getBaseDirectory(): UniFile? {
+        return baseDir
+    }
+
     fun getAutomaticBackupsDirectory(): UniFile? {
         return baseDir?.createDirectory(AUTOMATIC_BACKUPS_PATH)
     }
 
     fun getDownloadsDirectory(): UniFile? {
         return baseDir?.createDirectory(DOWNLOADS_PATH)
+    }
+
+    /** Read-only diagnostics must not create a downloads directory or its .nomedia marker. */
+    fun peekDownloadsDirectory(): UniFile? {
+        return baseDir?.findFile(DOWNLOADS_PATH)?.takeIf { it.isDirectory }
     }
 
     fun getLocalSourceDirectory(): UniFile? {

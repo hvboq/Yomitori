@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import mihon.core.viewmodel.StateViewModel
 import mihon.domain.extension.interactor.AddExtensionStore
+import mihon.domain.extension.interactor.ApproveExtensionStoreSigningKey
 import mihon.domain.extension.interactor.GetExtensionStores
 import mihon.domain.extension.interactor.RemoveExtensionStore
 import mihon.domain.extension.interactor.UpdateExtensionStores
@@ -22,6 +23,7 @@ class ExtensionStoresViewModel(
     private val removeExtensionStore: RemoveExtensionStore = Injekt.get(),
     private val updateExtensionStores: UpdateExtensionStores = Injekt.get(),
     private val extensionManager: ExtensionManager = Injekt.get(),
+    private val approveExtensionStoreSigningKey: ApproveExtensionStoreSigningKey = Injekt.get(),
 ) : StateViewModel<ExtensionStoreScreenState>(ExtensionStoreScreenState.Loading) {
 
     private inline fun updateSuccessState(
@@ -91,6 +93,44 @@ class ExtensionStoresViewModel(
     }
 
     /**
+     * Explicitly approves a restored or rotated signing key for a store.
+     */
+    fun trustRepoSigningKey(indexUrl: String, expectedSigningKey: String) {
+        viewModelScope.launchIO {
+            updateSuccessState {
+                it.copy(
+                    dialog = when (it.dialog) {
+                        is ExtensionStoreDialog.Trust -> it.dialog.copy(
+                            processing = true,
+                            errorMessage = null,
+                        )
+                        else -> it.dialog
+                    },
+                )
+            }
+            approveExtensionStoreSigningKey(indexUrl, expectedSigningKey)
+                .onSuccess {
+                    dismissDialog()
+                    updateExtensionStores()
+                    extensionManager.findAvailableExtensions()
+                }
+                .onFailure { throwable ->
+                    updateSuccessState {
+                        it.copy(
+                            dialog = when (it.dialog) {
+                                is ExtensionStoreDialog.Trust -> it.dialog.copy(
+                                    processing = false,
+                                    errorMessage = throwable.message ?: "unknown error",
+                                )
+                                else -> it.dialog
+                            },
+                        )
+                    }
+                }
+        }
+    }
+
+    /**
      * Refreshes information for each repository.
      */
     fun refreshRepos() {
@@ -140,6 +180,12 @@ class ExtensionStoresViewModel(
 sealed class ExtensionStoreDialog {
     data class Create(val processing: Boolean = false, val errorMessage: String? = null) : ExtensionStoreDialog()
     data class Delete(val store: ExtensionStore) : ExtensionStoreDialog()
+    data class Trust(
+        val store: ExtensionStore,
+        val expectedSigningKey: String,
+        val processing: Boolean = false,
+        val errorMessage: String? = null,
+    ) : ExtensionStoreDialog()
     data class Confirm(
         val url: String,
         val alreadyExists: Boolean = false,

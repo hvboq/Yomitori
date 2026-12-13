@@ -45,6 +45,122 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(AndroidJUnit4::class)
 class OnlineSelectedPageLoaderTest {
     @Test
+    fun passiveRevisitRefreshesAnExternalSaveOnceAndKeepsOriginalPreview() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val calls = AtomicInteger()
+            val session = fixture.session(count = 2) { _, _ ->
+                calls.incrementAndGet()
+                PageTranslator.SinglePageResult.SKIPPED
+            }
+            val loader = session.loader
+            val (page, neighbor) = session.pages
+            val load = launch(Dispatchers.IO) { loader.loadPage(page) }
+            try {
+                ready(page)
+                ready(neighbor)
+                loader.select(page, translate = false)
+                OnlineSelectedPageFixture.settled(loader)
+                val stored = checkNotNull(loader.resolvePage(page))
+                val original = OnlineSelectedPageFixture.original(0)
+                var previousBytes = original
+                for (preview in listOf(false, true)) {
+                    if (preview) {
+                        withContext(Dispatchers.Main.immediate) { page.showOriginalPreview { original.inputStream() } }
+                    }
+                    val before = page.reloadFlow.value
+                    loader.select(neighbor, translate = false)
+                    OnlineSelectedPageFixture.settled(loader)
+                    fixture.complete(stored, if (preview) 1 else 0)
+                    val saved = stored.pageFile.openInputStream().use { it.readBytes() }
+                    assertFalse(previousBytes.contentEquals(saved))
+                    previousBytes = saved
+                    repeat(2) {
+                        loader.select(page, translate = false)
+                        OnlineSelectedPageFixture.settled(loader)
+                        assertEquals(if (preview) before else before + 1, page.reloadFlow.value)
+                        assertEquals(preview, page.isOriginalPreview)
+                        assertArrayEquals(
+                            if (preview) original else saved,
+                            checkNotNull(page.displayStream).invoke().use { it.readBytes() },
+                        )
+                        assertArrayEquals(saved, checkNotNull(page.stream).invoke().use { it.readBytes() })
+                        loader.select(neighbor, translate = false)
+                        OnlineSelectedPageFixture.settled(loader)
+                    }
+                }
+                assertEquals(listOf(0, 1), session.imageRequests.sorted())
+                assertEquals(0, calls.get())
+            } finally {
+                load.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun skippedRetryKeepsOriginalPreviewUntilTheDisplayChanges() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val attempts = AtomicInteger()
+            val session = fixture.sessionDetailed(count = 1) { _, stored ->
+                val attempt = attempts.incrementAndGet()
+                check(attempt in 1..2) { "Unexpected automatic processing after retry" }
+                if (attempt == 2) fixture.complete(stored, 1)
+                PageTranslator.SinglePageOutcome(
+                    PageTranslator.SinglePageResult.SKIPPED,
+                    displayChanged = attempt == 2,
+                )
+            }
+            val loader = session.loader
+            val page = session.pages.single()
+            val load = launch(Dispatchers.IO) { loader.loadPage(page) }
+            try {
+                ready(page)
+                loader.select(page, translate = false)
+                await { loader.resolvePage(page) != null }
+                OnlineSelectedPageFixture.settled(loader)
+                assertEquals(0, attempts.get())
+                val stored = checkNotNull(loader.resolvePage(page))
+                val displayFile = File(checkNotNull(stored.pageFile.uri.path))
+                val sourceFile = File(checkNotNull(stored.chapterDir.uri.path), "source.bin")
+                val original = OnlineSelectedPageFixture.original(0)
+                fixture.complete(stored, 0)
+                val initialDisplay = displayFile.readBytes()
+                assertFalse(original.contentEquals(initialDisplay))
+                withContext(Dispatchers.Main.immediate) {
+                    page.showOriginalPreview { original.inputStream() }
+                }
+                val reloadBeforeRetry = page.reloadFlow.value
+                assertTrue(page.isOriginalPreview)
+                assertArrayEquals(original, checkNotNull(page.displayStream).invoke().use { it.readBytes() })
+
+                loader.select(page, translate = true, explicitRetry = true, retryVersion = 1)
+                finished(loader, 0, PageTranslator.SinglePageResult.SKIPPED, retryVersion = 1)
+                OnlineSelectedPageFixture.settled(loader)
+                assertEquals(1, attempts.get())
+                assertTrue(page.isOriginalPreview)
+                assertEquals(reloadBeforeRetry, page.reloadFlow.value)
+                assertArrayEquals(original, checkNotNull(page.displayStream).invoke().use { it.readBytes() })
+                assertArrayEquals(initialDisplay, displayFile.readBytes())
+                assertArrayEquals(original, sourceFile.readBytes())
+
+                loader.select(page, translate = true, explicitRetry = true, retryVersion = 2)
+                finished(loader, 0, PageTranslator.SinglePageResult.SKIPPED, retryVersion = 2)
+                OnlineSelectedPageFixture.settled(loader)
+                assertEquals(2, attempts.get())
+                assertFalse(page.isOriginalPreview)
+                assertTrue(page.reloadFlow.value > reloadBeforeRetry)
+                val changedDisplay = displayFile.readBytes()
+                assertFalse(initialDisplay.contentEquals(changedDisplay))
+                assertArrayEquals(changedDisplay, checkNotNull(page.displayStream).invoke().use { it.readBytes() })
+                assertArrayEquals(original, sourceFile.readBytes())
+                assertEquals(stored.pageFile.uri, page.uri)
+                assertEquals(listOf(0), session.imageRequests.toList())
+            } finally {
+                load.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun timeoutTerminalReplayKeepsCurrentTokenAndRetryClearsTheCause() = runBlocking {
         val retryResults = listOf(PageTranslator.SinglePageResult.SKIPPED, PageTranslator.SinglePageResult.TRANSLATED)
         for (retryResult in retryResults) {
@@ -205,15 +321,62 @@ class OnlineSelectedPageLoaderTest {
                 OnlineSelectedPageFixture.settled(loader)
                 assertEquals(listOf(0, 1), calls.toList())
 
+                // A saved original can restore display readiness locally on an explicit translation retry.
+                val imageRequests = session.imageRequests.toList()
+                pages[0].status = Page.State.Error(IllegalStateException("Fixture display failure"))
                 loader.select(pages[0], translate = true, explicitRetry = true, retryVersion = 24)
                 finished(loader, 0, PageTranslator.SinglePageResult.SKIPPED, retryVersion = 24)
                 OnlineSelectedPageFixture.settled(loader)
+                assertEquals(imageRequests, session.imageRequests.toList())
+                assertEquals(Page.State.Ready, pages[0].status)
                 assertEquals(listOf(0, 1, 0), calls.toList())
                 loader.select(pages[1], translate = true)
                 finished(loader, 1, PageTranslator.SinglePageResult.SKIPPED, retryVersion = 0)
                 OnlineSelectedPageFixture.settled(loader)
                 assertEquals(listOf(0, 1, 0), calls.toList())
             } finally {
+                load.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun cancelledQueuedRefreshDoesNotFetchAndNextRefreshWaitsForReplacement() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val firstRequest = CountDownLatch(1)
+            val releaseFirst = CountDownLatch(1)
+            val replacement = CountDownLatch(1)
+            val releaseReplacement = CountDownLatch(1)
+            val session = fixture.session(
+                count = 1,
+                beforeImageResponse = {
+                    if (firstRequest.count > 0) {
+                        firstRequest.countDown()
+                        check(releaseFirst.await(10, TimeUnit.SECONDS))
+                    } else {
+                        replacement.countDown()
+                        check(releaseReplacement.await(10, TimeUnit.SECONDS))
+                    }
+                },
+            ) { _, _ -> error("HTTP refresh must not request translation") }
+            val page = session.pages.single()
+            val load = launch(Dispatchers.IO) { session.http.loadPage(page) }
+            try {
+                assertTrue(firstRequest.await(5, TimeUnit.SECONDS))
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.http.refreshInvalidOriginal(page)
+                }.cancelAndJoin()
+                val refresh = async(start = CoroutineStart.UNDISPATCHED) { session.http.refreshInvalidOriginal(page) }
+                releaseFirst.countDown()
+                assertTrue(replacement.await(5, TimeUnit.SECONDS))
+                assertFalse(refresh.isCompleted)
+                releaseReplacement.countDown()
+                withTimeout(5000) { refresh.await() }
+                assertEquals(Page.State.Ready, page.status)
+                assertEquals(listOf(0, 0), session.imageRequests.toList())
+            } finally {
+                releaseFirst.countDown()
+                releaseReplacement.countDown()
                 load.cancelAndJoin()
             }
         }
@@ -628,8 +791,14 @@ class OnlineSelectedPageLoaderTest {
                     val reloadAfterCapture = firstPage.reloadFlow.value
                     val stored = checkNotNull(first.loader.resolvePage(firstPage))
                     val directory = File(checkNotNull(stored.chapterDir.uri.path))
+                    val otherUri = stored.pageFile.uri.buildUpon().appendPath("old").build()
+                    assertFalse(
+                        first.loader.withPageOperation(firstPage, otherUri) {
+                            error("An operation for another cache URI reached the current page")
+                        },
+                    )
                     val manual = async(Dispatchers.IO) {
-                        first.loader.withPageOperation(firstPage) {
+                        first.loader.withPageOperation(firstPage, stored.pageFile.uri) {
                             val concurrent = active.incrementAndGet()
                             maximum.updateAndGet { maxOf(it, concurrent) }
                             manualCalls.incrementAndGet()
@@ -715,6 +884,55 @@ class OnlineSelectedPageLoaderTest {
                     OnlineSelectedPageFixture.original(0),
                     File(checkNotNull(stored.pageFile.uri.path)).readBytes(),
                 )
+            } finally {
+                load.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun tooManyPixelsFailureAfterAttemptRegistrationReplaysTooLargeInsteadOfNotTranslated() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val calls = CopyOnWriteArrayList<Int>()
+            val session = fixture.session(count = 2) { index, _ ->
+                calls += index
+                if (index == 0) {
+                    throw OnlinePageCache.TooManyPixels()
+                }
+                PageTranslator.SinglePageResult.SKIPPED
+            }
+            val loader = session.loader
+            val (first, neighbor) = session.pages
+            val load = launch(Dispatchers.IO) { loader.loadPage(first) }
+            try {
+                ready(first)
+                ready(neighbor)
+                loader.select(first, translate = true, retryVersion = 1)
+                val firstFailed = finished(
+                    loader,
+                    0,
+                    PageTranslator.SinglePageResult.TOO_LARGE,
+                    retryVersion = 1,
+                    expectedStage = OnlineTranslatedPageLoader.Stage.FAILED,
+                )
+                OnlineSelectedPageFixture.settled(loader)
+                assertNull(firstFailed.failureCode)
+
+                loader.select(neighbor, translate = true)
+                finished(loader, 1, PageTranslator.SinglePageResult.SKIPPED, retryVersion = 0)
+                OnlineSelectedPageFixture.settled(loader)
+
+                loader.select(first, translate = true, retryVersion = 2)
+                val replayed = finished(
+                    loader,
+                    0,
+                    PageTranslator.SinglePageResult.TOO_LARGE,
+                    retryVersion = 2,
+                    expectedStage = OnlineTranslatedPageLoader.Stage.FAILED,
+                )
+                OnlineSelectedPageFixture.settled(loader)
+                assertNull(replayed.failureCode)
+                assertEquals(listOf(0, 1), calls.toList())
             } finally {
                 load.cancelAndJoin()
             }

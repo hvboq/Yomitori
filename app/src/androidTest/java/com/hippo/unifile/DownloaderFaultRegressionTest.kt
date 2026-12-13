@@ -225,6 +225,76 @@ class DownloaderFaultRegressionTest {
     }
 
     @Test(timeout = 60_000)
+    fun rejectedRangeRetriesAFullImageWithoutDeletingTheTemporaryFile(): Unit = runBlocking {
+        withFixture("rejectedRangeRetriesAFullImageWithoutDeletingTheTemporaryFile") { fixture, report ->
+            val originalSource = source(fixture)
+            val png = png(fixture)
+            val prefix = png.copyOf(8)
+            val directory = caseDirectory(fixture, "rejected-range")
+            val temporary = File(directory, "001.tmp").apply { writeBytes(prefix) }
+            val siblingBytes = byteArrayOf(4, 8, 15, 16)
+            val sibling = File(directory, "unrelated.bin").apply { writeBytes(siblingBytes) }
+            val siblingModified = sibling.lastModified()
+            val faults = ImageRenameFaults(refuseRename = false, refuseDelete = true)
+            val wrapped = FaultUniFile(requireNotNull(UniFile.fromFile(directory)), faults)
+            assertFalse("DL_FAULT_RANGE_TEMP_DELETE_REFUSED", requireNotNull(wrapped.findFile("001.tmp")).delete())
+            assertEquals("DL_FAULT_RANGE_DELETE_FAULT_PROVEN", 1, faults.deleteRefusals.get())
+            assertArrayEquals("DL_FAULT_RANGE_PREFIX_SURVIVES_REFUSED_DELETE", prefix, temporary.readBytes())
+            val ranges = mutableListOf<String?>()
+            val closedResponses = mutableListOf<CompletableDeferred<Unit>>()
+            val prefixBeforeFullResponse = AtomicReference(false)
+            val transport = originalSource.client.newBuilder().addNetworkInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                val range = response.request.header("Range")
+                ranges += range
+                response.close()
+                if (range == null) prefixBeforeFullResponse.set(temporary.readBytes().contentEquals(prefix))
+                val body = if (range != null) byteArrayOf() else png
+                val closed = CompletableDeferred<Unit>().also { closedResponses += it }
+                response.newBuilder().code(if (range != null) 416 else 200)
+                    .message(if (range != null) "Range Not Satisfiable" else "OK")
+                    .header("Content-Length", body.size.toString())
+                    .apply {
+                        if (range != null) {
+                            header("Content-Range", "bytes */${png.size}")
+                        } else {
+                            removeHeader("Content-Range")
+                        }
+                    }
+                    .body(observeClose(body.toResponseBody("image/png".toMediaType()), closed))
+                    .build()
+            }.build()
+            val page = Page(0, originalSource.baseUrl + "/image/1.png", originalSource.baseUrl + "/image/1.png")
+            invokeSuspend(
+                downloader(fixture),
+                "getOrDownloadImage",
+                page,
+                download(fixture, sourceWithClient(originalSource, transport), page),
+                wrapped,
+            )
+            report.put("requestedRanges", JSONArray(ranges.map { it ?: JSONObject.NULL }))
+                .put("temporaryDeleteRefusals", faults.deleteRefusals.get())
+                .put("prefixPreservedBeforeFullResponse", prefixBeforeFullResponse.get())
+                .put("responseBodies", closedResponses.size)
+                .put("allResponseBodiesClosed", closedResponses.all { it.isCompleted })
+                .put("pageReady", page.status == Page.State.Ready)
+                .put("networkResponseFaultInjection", true).put("actualServerSent416", false)
+                .put("rawFileStorage", true).put("publicQueueEntry", false)
+            emit(report)
+            assertEquals("DL_FAULT_RANGE_RETRY_FULL_REQUEST", listOf("bytes=${prefix.size}-", null), ranges)
+            assertEquals("DL_FAULT_RANGE_NO_PRODUCT_DELETE", 1, faults.deleteRefusals.get())
+            assertTrue("DL_FAULT_RANGE_PREFIX_RETAINED_UNTIL_FULL_RESPONSE", prefixBeforeFullResponse.get())
+            assertEquals("DL_FAULT_RANGE_BOTH_RESPONSE_BODIES_OBSERVED", 2, closedResponses.size)
+            assertTrue("DL_FAULT_RANGE_BOTH_RESPONSE_BODIES_CLOSED", closedResponses.all { it.isCompleted })
+            assertEquals("DL_FAULT_RANGE_READY", Page.State.Ready, page.status)
+            assertArrayEquals("DL_FAULT_RANGE_COMPLETE_BYTES", png, File(directory, "001.png").readBytes())
+            assertFalse("DL_FAULT_RANGE_NO_TEMP_AFTER_PUBLICATION", temporary.exists())
+            assertArrayEquals("DL_FAULT_RANGE_UNRELATED_BYTES", siblingBytes, sibling.readBytes())
+            assertEquals("DL_FAULT_RANGE_UNRELATED_MTIME", siblingModified, sibling.lastModified())
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun pauseThenStartNeverRequestsReplacementBeforePreviousWriterDrains(): Unit = runBlocking {
         pauseStartCase("pauseThenStartNeverRequestsReplacementBeforePreviousWriterDrains", restarts = 1)
     }
@@ -457,15 +527,27 @@ class DownloaderFaultRegressionTest {
         val declaredLength: Long? = null,
     )
 
-    private class ImageRenameFaults(private val refuseRename: Boolean = true) {
+    private class ImageRenameFaults(
+        private val refuseRename: Boolean = true,
+        private val refuseDelete: Boolean = false,
+    ) {
         var refusals = 0
         val appendOpens = AtomicInteger()
+        val deleteRefusals = AtomicInteger()
         fun rename(file: UniFile, name: String): Boolean {
             if (refuseRename && file.name == "001.tmp" && name == "001.png") {
                 refusals++
                 return false
             }
             return file.renameTo(name)
+        }
+
+        fun delete(file: UniFile): Boolean {
+            if (refuseDelete && file.name == "001.tmp") {
+                deleteRefusals.incrementAndGet()
+                return false
+            }
+            return file.delete()
         }
     }
 
@@ -484,7 +566,7 @@ class DownloaderFaultRegressionTest {
         override fun length(): Long = delegate.length()
         override fun canRead(): Boolean = delegate.canRead()
         override fun canWrite(): Boolean = delegate.canWrite()
-        override fun delete(): Boolean = delegate.delete()
+        override fun delete(): Boolean = faults.delete(delegate)
         override fun exists(): Boolean = delegate.exists()
         override fun listFiles(): Array<UniFile>? = delegate.listFiles()?.map {
             requireNotNull(wrap(it))

@@ -20,6 +20,7 @@ class WebtoonFrame(context: Context) : FrameLayout(context) {
      * Scale detector, either with pinch or quick scale.
      */
     private val scaleDetector = ScaleGestureDetector(context, ScaleListener())
+    private var multiTouch = false
 
     /**
      * Fling detector.
@@ -49,6 +50,7 @@ class WebtoonFrame(context: Context) : FrameLayout(context) {
      * Dispatches a touch event to the detectors.
      */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        multiTouch = ev.pointerCount > 1
         scaleDetector.onTouchEvent(ev)
         flingDetector.onTouchEvent(ev)
 
@@ -74,13 +76,30 @@ class WebtoonFrame(context: Context) : FrameLayout(context) {
      * Scale listener used to delegate events to the recycler view.
      */
     inner class ScaleListener : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        private var previousFocusX = 0f
+        private var previousFocusY = 0f
+
         override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            previousFocusX = detector.focusX
+            previousFocusY = detector.focusY
             recycler?.onScaleBegin()
             return true
         }
 
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            recycler?.onScale(detector.scaleFactor)
+            if (multiTouch) {
+                recycler?.onPinch(
+                    detector.scaleFactor,
+                    previousFocusX,
+                    previousFocusY,
+                    detector.focusX,
+                    detector.focusY,
+                )
+                previousFocusX = detector.focusX
+                previousFocusY = detector.focusY
+            } else {
+                recycler?.onScale(detector.scaleFactor)
+            }
             return true
         }
 

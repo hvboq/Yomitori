@@ -7,12 +7,14 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Bundle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkManager
 import app.cash.sqldelight.async.coroutines.await
 import app.cash.sqldelight.db.SqlDriver
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -25,10 +27,21 @@ import eu.kanade.tachiyomi.data.translation.TranslationStatsStore
 import eu.kanade.tachiyomi.data.translation.TranslationStore
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.ui.reader.loader.OnlineTranslatedPageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.PageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.StoredPageTranslationController
+import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
+import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,12 +95,424 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
-/** Actual bounded loopback LLM HTTP, scripted inference, real page storage and singleton queue. */
+/** Typed preflight and bounded loopback HTTP with scripted inference, real storage and queue. */
 @RunWith(AndroidJUnit4::class)
 class TranslationFailureFlowTest {
+    @Test(timeout = 120_000)
+    fun lengthCompletionKeepsTypedCodeThroughDetailedResultStoreAndExplicitRetry(): Unit = runBlocking {
+        var completed = false
+        var fixtureCleanupCompleted = false
+        var firstFailureCode: String? = null
+        var firstPostVerified = false
+        var failedSourcePreserved = false
+        try {
+            withTranslationFailureFixture(onClosed = { fixtureCleanupCompleted = true }) { f ->
+                val original = f.page.readBytes()
+                var failedMaterials: Map<String, String>
+                FailureLoopbackServer(200, validResponse = true, finishReason = "length").use { server ->
+                    f.settings.set(f.preferences.provider, "custom")
+                    f.settings.set(f.preferences.apiBase, server.url)
+                    f.settings.set(f.preferences.model, "neutral-failure-fixture")
+                    val engine = FailureHttpEngine(server, FAILURE_QUERIES)
+                    f.installAndRun(engine) {
+                        f.manager.translate(f.manga, listOf(f.chapter), method = FAILURE_METHOD)
+                    }
+                    failureAwait {
+                        f.manager.queueState.value.singleOrNull()?.let {
+                            it.chapter.id == f.chapter.id && it.status == TranslationItem.Status.ERROR
+                        } == true
+                    }
+                    f.joinDrain()
+                    server.assertRequests(FAILURE_QUERIES)
+                    assertEquals("LENGTH_ONE_LOGICAL_ENGINE_ATTEMPT", 1, engine.calls)
+                    firstPostVerified = true
+                    assertArrayEquals(
+                        "LENGTH_INCOMPLETE_RESPONSE_DOES_NOT_REPLACE_SOURCE",
+                        original,
+                        f.page.readBytes(),
+                    )
+                    f.assertOriginalAndPartialPreserved()
+                    failedSourcePreserved = true
+                    firstFailureCode = f.manager.queueState.value.single().failureCode?.wireValue
+                    assertEquals(
+                        "LENGTH_COMPLETION_FAILURE_CODE",
+                        TranslationFailureCode.SERVER_OUTPUT_LIMIT,
+                        f.manager.queueState.value.single().failureCode,
+                    )
+                    f.awaitError(TranslationFailureCode.SERVER_OUTPUT_LIMIT)
+                    val diagnostic = File(f.page.parentFile, ".yakuyomi_errors.txt").readText()
+                    assertTrue(diagnostic.endsWith("[failure=server_output_limit]"))
+                    assertFalse(diagnostic.contains(FAILURE_QUERIES.first()))
+                    assertFalse(diagnostic.contains(FAILURE_CANARY))
+                    val saved = requireNotNull(f.queuePreferences.getString("0", null))
+                    assertEquals("server_output_limit", JSONObject(saved).getString("failureCode"))
+                    assertEquals(TranslationFailureCode.SERVER_OUTPUT_LIMIT, f.store.restore().single().failureCode)
+                    failedMaterials = f.protectedHashes()
+
+                    // Rehydrate the same typed error through the actual Store/Manager restore path.
+                    // An errored entry is replayed without another engine/HTTP attempt.
+                    f.manager.cancelPendingTranslation(f.chapter.id)
+                    failureAwait { f.manager.queueState.value.isEmpty() }
+                    f.joinDrain()
+                    check(f.queuePreferences.edit().putString("0", saved).commit())
+                    failureField(f.manager, "restored").setBoolean(f.manager, false)
+                    f.manager.ensureRestored()
+                    f.awaitError(TranslationFailureCode.SERVER_OUTPUT_LIMIT)
+                    f.joinDrain()
+                    assertEquals("LENGTH_RESTORE_DOES_NOT_AUTOMATICALLY_RESEND", 1, engine.calls)
+                    server.assertRequests(FAILURE_QUERIES)
+                    assertEquals("LENGTH_RESTORE_PRESERVES_PAGE_MATERIALS", failedMaterials, f.protectedHashes())
+                    f.assertOriginalAndPartialPreserved()
+                }
+                f.service.shutdown()
+
+                FailureLoopbackServer(200, validResponse = true).use { server ->
+                    f.settings.set(f.preferences.apiBase, server.url)
+                    val retryEntered = CompletableDeferred<Unit>()
+                    val releaseRetry = CompletableDeferred<Unit>()
+                    val engine = FailureHttpEngine(
+                        server,
+                        FAILURE_QUERIES,
+                        successfulResult = { translations ->
+                            assertEquals(listOf("합성 첫 문장입니다.", "합성 둘째 문장입니다."), translations)
+                            // Rendering is deliberately scripted; the real LLM response must first validate.
+                            PageResult.Translated(
+                                Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) },
+                                PageStats(2, 2, 0, 0, 0, 0, 0, 0),
+                            )
+                        },
+                        beforeAttempt = {
+                            retryEntered.complete(Unit)
+                            releaseRetry.await()
+                        },
+                    )
+                    try {
+                        f.installAndRun(engine) {
+                            f.manager.retry(listOf(f.chapter.id))
+                            assertEquals(TranslationItem.Status.QUEUE, f.manager.queueState.value.single().status)
+                            assertEquals(
+                                "LENGTH_EXPLICIT_RETRY_CLEARS_CAUSE_AT_ENQUEUE",
+                                null,
+                                f.manager.queueState.value.single().failureCode,
+                            )
+                        }
+                        withTimeout(5_000) { retryEntered.await() }
+                        assertEquals(TranslationItem.Status.TRANSLATING, f.manager.queueState.value.single().status)
+                        assertEquals(
+                            "LENGTH_RETRY_ACTIVE_CAUSE_IS_CLEAR",
+                            null,
+                            f.manager.queueState.value.single().failureCode,
+                        )
+                        withTimeout(5_000) {
+                            var saved = f.store.restore()
+                            while (saved.size != 1 || saved.single().failureCode != null) {
+                                delay(20)
+                                saved = f.store.restore()
+                            }
+                        }
+                        assertEquals(
+                            "LENGTH_RETRY_BEFORE_RELEASE_PRESERVES_MATERIALS",
+                            failedMaterials,
+                            f.protectedHashes(),
+                        )
+                        f.assertOriginalAndPartialPreserved()
+                        releaseRetry.complete(Unit)
+                        failureAwait { f.manager.queueState.value.isEmpty() }
+                        f.joinDrain()
+                        failureAwait { f.queuePreferences.getString("0", null) == null }
+                        server.assertRequests(FAILURE_QUERIES)
+                        assertEquals("LENGTH_EXPLICIT_RETRY_HAS_ONE_STOP_REQUEST", 1, engine.calls)
+                        assertTrue("LENGTH_STOP_RESPONSE_CAN_COMPLETE", f.translator.isChapterTranslated(f.chapterFile))
+                        assertTrue("LENGTH_COMPLETED_QUEUE_HAS_NO_OLD_CAUSE", f.store.restore().isEmpty())
+                        assertFalse(
+                            "LENGTH_STOP_RESULT_REPLACES_ONLY_THE_DISPLAY",
+                            original.contentEquals(f.page.readBytes()),
+                        )
+                        assertArrayEquals(
+                            "LENGTH_SAVED_ORIGINAL_RETAINED_AFTER_RECOVERY",
+                            original,
+                            File(f.page.parentFile, ".yakuyomi/001.orig.png").readBytes(),
+                        )
+                    } finally {
+                        releaseRetry.complete(Unit)
+                    }
+                }
+            }
+            check(fixtureCleanupCompleted) { "LENGTH_FIXTURE_CLEANUP_REQUIRED" }
+            completed = true
+            val evidence = JSONObject().put("schemaVersion", 1).put("passed", true)
+                .put("terminal", true).put("actualLlmTranslator", true).put("loopbackHttp", true)
+                .put("lengthPostCount", 1).put("replayAdditionalPosts", 0).put("explicitRetryStopPostCount", 1)
+                .put("typedCauseRestored", true).put("explicitRetryClearedCause", true)
+                .put("stopResponseCompleted", true).put("originalBackupPreserved", true)
+                .put("nativeInference", false).put("fixtureCleanupCompleted", true)
+            InstrumentationRegistry.getInstrumentation().sendStatus(
+                2,
+                Bundle().apply {
+                    putString("translationFailureLengthEvidence", evidence.toString())
+                },
+            )
+        } finally {
+            if (!completed) {
+                val evidence = JSONObject().put("schemaVersion", 1).put("passed", false).put("terminal", true)
+                    .put("firstFailureCode", firstFailureCode ?: JSONObject.NULL)
+                    .put("lengthPostCount", if (firstPostVerified) 1 else JSONObject.NULL)
+                    .put("originalPreservedAtFailure", failedSourcePreserved)
+                    .put("nativeInference", false).put("fixtureCleanupCompleted", fixtureCleanupCompleted)
+                InstrumentationRegistry.getInstrumentation().sendStatus(
+                    2,
+                    Bundle().apply {
+                        putString("translationFailureLengthEvidence", evidence.toString())
+                    },
+                )
+            }
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun missingModelsPreflightKeepsTypedCodeThroughStoredReplayAndExplicitRetry(): Unit = runBlocking {
+        withTranslationFailureFixture { f ->
+            f.settings.set(f.preferences.provider, "custom")
+            f.settings.set(f.preferences.apiBase, "https://translation.example/v1")
+            f.settings.set(f.preferences.model, "neutral-model")
+            val engineCalls = AtomicInteger()
+            val contextCalls = AtomicInteger()
+            val warmUpCalls = AtomicInteger()
+            val closeCalls = AtomicInteger()
+            // A reachable scripted engine prevents a regressed preflight from loading native
+            // models or opening HTTP. Its positive control runs only after the model is restored.
+            val engine = object : TranslationEngine {
+                override val translationContext: TranslationContext
+                    get() {
+                        contextCalls.incrementAndGet()
+                        return failureContext
+                    }
+                override suspend fun translatePage(page: Bitmap): PageResult {
+                    engineCalls.incrementAndGet()
+                    return PageResult.Skipped("Neutral no-text fixture", PageStats(0, 0, 0, 0, 0, 0, 0, 0))
+                }
+                override fun warmUp() {
+                    warmUpCalls.incrementAndGet()
+                    error("Native warmup is forbidden in the missing-model fixture")
+                }
+                override fun close() {
+                    closeCalls.incrementAndGet()
+                }
+            }
+            f.install(engine)
+            val missingModel = File(f.context.filesDir, "models/aot.bin")
+            val modelBytes = missingModel.readBytes()
+            check(missingModel.delete())
+            assertFalse(TranslationEngineConfig.modelsResolvable(f.context))
+            val directory = File(requireNotNull(f.chapterFile.filePath))
+            fun pageSnapshot() = directory.walkTopDown().associate {
+                it.relativeTo(directory).invariantSeparatorsPath to
+                    if (it.isDirectory) "directory" else failureSha(it.readBytes())
+            }
+            val before = pageSnapshot()
+            fun assertNoEngineWork() {
+                assertEquals("MODEL_PREFLIGHT_NO_ENGINE_REQUEST", 0, engineCalls.get())
+                assertEquals("MODEL_PREFLIGHT_NO_ENGINE_CONTEXT_REQUEST", 0, contextCalls.get())
+                assertEquals("MODEL_PREFLIGHT_NO_WARMUP", 0, warmUpCalls.get())
+                assertEquals("MODEL_PREFLIGHT_NO_ENGINE_REPLACEMENT", 0, closeCalls.get())
+                assertTrue(failureField(f.service, "engine").get(f.service) === engine)
+                assertFalse(f.service.loading.value)
+                assertEquals(0, TranslationBusy.active.value)
+                assertEquals("MODEL_PREFLIGHT_NO_PAGE_OR_METADATA_WRITE", before, pageSnapshot())
+                f.assertOriginalAndPartialPreserved()
+            }
+
+            // Invalid provider configuration must still win before the model-presence check.
+            f.settings.set(f.preferences.apiBase, "")
+            val providerFailure = f.translator.translateSinglePageDetailed(f.chapterFile, f.page.name, FAILURE_METHOD)
+            assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, providerFailure.result)
+            assertFalse(providerFailure.displayChanged)
+            assertEquals(TranslationFailureCode.PROVIDER_CONFIGURATION, providerFailure.failureCode)
+            assertNoEngineWork()
+            f.settings.set(f.preferences.apiBase, "https://translation.example/v1")
+            val failure = f.translator.translateSinglePageDetailed(f.chapterFile, f.page.name, FAILURE_METHOD)
+            assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, failure.result)
+            assertFalse(failure.displayChanged)
+            assertEquals(TranslationFailureCode.MODEL_UNAVAILABLE, failure.failureCode)
+            assertNoEngineWork()
+
+            val loader = object : PageLoader() {
+                override var isLocal = false
+                override suspend fun getPages(): List<ReaderPage> = emptyList()
+            }
+            val chapter = ReaderChapter(f.chapter).apply { pageLoader = loader }
+            val selected = ReaderPage(0).apply {
+                this.chapter = chapter
+                status = Page.State.Ready
+            }
+            val neighbor = ReaderPage(1).apply { this.chapter = chapter }
+            val stored = OnlineTranslatedPageLoader.StoredPage(
+                f.chapterFile,
+                requireNotNull(UniFile.fromFile(f.page)),
+            )
+            val requests = AtomicInteger()
+            val retryEntered = CompletableDeferred<Unit>()
+            val releaseRetry = CompletableDeferred<Unit>()
+            val controllerJob = SupervisorJob()
+            val controller = StoredPageTranslationController(
+                owner = loader,
+                owns = { it.chapter === chapter && (it === selected || it === neighbor) },
+                identity = { if (it === selected) f.page.toURI().toString() else "neutral-neighbor" },
+                resolve = { if (it === selected) stored else null },
+                completed = { f.translator.isPageTranslated(it.chapterDir, requireNotNull(it.pageFile.name)) },
+                translate = { page, manual ->
+                    if (requests.incrementAndGet() == 2) {
+                        check(manual)
+                        retryEntered.complete(Unit)
+                        releaseRetry.await()
+                    }
+                    f.translator.translateSinglePageDetailed(
+                        page.chapterDir,
+                        requireNotNull(page.pageFile.name),
+                        FAILURE_METHOD,
+                    )
+                },
+                refresh = { _, _ -> },
+                scope = CoroutineScope(controllerJob + Dispatchers.IO),
+            )
+            suspend fun terminal(version: Long, stage: OnlineTranslatedPageLoader.Stage) = withTimeout(5_000) {
+                requireNotNull(
+                    controller.progress.first {
+                        it != null && it.page === selected && it.retryVersion == version && it.stage == stage
+                    },
+                )
+            }
+            try {
+                controller.select(selected, translate = true, retryVersion = 1)
+                val first = terminal(1, OnlineTranslatedPageLoader.Stage.FAILED)
+                assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, first.result)
+                assertEquals(TranslationFailureCode.MODEL_UNAVAILABLE, first.failureCode)
+                assertNoEngineWork()
+
+                controller.select(neighbor, translate = false)
+                failureAwait { controller.progress.value == null }
+                controller.select(selected, translate = true, retryVersion = 2)
+                val replay = terminal(2, OnlineTranslatedPageLoader.Stage.FAILED)
+                assertEquals(TranslationFailureCode.MODEL_UNAVAILABLE, replay.failureCode)
+                assertTrue(replay.matchesSelection(selected, 2, loader, chapter, chapter))
+                assertFalse(first.matchesSelection(selected, 2, loader, chapter, chapter))
+                assertEquals("MODEL_PREFLIGHT_CACHED_FAILURE_DOES_NOT_REPROCESS", 1, requests.get())
+                assertNoEngineWork()
+
+                missingModel.writeBytes(modelBytes)
+                assertTrue(TranslationEngineConfig.modelsResolvable(f.context))
+                controller.select(selected, translate = true, explicitRetry = true, retryVersion = 3)
+                withTimeout(5_000) { retryEntered.await() }
+                val active = requireNotNull(controller.progress.value)
+                assertEquals(OnlineTranslatedPageLoader.Stage.TRANSLATING, active.stage)
+                assertEquals(3L, active.retryVersion)
+                assertEquals("MODEL_PREFLIGHT_RETRY_CLEARS_OLD_CAUSE", null, active.failureCode)
+                assertNoEngineWork()
+                releaseRetry.complete(Unit)
+                val retried = terminal(3, OnlineTranslatedPageLoader.Stage.FINISHED)
+                assertEquals(PageTranslator.SinglePageResult.SKIPPED, retried.result)
+                assertEquals(null, retried.failureCode)
+                assertEquals("MODEL_PREFLIGHT_RESTORED_MODEL_REACHES_ENGINE_ONCE", 1, engineCalls.get())
+                assertTrue(contextCalls.get() > 0)
+                assertEquals(0, warmUpCalls.get())
+                assertEquals(0, closeCalls.get())
+                assertTrue(failureField(f.service, "engine").get(f.service) === engine)
+                f.assertOriginalAndPartialPreserved()
+
+                controller.select(neighbor, translate = false)
+                failureAwait { controller.progress.value == null }
+                controller.select(selected, translate = true, retryVersion = 4)
+                val clearedReplay = terminal(4, OnlineTranslatedPageLoader.Stage.FINISHED)
+                assertEquals(PageTranslator.SinglePageResult.SKIPPED, clearedReplay.result)
+                assertEquals("MODEL_PREFLIGHT_OLD_FAILURE_NOT_RESURRECTED", null, clearedReplay.failureCode)
+                assertEquals(2, requests.get())
+                assertEquals(1, engineCalls.get())
+                f.assertOriginalAndPartialPreserved()
+            } finally {
+                withContext(NonCancellable) {
+                    releaseRetry.complete(Unit)
+                    controller.recycle()
+                    withTimeout(10_000) { controllerJob.cancelAndJoin() }
+                    loader.recycle()
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun sameExceptionClassKeepsDistinctTypedCodesInChapterDiagnostics(): Unit = runBlocking {
+        withTranslationFailureFixture { f ->
+            for (postProcess in listOf(false, true)) {
+                val expected = if (postProcess) {
+                    TranslationFailureCode.UNKNOWN
+                } else {
+                    TranslationFailureCode.SERVER_RESPONSE
+                }
+                FailureLoopbackServer(200, validResponse = true, duplicateResponseIds = !postProcess).use { server ->
+                    val engine = FailureHttpEngine(
+                        server,
+                        FAILURE_QUERIES,
+                        postProcessFailure = postProcess,
+                        postProcessError = IllegalArgumentException(FAILURE_POSTPROCESS_CANARY),
+                    )
+                    f.install(engine)
+                    val result = f.translator.translateChapterDetailed(f.chapterFile, FAILURE_METHOD)
+                    server.assertRequests(FAILURE_QUERIES)
+                    assertEquals(expected, result.failureCode)
+                    assertEquals(1, engine.calls)
+                    assertEquals(
+                        listOf("${f.page.name}\tIllegalArgumentException\t[failure=${expected.wireValue}]"),
+                        File(f.page.parentFile, ".yakuyomi_errors.txt").readLines(),
+                    )
+                    f.assertOriginalAndPartialPreserved()
+                    f.service.shutdown()
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun singlePageDiagnosticRetainsTypedCodeAndLegacyLineBytes(): Unit = runBlocking {
+        withTranslationFailureFixture { f ->
+            FailureLoopbackServer(200, validResponse = true, duplicateResponseIds = true).use { server ->
+                val engine = FailureHttpEngine(server, FAILURE_QUERIES)
+                f.install(engine)
+                val result = f.translator.translateSinglePageDetailed(
+                    f.chapterFile,
+                    f.page.name,
+                    FAILURE_METHOD,
+                )
+                server.assertRequests(FAILURE_QUERIES)
+                assertEquals(TranslationFailureCode.SERVER_RESPONSE, result.failureCode)
+                val diagnostic = File(f.page.parentFile, ".yakuyomi_errors.txt").readText()
+                assertEquals("${f.page.name}\tIllegalArgumentException\t[failure=server_response]", diagnostic)
+                assertFalse(diagnostic.contains(FAILURE_CANARY))
+                assertFalse(diagnostic.contains(FAILURE_POSTPROCESS_CANARY))
+                assertFalse(diagnostic.contains(FAILURE_QUERIES.first()))
+                f.assertOriginalAndPartialPreserved()
+                f.service.shutdown()
+            }
+            f.install(object : TranslationEngine {
+                override val translationContext = failureContext
+                override suspend fun translatePage(page: Bitmap): PageResult =
+                    PageResult.Failed("legacy neutral reason")
+                override fun warmUp() = Unit
+                override fun close() = Unit
+            })
+            val legacy = f.translator.translateSinglePageDetailed(f.chapterFile, f.page.name, FAILURE_METHOD)
+            assertEquals(TranslationFailureCode.UNKNOWN, legacy.failureCode)
+            assertArrayEquals(
+                "${f.page.name}\tlegacy neutral reason".toByteArray(),
+                File(f.page.parentFile, ".yakuyomi_errors.txt").readBytes(),
+            )
+            f.assertOriginalAndPartialPreserved()
+        }
+    }
+
     @Test(timeout = 120_000)
     fun actualHttpFailuresReachDetailedChapterResultWithoutCompletingOrReplacingThePage(): Unit = runBlocking {
         withTranslationFailureFixture { f ->
@@ -112,6 +537,35 @@ class TranslationFailureFlowTest {
                     assertFalse(f.translator.isChapterTranslated(f.chapterFile))
                     f.service.shutdown()
                 }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun concurrentDeletionsWaitForPreviouslyCancelledWorker(): Unit = runBlocking {
+        withTranslationFailureFixture { f ->
+            val release = f.retryAndHold { f.manager.translate(f.manga, listOf(f.chapter), method = FAILURE_METHOD) }
+            try {
+                val ids = listOf(f.chapter.id)
+                f.manager.cancel(ids)
+                assertTrue(f.manager.queueState.value.none { it.chapter.id in ids })
+                f.manager.cancelActiveForDeletion(listOf(-1L))
+                val deletions = List(2) { caller ->
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        f.manager.cancelActiveForDeletion(ids)
+                        if (caller == 0) assertTrue(f.page.delete())
+                    }
+                }
+                try {
+                    assertTrue(deletions.none { it.isCompleted })
+                    assertTrue(f.page.isFile)
+                } finally {
+                    release.complete(Unit)
+                }
+                withTimeout(10_000) { deletions.forEach { it.await() } }
+                assertFalse(f.page.exists())
+            } finally {
+                release.complete(Unit)
             }
         }
     }
@@ -187,7 +641,11 @@ internal val failureContext: TranslationContext = TranslationContext.fromTransla
     TranslatorConfig(fromLangName = "Japanese", toLangName = "Korean", sampleSource = "", sampleTarget = ""),
 )
 
-internal suspend fun withTranslationFailureFixture(block: suspend (TranslationFailureFixture) -> Unit) {
+internal suspend fun withTranslationFailureFixture(
+    onClosed: (() -> Unit)? = null,
+    chapterList: Boolean = false,
+    block: suspend (TranslationFailureFixture) -> Unit,
+) {
     val target = InstrumentationRegistry.getInstrumentation().targetContext
     check(target.packageName == "app.yomitori.yakuyomi.audit") { "Isolated audit package required" }
     check(InstrumentationRegistry.getArguments().getString("translationFailureAudit") == "true") {
@@ -196,7 +654,7 @@ internal suspend fun withTranslationFailureFixture(block: suspend (TranslationFa
     val fixture = TranslationFailureFixture(target)
     var failure: Throwable? = null
     try {
-        fixture.prepare()
+        fixture.prepare(chapterList)
         block(fixture)
     } catch (error: Throwable) {
         failure = error
@@ -205,6 +663,7 @@ internal suspend fun withTranslationFailureFixture(block: suspend (TranslationFa
         withContext(NonCancellable) {
             try {
                 fixture.close()
+                onClosed?.invoke()
             } catch (cleanup: Throwable) {
                 if (failure == null) throw cleanup else failure.addSuppressed(cleanup)
             }
@@ -239,14 +698,18 @@ internal class TranslationFailureFixture(val target: Context) {
     lateinit var page: File
     lateinit var chapterFile: UniFile
     val queuePreferences get() = context.getSharedPreferences("active_translations", Context.MODE_PRIVATE)
-    private val source = StubSource(
+    private var badgeServer: OnlineReaderFixtureServer? = null
+    private val source: Source get() = badgeServer?.source ?: stubSource
+    private val stubSource = StubSource(
         (uuid.hashCode().toLong() and 0x7fffffff) + 10_000_000,
         "all",
         "Neutral failure $uuid",
     )
     private var registration: OnlineReaderSourceRegistration? = null
     private var ownedStorage: StorageManager? = null
+    private lateinit var provider: DownloadProvider
     private val replaced = mutableListOf<Triple<Any, String, Any?>>()
+    private var restoreStorage: (() -> Unit)? = null
     private val releases = mutableListOf<CompletableDeferred<Unit>>()
     private var mangaId: Long? = null
     private var chapterId: Long? = null
@@ -254,7 +717,7 @@ internal class TranslationFailureFixture(val target: Context) {
     private var beforeWork: Map<String, Set<UUID>> = emptyMap()
     private var initialOriginal: ByteArray? = null
 
-    suspend fun prepare() {
+    suspend fun prepare(chapterList: Boolean) {
         failureAwait { failureField(manager, "restored").getBoolean(manager) }
         check(manager.queueState.value.isEmpty() && Injekt.get<DownloadManager>().queueState.value.isEmpty())
         check(TranslationBusy.active.value == 0 && !service.warm.value && !service.loading.value)
@@ -277,6 +740,9 @@ internal class TranslationFailureFixture(val target: Context) {
         settings.set(preferences.keepMaterials, true)
         settings.set(preferences.inpaintMethod, FAILURE_METHOD)
         settings.set(preferences.translationMasterEnabled, true)
+        settings.set(preferences.provider, "custom")
+        settings.set(preferences.apiBase, "https://translation.example/v1")
+        settings.set(preferences.model, "neutral-failure-fixture")
         oldPools = manager.isTranslatePaused.value to manager.isNightPaused.value
         val models = File(files, "models").apply { check(mkdir()) }
         for (name in listOf("dbnet_detect.ncnn", "ocr_48px_ctc.ncnn", "aot")) {
@@ -284,12 +750,14 @@ internal class TranslationFailureFixture(val target: Context) {
             File(models, "$name.bin").writeBytes(byteArrayOf(0))
         }
         val modelStorage = StoragePreferences(folder(root, ""), InMemoryPreferenceStore())
-        replace(TranslationEngineConfig, "storagePreferences", modelStorage)
+        val previousStorage = TranslationEngineConfig.storagePreferencesOverride
+        restoreStorage = { TranslationEngineConfig.storagePreferencesOverride = previousStorage }
+        TranslationEngineConfig.storagePreferencesOverride = modelStorage
         check(TranslationEngineConfig.modelsResolvable(context))
         val storageRoot = File(root, "storage").apply { check(mkdir()) }
         val storage = StorageManager(context, StoragePreferences(folder(storageRoot), InMemoryPreferenceStore()))
         ownedStorage = storage
-        val provider = DownloadProvider(context, storage, LibraryPreferences(InMemoryPreferenceStore()))
+        provider = DownloadProvider(context, storage, LibraryPreferences(InMemoryPreferenceStore()))
         store = TranslationStore(context)
         translator = PageTranslator(context).also {
             failureField(it, "statsStore").set(it, TranslationStatsStore(context))
@@ -298,9 +766,19 @@ internal class TranslationFailureFixture(val target: Context) {
         replace(manager, "translationStore", store)
         replace(manager, "pageTranslator", translator)
         withTimeout(10_000) { Injekt.get<SourceManager>().isInitialized.first { it } }
+        if (chapterList) {
+            badgeServer = OnlineReaderFixtureServer(listOf(failureEncoded(Color.WHITE)))
+        }
         registration = OnlineReaderSourceRegistration(Injekt.get(), source)
         manga = Injekt.get<MangaRepository>().insertNetworkManga(
-            listOf(Manga.create().copy(source = source.id, url = "/neutral/$uuid", title = "Neutral failure $uuid")),
+            listOf(
+                Manga.create().copy(
+                    source = source.id,
+                    url = "/neutral/$uuid",
+                    title = "Neutral failure $uuid",
+                    initialized = chapterList,
+                ),
+            ),
         ).single().also { mangaId = it.id }
         chapter = Injekt.get<ChapterRepository>().addAll(
             listOf(
@@ -319,6 +797,31 @@ internal class TranslationFailureFixture(val target: Context) {
         chapterFile = requireNotNull(UniFile.fromFile(directory))
         initialOriginal = failureEncoded(Color.WHITE)
         page = File(directory, "001.png").apply { writeBytes(requireNotNull(initialOriginal)) }
+    }
+
+    suspend fun withDownloadedChapter(file: File, block: suspend () -> Unit) {
+        val downloads = Injekt.get<DownloadManager>()
+        val field = failureField(downloads, "cache")
+        val previous = field.get(downloads)
+        val cache = DownloadCache(context, provider, storageManager = requireNotNull(ownedStorage))
+        try {
+            field.set(downloads, cache)
+            cache.addChapter(
+                if (file.isDirectory) file.name else file.nameWithoutExtension,
+                requireNotNull(UniFile.fromFile(file.parentFile)),
+                manga,
+                requireNotNull(UniFile.fromFile(file)),
+            )
+            failureAwait {
+                downloads.isChapterDownloaded(chapter.name, chapter.scanlator, chapter.url, manga.title, manga.source)
+            }
+            block()
+            check(requireNotNull(badgeServer).requests.isEmpty()) { "Downloaded chapter opened the source" }
+        } finally {
+            field.set(downloads, previous)
+            val scope = failureField(cache, "scope").get(cache) as CoroutineScope
+            withTimeout(10_000) { requireNotNull(scope.coroutineContext[Job]).cancelAndJoin() }
+        }
     }
 
     fun install(engine: TranslationEngine) {
@@ -358,7 +861,7 @@ internal class TranslationFailureFixture(val target: Context) {
         withTimeout(15_000) { (failureField(manager, "drainMutex").get(manager) as Mutex).withLock { Unit } }
     }
 
-    suspend fun retryAndHold(action: () -> Unit) {
+    suspend fun retryAndHold(action: () -> Unit): CompletableDeferred<Unit> {
         joinDrain()
         service.shutdown()
         val entered = CompletableDeferred<Unit>()
@@ -398,6 +901,7 @@ internal class TranslationFailureFixture(val target: Context) {
             TranslationItem.Status.TRANSLATING,
             manager.queueState.value.single().status,
         )
+        return release
     }
 
     suspend fun restoreLegacyError() {
@@ -433,6 +937,14 @@ internal class TranslationFailureFixture(val target: Context) {
     }
 
     suspend fun close() {
+        try {
+            closeFixture()
+        } finally {
+            restoreStorage?.invoke()
+        }
+    }
+
+    private suspend fun closeFixture() {
         if (!root.exists()) return
         settings.set(preferences.translationMasterEnabled, false)
         chapterId?.let(manager::cancelPendingTranslation)
@@ -473,6 +985,7 @@ internal class TranslationFailureFixture(val target: Context) {
         joinDrain()
         replaced.asReversed().forEach { (owner, name, previous) -> failureField(owner, name).set(owner, previous) }
         registration?.close()
+        badgeServer?.close()
         ownedStorage?.let {
             val scope = failureField(it, "scope").get(it) as CoroutineScope
             withTimeout(10_000) { requireNotNull(scope.coroutineContext[Job]).cancelAndJoin() }
@@ -508,12 +1021,16 @@ internal class FailureHttpEngine(
     private val queries: List<String>,
     private val expectedResume: Boolean = false,
     private val postProcessFailure: Boolean = false,
+    private val postProcessError: Exception? = null,
+    private val successfulResult: ((List<String>) -> PageResult)? = null,
+    private val beforeAttempt: (suspend () -> Unit)? = null,
 ) : TranslationEngine {
     override val translationContext = failureContext
     var calls = 0
     var resumes = 0
     private suspend fun attempt(): PageResult {
         calls++
+        beforeAttempt?.invoke()
         val result = LlmTranslator(
             "",
             TranslatorConfig(
@@ -526,11 +1043,17 @@ internal class FailureHttpEngine(
                 sampleTarget = "",
             ),
             postProcess = if (postProcessFailure) {
-                { _: String -> throw UnknownHostException(FAILURE_POSTPROCESS_CANARY) }
+                { _: String -> throw (postProcessError ?: UnknownHostException(FAILURE_POSTPROCESS_CANARY)) }
             } else {
                 null
             },
-        ).translateDetailed(queries)
+        ).use { translator -> translator.translateDetailed(queries) }
+        if (result.error == null) {
+            check(result.failure == null)
+            return checkNotNull(successfulResult) {
+                "Unexpected successful failure-fixture response"
+            }(result.translations)
+        }
         check(result.error != null && result.failure != null)
         check(result.raw == null && !requireNotNull(result.error).contains(FAILURE_CANARY))
         check(!requireNotNull(result.error).contains(FAILURE_POSTPROCESS_CANARY))
@@ -590,6 +1113,8 @@ private class PartialSeedEngine : TranslationEngine {
 internal class FailureLoopbackServer(
     private val status: Int,
     private val validResponse: Boolean = false,
+    private val duplicateResponseIds: Boolean = false,
+    private val finishReason: String = "stop",
 ) : AutoCloseable {
     private val expected = if (status == 503) 2 else 1
     private val listener = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1"))
@@ -597,6 +1122,7 @@ internal class FailureLoopbackServer(
     private val activeSocket = AtomicReference<Socket?>()
     private val finished = CountDownLatch(1)
     private val requests = mutableListOf<ByteArray>()
+    private val requestMethods = mutableListOf<String>()
     val url = "http://127.0.0.1:${listener.localPort}/v1/chat/completions"
     private val worker = thread(name = "translation-failure-loopback", isDaemon = true) {
         try {
@@ -623,16 +1149,23 @@ internal class FailureLoopbackServer(
                         check(read > 0)
                         offset += read
                     }
-                    synchronized(requests) { requests += body }
+                    synchronized(requests) {
+                        requests += body
+                        requestMethods += header.toString("US-ASCII").lineSequence().first().substringBefore(' ')
+                    }
                     val reply = when {
                         validResponse -> JSONObject().put(
                             "choices",
                             JSONArray().put(
-                                JSONObject().put("finish_reason", "stop").put(
+                                JSONObject().put("finish_reason", finishReason).put(
                                     "message",
                                     JSONObject().put(
                                         "content",
-                                        "<|1|>합성 첫 문장입니다.\n<|2|>합성 둘째 문장입니다.",
+                                        if (duplicateResponseIds) {
+                                            "<|1|>합성 첫 문장입니다.\n<|1|>합성 둘째 문장입니다."
+                                        } else {
+                                            "<|1|>합성 첫 문장입니다.\n<|2|>합성 둘째 문장입니다."
+                                        },
                                     ),
                                 ),
                             ),
@@ -666,6 +1199,13 @@ internal class FailureLoopbackServer(
         failure.get()?.let { throw AssertionError("Loopback fixture failed", it) }
         val actual = synchronized(requests) { requests.toList() }
         assertEquals("FAILURE_PHYSICAL_REQUESTS", expected, actual.size)
+        assertEquals(
+            "FAILURE_ONLY_POST_REQUESTS",
+            List(expected) {
+                "POST"
+            },
+            synchronized(requests) { requestMethods.toList() },
+        )
         actual.forEach { body ->
             val request = JSONObject(body.toString(Charsets.UTF_8))
             val messages = request.getJSONArray("messages")
@@ -700,11 +1240,11 @@ internal suspend fun failureAwait(condition: () -> Boolean) = withTimeout(20_000
 }
 internal fun failureSha(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
     .digest(bytes).joinToString("") { "%02x".format(it) }
-private fun failureEncoded(color: Int): ByteArray {
+internal fun failureEncoded(color: Int, format: Bitmap.CompressFormat = Bitmap.CompressFormat.PNG): ByteArray {
     val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
     return try {
         ByteArrayOutputStream().use {
-            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))
+            check(bitmap.compress(format, 100, it))
             it.toByteArray()
         }
     } finally {

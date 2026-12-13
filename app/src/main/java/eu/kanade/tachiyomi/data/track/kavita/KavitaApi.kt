@@ -9,8 +9,11 @@ import eu.kanade.tachiyomi.network.parseAs
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
@@ -28,7 +31,8 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
         .build()
 
     fun getApiFromUrl(url: String): String {
-        return url.split("/api/").first() + "/api"
+        return canonicalKavitaApiBase(url, requireApiSegment = false)
+            ?: throw IOException("Invalid Kavita API URL")
     }
 
     /*
@@ -38,10 +42,12 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
      * Saves the token in the var jwtToken
      */
     fun getNewToken(apiUrl: String, apiKey: String): String? {
-        val request = POST(
-            "$apiUrl/Plugin/authenticate?apiKey=$apiKey&pluginName=Tachiyomi-Kavita",
-            body = "{}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()),
-        )
+        val authUrl = buildAuthenticateUrl(apiUrl, apiKey)
+        val request = Request.Builder()
+            .url(authUrl)
+            .post("{}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+            .build()
+        val safeApiUrl = redactUrl(apiUrl)
         try {
             with(json) {
                 client.newCall(request).execute().use {
@@ -49,14 +55,15 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
                         200 -> return it.parseAs<AuthenticationDto>().token
                         401 -> {
                             logcat(LogPriority.WARN) {
-                                "Unauthorized / API key not valid: API URL: $apiUrl, empty API key: ${apiKey.isEmpty()}"
+                                "Unauthorized / API key not valid: API URL: $safeApiUrl, " +
+                                    "empty API key: ${apiKey.isEmpty()}"
                             }
                             throw IOException("Unauthorized / api key not valid")
                         }
                         500 -> {
                             logcat(
                                 LogPriority.WARN,
-                            ) { "Error fetching JWT token. API URL: $apiUrl, empty API key: ${apiKey.isEmpty()}" }
+                            ) { "Error fetching JWT token. API URL: $safeApiUrl, empty API key: ${apiKey.isEmpty()}" }
                             throw IOException("Error fetching JWT token")
                         }
                         else -> {}
@@ -66,12 +73,13 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
             // Not sure which one to catch
         } catch (e: SocketTimeoutException) {
             logcat(LogPriority.WARN) {
-                "Could not fetch JWT token. Probably due to connectivity issue or URL '$apiUrl' not available, skipping"
+                "Could not fetch JWT token. Probably due to connectivity issue or " +
+                    "URL '$safeApiUrl' not available, skipping"
             }
             return null
         } catch (e: Exception) {
             logcat(LogPriority.ERROR) {
-                "Unhandled exception fetching JWT token for URL: '$apiUrl'"
+                "Unhandled exception fetching JWT token for URL: '$safeApiUrl'"
             }
             throw IOException(e)
         }
@@ -85,7 +93,8 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
 
     /* Strips serie id from URL */
     private fun getIdFromUrl(url: String): Int {
-        return url.substringAfterLast("/").toInt()
+        return requireValidKavitaUrl(url).pathSegments.lastOrNull { it.isNotEmpty() }?.toIntOrNull()
+            ?: throw IOException("Invalid Kavita series ID")
     }
 
     /*
@@ -99,7 +108,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
             val listVolumeDto = with(json) {
                 authClient.newCall(GET(requestUrl))
                     .execute()
-                    .parseAs<List<VolumeDto>>()
+                    .use { it.parseAs<List<VolumeDto>>() }
             }
             var volumeNumber = 0L
             var maxChapterNumber = 0L
@@ -113,7 +122,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
 
             return if (maxChapterNumber > volumeNumber) maxChapterNumber else volumeNumber
         } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Exception fetching Total Chapters. Request:$requestUrl" }
+            logcat(LogPriority.WARN, e) { "Exception fetching Total Chapters. Request:${redactUrl(requestUrl)}" }
             throw e
         }
     }
@@ -136,7 +145,7 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
             logcat(
                 LogPriority.WARN,
                 e,
-            ) { "Exception getting latest chapter read. Could not get itemRequest: $requestUrl" }
+            ) { "Exception getting latest chapter read. Could not get itemRequest: ${redactUrl(requestUrl)}" }
             throw e
         }
         return 0.0
@@ -144,8 +153,9 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
 
     suspend fun getTrackSearch(url: String): TrackSearch = withIOContext {
         try {
+            val validatedUrl = requireValidKavitaUrl(url).toString()
             val seriesDto: SeriesDto = with(json) {
-                authClient.newCall(GET(url))
+                authClient.newCall(GET(validatedUrl))
                     .awaitSuccess()
                     .parseAs()
             }
@@ -153,8 +163,8 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
             val track = seriesDto.toTrack()
             track.apply {
                 cover_url = seriesDto.thumbnail_url.toString()
-                tracking_url = url
-                total_chapters = getTotalChapters(url)
+                tracking_url = validatedUrl
+                total_chapters = getTotalChapters(validatedUrl)
 
                 title = seriesDto.name
                 status = when (seriesDto.pagesRead) {
@@ -162,24 +172,100 @@ class KavitaApi(private val client: OkHttpClient, interceptor: KavitaInterceptor
                     0 -> Kavita.UNREAD
                     else -> Kavita.READING
                 }
-                last_chapter_read = getLatestChapterRead(url)
+                last_chapter_read = getLatestChapterRead(validatedUrl)
             }
         } catch (e: Exception) {
-            logcat(LogPriority.WARN, e) { "Could not get item: $url" }
+            logcat(LogPriority.WARN, e) { "Could not get item: ${redactUrl(url)}" }
             throw e
         }
     }
 
     suspend fun updateProgress(track: Track): Track {
+        val validatedUrl = requireValidKavitaUrl(track.tracking_url).toString()
         val requestUrl = "${getApiFromUrl(
-            track.tracking_url,
+            validatedUrl,
         )}/Tachiyomi/mark-chapter-until-as-read?seriesId=${getIdFromUrl(
-            track.tracking_url,
+            validatedUrl,
         )}&chapterNumber=${track.last_chapter_read}"
         authClient.newCall(
             POST(requestUrl, body = "{}".toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())),
         )
             .awaitSuccess()
-        return getTrackSearch(track.tracking_url)
+        return getTrackSearch(validatedUrl)
+    }
+
+    companion object {
+        internal fun requireValidKavitaUrl(rawUrl: String): HttpUrl {
+            if (rawUrl.any(Char::isISOControl)) {
+                throw IOException("Invalid Kavita URL")
+            }
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) {
+                throw IOException("Invalid Kavita URL")
+            }
+            val parsed = trimmed.toHttpUrlOrNull() ?: throw IOException("Invalid Kavita URL")
+            if (
+                (parsed.scheme != "http" && parsed.scheme != "https") ||
+                parsed.host.isBlank() ||
+                parsed.username.isNotEmpty() ||
+                parsed.password.isNotEmpty() ||
+                parsed.fragment != null
+            ) {
+                throw IOException("Invalid Kavita URL")
+            }
+            return parsed
+        }
+
+        internal fun canonicalKavitaApiBase(rawUrl: String, requireApiSegment: Boolean = false): String? {
+            if (rawUrl.any(Char::isISOControl)) return null
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return null
+            val url = trimmed.toHttpUrlOrNull() ?: return null
+            if (
+                (url.scheme != "http" && url.scheme != "https") ||
+                url.host.isBlank() ||
+                url.username.isNotEmpty() ||
+                url.password.isNotEmpty() ||
+                url.fragment != null
+            ) {
+                return null
+            }
+            val segments = url.pathSegments.filter { it.isNotEmpty() }
+            val apiIndex = segments.indexOf("api")
+            val baseSegments = when {
+                apiIndex >= 0 -> segments.subList(0, apiIndex + 1)
+                requireApiSegment -> return null
+                else -> segments + "api"
+            }
+            return HttpUrl.Builder()
+                .scheme(url.scheme)
+                .host(url.host)
+                .port(url.port)
+                .apply {
+                    baseSegments.forEach { addPathSegment(it) }
+                }
+                .build()
+                .toString()
+        }
+
+        internal fun buildAuthenticateUrl(apiUrl: String, apiKey: String): HttpUrl {
+            val baseUrl = requireValidKavitaUrl(apiUrl.trimEnd('/'))
+            return baseUrl.newBuilder()
+                .addPathSegments("Plugin/authenticate")
+                .addQueryParameter("apiKey", apiKey)
+                .addQueryParameter("pluginName", "Tachiyomi-Kavita")
+                .build()
+        }
+
+        internal fun redactUrl(rawUrl: String): String {
+            val parsed = rawUrl.toHttpUrlOrNull() ?: return "<invalid-url>"
+            return parsed.newBuilder()
+                .username("")
+                .password("")
+                .query(null)
+                .fragment(null)
+                .build()
+                .toString()
+        }
     }
 }

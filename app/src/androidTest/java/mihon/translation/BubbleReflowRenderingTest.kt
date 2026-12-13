@@ -259,4 +259,70 @@ class BubbleReflowRenderingTest {
             page.recycle()
         }
     }
+
+    @Test fun warmWhiteAndOffWhiteEnclosedBalloonsReflowHorizontallyWhileLightGrayArtworkStaysProtected() {
+        val page = Bitmap.createBitmap(700, 600, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.DKGRAY) }
+        val canvas = Canvas(page)
+        val warmOffWhite = Color.rgb(251, 249, 245)
+        val coolOffWhite = Color.rgb(246, 247, 248)
+        val lightGray = Color.rgb(235, 235, 235)
+        val warmBeige = Color.rgb(250, 240, 220)
+        val balloons = listOf(
+            RectF(30f, 30f, 330f, 270f) to warmOffWhite,
+            RectF(370f, 30f, 670f, 270f) to coolOffWhite,
+            RectF(30f, 330f, 330f, 570f) to lightGray,
+            RectF(370f, 330f, 670f, 570f) to warmBeige,
+        )
+        val paint = Paint().apply { isAntiAlias = true }
+        for ((bounds, color) in balloons) {
+            paint.color = color
+            canvas.drawRoundRect(bounds, 45f, 45f, paint)
+        }
+        val regions = listOf(
+            region(RectF(162f, 80f, 198f, 220f), "지금 정말로 그렇게 말하는 거야?"),
+            region(RectF(502f, 80f, 538f, 220f), "오늘 진짜 재밌는 일이 있었어."),
+            region(RectF(162f, 380f, 198f, 520f), "잠시만 기다려 주세요"),
+            region(RectF(502f, 380f, 538f, 520f), "내일도 잘 부탁드립니다"),
+        )
+        val before = page.pixels()
+        try {
+            val rendered = Renderer.render(page, regions, RenderConfig(orientation = TextOrientation.HORIZONTAL))
+            try {
+                val after = rendered.pixels()
+                val ink = Array(4) { Rect(page.width, page.height, 0, 0) }
+                for (y in 0 until page.height) {
+                    for (x in 0 until page.width) {
+                        val original = before[y * page.width + x]
+                        if (original == after[y * page.width + x]) continue
+                        val index = balloons.indexOfFirst { (rect, _) -> rect.contains(x.toFloat(), y.toFloat()) }
+                        assertTrue("Ink escaped balloon interior at $x,$y", index >= 0)
+                        assertEquals("Balloon border or background changed at $x,$y", balloons[index].second, original)
+                        ink[index].apply {
+                            left = minOf(left, x)
+                            top = minOf(top, y)
+                            right = maxOf(right, x + 1)
+                            bottom = maxOf(bottom, y + 1)
+                        }
+                    }
+                }
+                assertTrue("Warm off-white balloon did not reflow horizontally: ${ink[0]}", ink[0].width() > 140)
+                assertTrue("Cool off-white balloon did not reflow horizontally: ${ink[1]}", ink[1].width() > 140)
+                assertTrue("Light gray balloon must still render visible ink: ${ink[2]}", !ink[2].isEmpty)
+                assertTrue(
+                    "Light gray balloon unexpectedly reflowed outside column bounds: ${ink[2]}",
+                    ink[2].width() <= 70 && ink[2].left >= 145 && ink[2].right <= 215,
+                )
+                assertTrue("Warm beige balloon must still render visible ink: ${ink[3]}", !ink[3].isEmpty)
+                assertTrue(
+                    "Warm beige balloon unexpectedly reflowed outside column bounds: ${ink[3]}",
+                    ink[3].width() <= 70 && ink[3].left >= 485 && ink[3].right <= 555,
+                )
+                assertArrayEquals(before, page.pixels())
+            } finally {
+                rendered.recycle()
+            }
+        } finally {
+            page.recycle()
+        }
+    }
 }

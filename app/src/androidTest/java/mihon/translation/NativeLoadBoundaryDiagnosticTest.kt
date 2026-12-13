@@ -377,21 +377,34 @@ class NativeLoadBoundaryDiagnosticTest {
             for ((label, param, bin) in listOf(
                 Triple("missingFiles", absentParam, absentBin),
                 Triple("invalidParam", corrupt, tinyBin),
+                Triple("missingBin", tinyParam, absentBin),
             )) {
                 val spec = ModelSpec("invalid", param, bin)
+                val expectParamFailure = label != "missingBin"
+                check(NcnnBackend.createNet(param.path, bin.path) == 0L) {
+                    "Ordinary load must fail cleanly for $label"
+                }
                 val started = System.nanoTime()
                 val owner = create(spec, disableWinograd = false)
                 val finished = System.nanoTime()
                 try {
                     check(!owner.isOpen && !owner.loadReport.loaded)
-                    check(owner.loadReport.paramResult != 0 || owner.loadReport.modelResult != 0)
+                    if (expectParamFailure) {
+                        check(owner.loadReport.paramResult != 0)
+                        check(owner.loadReport.modelResult == NcnnLoadReport.MODEL_RESULT_SKIPPED)
+                        check(owner.loadReport.snapshots.none { it.stage == NcnnLoadStage.AFTER_LOAD_MODEL })
+                    } else {
+                        check(owner.loadReport.paramResult == 0 && owner.loadReport.modelResult != 0)
+                        check(owner.loadReport.snapshots.any { it.stage == NcnnLoadStage.AFTER_LOAD_MODEL })
+                    }
                     validateLoad(owner.loadReport, spec, false, started, finished, loaded = false)
                     assertLoanRejected(owner)
                     check(owner.closeWithReport() == null)
                     failures.put(
                         JSONObject().put("case", label).put("nativeLoad", owner.loadReport.json())
                             .put("returnedHandleNonzero", false).put("loanRejected", true)
-                            .put("failedNetDeletedBeforeReturn", true),
+                            .put("failedNetDeletedBeforeReturn", true)
+                            .put("loadModelSkipped", expectParamFailure),
                     )
                 } finally {
                     owner.close()
@@ -473,18 +486,23 @@ class NativeLoadBoundaryDiagnosticTest {
         check(report.headerVersionNumber == report.linkedVersionNumber && report.headerVersionNumber == NCNN_VERSION)
         check(report.loaded == loaded && report.usedExtendedOptions == spec.extended)
         check(report.winogradDisabled == disableWinograd)
-        val stages = listOf(
-            NcnnLoadStage.BEFORE_NEW_NET,
-            NcnnLoadStage.AFTER_NEW_NET,
-            NcnnLoadStage.AFTER_CONFIG,
-            NcnnLoadStage.AFTER_LOAD_PARAM,
-            NcnnLoadStage.AFTER_LOAD_MODEL,
-        ) + if (loaded) emptyList() else listOf(NcnnLoadStage.AFTER_FAILED_DELETE)
+        val stages = buildList {
+            add(NcnnLoadStage.BEFORE_NEW_NET)
+            add(NcnnLoadStage.AFTER_NEW_NET)
+            add(NcnnLoadStage.AFTER_CONFIG)
+            add(NcnnLoadStage.AFTER_LOAD_PARAM)
+            if (report.paramResult == 0) add(NcnnLoadStage.AFTER_LOAD_MODEL)
+            if (!loaded) add(NcnnLoadStage.AFTER_FAILED_DELETE)
+        }
         validateSnapshots(report.snapshots, stages, start, end)
         val created = checkNotNull(report.snapshots[1].options)
         val configured = checkNotNull(report.snapshots[2].options)
         val expected = created.copy(
-            numThreads = if (spec.extended && spec.threads > 0) spec.threads else created.numThreads,
+            numThreads = if (spec.extended && spec.threads > 0) {
+                minOf(spec.threads, Os.sysconf(OsConstants._SC_NPROCESSORS_CONF).toInt().coerceAtLeast(1))
+            } else {
+                created.numThreads
+            },
             useFp16Packed = if (spec.extended && !spec.fp16Storage) false else created.useFp16Packed,
             useFp16Storage = if (spec.extended && !spec.fp16Storage) false else created.useFp16Storage,
             useBf16Storage = if (spec.extended && !spec.fp16Storage) false else created.useBf16Storage,

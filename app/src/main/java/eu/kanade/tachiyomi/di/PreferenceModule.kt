@@ -60,7 +60,7 @@ class PreferenceModule(val app: Application) : InjektModule {
             ReaderPreferences(get())
         }
         addSingletonFactory {
-            TrackPreferences(get())
+            TrackPreferences(get(), SecretCipher)
         }
         addSingletonFactory {
             DownloadPreferences(get())

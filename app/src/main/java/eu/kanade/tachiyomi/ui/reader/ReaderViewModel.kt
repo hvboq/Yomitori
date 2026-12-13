@@ -22,18 +22,26 @@ import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.nightread.NightAvailability
 import eu.kanade.tachiyomi.data.nightread.NightLevel
-import eu.kanade.tachiyomi.data.nightread.NightPages
 import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
 import eu.kanade.tachiyomi.data.saver.Image
 import eu.kanade.tachiyomi.data.saver.ImageSaver
 import eu.kanade.tachiyomi.data.saver.Location
+import eu.kanade.tachiyomi.data.translation.DiagnosticExportSession
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
+import eu.kanade.tachiyomi.data.translation.PageDiagnosticReport
 import eu.kanade.tachiyomi.data.translation.PageProcessingDetails
+import eu.kanade.tachiyomi.data.translation.PageProcessingReason
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.ReaderLoaderKind
+import eu.kanade.tachiyomi.data.translation.ReaderLocationDiagnostic
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.data.translation.toGlossaryKey
+import eu.kanade.tachiyomi.data.translation.writeDiagnosticDocument
+import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.loader.ArchivePageLoader
@@ -43,7 +51,11 @@ import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.HttpPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.NightPageSource
 import eu.kanade.tachiyomi.ui.reader.loader.OnlineTranslatedPageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.PageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.SelectedPageTranslationController
+import eu.kanade.tachiyomi.ui.reader.loader.StoredPageTranslationController
 import eu.kanade.tachiyomi.ui.reader.loader.TranslatingPageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.selectedPageTranslationController
 import eu.kanade.tachiyomi.ui.reader.model.InsertPage
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
@@ -52,19 +64,22 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
+import eu.kanade.tachiyomi.util.canEditCover
 import eu.kanade.tachiyomi.util.chapter.filterDownloaded
 import eu.kanade.tachiyomi.util.chapter.removeDuplicates
 import eu.kanade.tachiyomi.util.editCover
 import eu.kanade.tachiyomi.util.lang.byteSize
 import eu.kanade.tachiyomi.util.storage.DiskUtil
-import eu.kanade.tachiyomi.util.storage.cacheImageDir
+import eu.kanade.tachiyomi.util.storage.findChildFileByUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +93,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -86,8 +102,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
+import mihon.source.hitomi.HitomiSource
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
@@ -156,11 +175,31 @@ class ReaderViewModel @JvmOverloads constructor(
 
     val hasValidArgs = mangaId != -1L && initialChapterId != -1L
 
-    private val eventChannel = Channel<Event>()
+    private val eventChannel = Channel<Event>(Channel.BUFFERED)
     val eventFlow = eventChannel.receiveAsFlow()
 
     /** Shared entry point for page actions and read-only saved processing records, created on demand. */
     private val pageTranslator by lazy { PageTranslator(Injekt.get<Application>()) }
+    private var originalPreviewJob: Job? = null
+
+    private val diagnosticExportSession = DiagnosticExportSession()
+    private var diagnosticExportJob: Job? = null
+    private var diagnosticPreparationVersion = 0L
+    private var preparedDiagnosticAnchor: Pair<String, ProcessingSummaryAnchor>? = null
+    private var processingSummarySessionId = 0L
+
+    @Volatile
+    private var readerSelectionVersion = 0L
+
+    @Volatile
+    internal var readerSelectedPage: ReaderPage? = null
+        private set
+
+    // Navigation is admitted and published on Main, in the same order as viewer input.
+    private var chapterNavigationVersion = 0L
+    private var adjacentRequest: Long? = null
+    private var pendingChapterJump: Pair<ViewerChapters, ReaderPage>? = null
+    private val progressWrites = Mutex()
 
     /** 翻譯偏好（即時翻譯開關 [TranslationPreferences.liveTranslate] 由設定面板切，切換後重載章節套用包裝）。 */
     private val translationPreferences: TranslationPreferences = Injekt.get()
@@ -328,6 +367,9 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     private val onlineTriggeredChapterIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
     private val onlineTranslationLock = Any()
+
+    // Serialize the first switch to a downloaded chapter with the refresh after a queue rewrite.
+    private val downloadedChapterRefresh = Mutex()
     private val onlineTranslationPolls = mutableMapOf<Long, Job>()
     private val stoppedTranslationChapters = mutableSetOf<Long>()
     private val translationStopVersions = mutableMapOf<Long, Long>()
@@ -345,11 +387,30 @@ class ReaderViewModel @JvmOverloads constructor(
     private val stoppedOnlinePages = mutableSetOf<Pair<Long, Int>>()
 
     @Volatile
-    private var activeOnlinePageLoader: OnlineTranslatedPageLoader? = null
+    private var activeOnlinePageLoader: SelectedPageTranslationController? = null
 
     @Volatile
     private var activeOnlinePageChapter: ReaderChapter? = null
     private var onlinePageProgressJob: Job? = null
+
+    internal data class ChapterOcrPendingSnapshot(
+        val chapterId: Long,
+        val pageLoader: PageLoader,
+        val completedPageIndices: Set<Int>,
+    )
+
+    private data class OcrPendingLookupTrigger(
+        val chapter: ReaderChapter?,
+        val pageLoader: PageLoader?,
+        val hasChapterOcrPendingError: Boolean,
+        val revision: Long,
+    )
+
+    private val pageFailureBanner = MutableStateFlow<ReaderFailureBanner?>(null)
+    private val dismissedQueueErrors = MutableStateFlow<Set<QueueErrorKey>>(emptySet())
+    private val ocrPendingCompletedSnapshot = MutableStateFlow<ChapterOcrPendingSnapshot?>(null)
+    private val ocrPendingLookupRevision = MutableStateFlow(0L)
+    private val visibleBannerPageIndices = MutableStateFlow<Set<Int>>(emptySet())
 
     /**
      * 線上章的夜讀（[OnlineNightPrompt]）：[nightDownloadAskedIds]＝這次閱讀已經問過「要先下載嗎？」的章（打開夜讀模式時
@@ -360,22 +421,8 @@ class ReaderViewModel @JvmOverloads constructor(
     private val nightDownloadRequestedIds: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
     init {
-        // To save state
-        state.map { it.viewerChapters?.currChapter }
-            .distinctUntilChanged()
-            .filterNotNull()
-            .onEach { currentChapter ->
-                if (chapterPageIndex >= 0) {
-                    // Restore from SavedState
-                    currentChapter.requestedPage = chapterPageIndex
-                } else if (!currentChapter.chapter.read) {
-                    currentChapter.requestedPage = currentChapter.chapter.last_page_read
-                }
-                chapterId = currentChapter.chapter.id!!
-            }
-            .launchIn(viewModelScope)
-
         observeOnlinePageTranslation()
+        viewModelScope.launch { observeOcrPendingPageScope() }
 
         // 即時翻譯「啟動」：只有**正在讀的當前章**（viewerChapters.currChapter）才觸發翻譯——
         // 修「讀第 N 話卻把預取的 N±1 話也自動下載/翻譯」的 bug。預取/相鄰章只 loadChapter（建 loader、載頁），
@@ -386,7 +433,68 @@ class ReaderViewModel @JvmOverloads constructor(
         state.map { it.viewerChapters?.currChapter }
             .distinctUntilChanged()
             .filterNotNull()
-            .onEach { currentChapter -> onCurrentChapterActivated(currentChapter) }
+            .onEach { currentChapter ->
+                pageFailureBanner.value = null
+                dismissedQueueErrors.value = emptySet()
+                visibleBannerPageIndices.value = emptySet()
+                onCurrentChapterActivated(currentChapter)
+            }
+            .launchIn(viewModelScope)
+
+        translationManager.queueState
+            .onEach { queue ->
+                dismissedQueueErrors.update { dismissed ->
+                    ReaderFailureBannerPolicy.pruneDismissedQueueErrors(dismissed, queue)
+                }
+            }
+            .launchIn(viewModelScope)
+
+        visibleBannerPageIndices
+            .onEach { indices -> mutableState.update { it.copy(visiblePageIndices = indices) } }
+            .launchIn(viewModelScope)
+
+        combine(
+            combine(
+                state.map { Triple(it.currentChapter?.chapter?.id, it.currentChapter?.pageLoader, it.currentPage) }
+                    .distinctUntilChanged { a, b ->
+                        a.first == b.first && a.second === b.second && a.third == b.third
+                    },
+                visibleBannerPageIndices,
+                translationManager.queueState,
+            ) { (chapterId, currentLoader, currentPage), visibleIndices, queue ->
+                FailureBannerScope(chapterId, currentLoader, currentPage, visibleIndices, queue)
+            },
+            combine(
+                pageFailureBanner,
+                dismissedQueueErrors,
+                translationPreferences.translationMasterEnabled.changes(),
+                translationPreferences.nightReadEnabled.changes(),
+                ocrPendingCompletedSnapshot,
+            ) { pageBanner, dismissed, masterEnabled, nightEnabled, ocrPendingCompleted ->
+                FailureBannerInputs(pageBanner, dismissed, masterEnabled, nightEnabled, ocrPendingCompleted)
+            },
+        ) { scope, inputs ->
+            val activeCompleted = inputs.ocrPendingCompleted
+                ?.takeIf {
+                    it.chapterId == scope.currentChapterId &&
+                        it.pageLoader === scope.currentLoader &&
+                        !it.pageLoader.isRecycled
+                }
+                ?.completedPageIndices
+            ReaderFailureBannerPolicy.resolveBanner(
+                currentChapterId = scope.currentChapterId,
+                currentPage = scope.currentPage,
+                queue = scope.queue,
+                pageBanner = inputs.pageBanner,
+                dismissed = inputs.dismissed,
+                masterEnabled = inputs.masterEnabled,
+                nightEnabled = inputs.nightEnabled,
+                ocrPendingCompletedPageIndices = activeCompleted,
+                visiblePageIndices = scope.visibleIndices,
+            )
+        }
+            .distinctUntilChanged()
+            .onEach { banner -> mutableState.update { it.copy(failureBanner = banner) } }
             .launchIn(viewModelScope)
 
         // Downloading for a requested translation is cancellable, but is not translation progress.
@@ -405,7 +513,7 @@ class ReaderViewModel @JvmOverloads constructor(
             pendingTranslationIntentRevision,
         ) { chapterId, downloads, _ ->
             chapterId != null && translationManager.isPendingTranslate(chapterId) &&
-                downloads[chapterId] != Download.State.ERROR && downloads[chapterId] != Download.State.DOWNLOADED
+                (downloads[chapterId] == Download.State.QUEUE || downloads[chapterId] == Download.State.DOWNLOADING)
         }
             .distinctUntilChanged()
             .onEach { pending -> mutableState.update { it.copy(translationDownloadPending = pending) } }
@@ -418,7 +526,9 @@ class ReaderViewModel @JvmOverloads constructor(
             // 只關心「當前章 id」這一個維度，避免每翻一頁（state 其他欄位變）都重跑佇列比對。
             state.map { it.currentChapter?.chapter?.id }.distinctUntilChanged(),
             translationManager.queueState,
-        ) { currentChapterId, queue ->
+            translationManager.isTranslatePaused,
+            translationManager.pausedMangas,
+        ) { currentChapterId, queue, poolPaused, pausedMangas ->
             if (currentChapterId == null) return@combine null
             // 夜讀項不是翻譯：不算即時翻進度（與 MangaViewModel 章列指示器一致），否則同章排著夜讀會誤亮「翻譯中」。
             val item = queue.firstOrNull { it.chapter.id == currentChapterId && it.kind != TranslationItem.Kind.NIGHT }
@@ -427,7 +537,12 @@ class ReaderViewModel @JvmOverloads constructor(
                 // QUEUE＝排隊中（尚未開始、done/total 還沒意義）；TRANSLATING＝翻譯中、帶 done/total 進度。
                 // ERROR 不顯示（reader 內只報「進行中」狀態；失敗在章節清單/佇列頁處理）。
                 TranslationItem.Status.QUEUE ->
-                    LiveTranslateProgress(done = item.done, total = item.total, queued = true)
+                    LiveTranslateProgress(
+                        done = item.done,
+                        total = item.total,
+                        queued = true,
+                        paused = item.isQueuePaused(poolPaused, pausedMangas),
+                    )
                 TranslationItem.Status.TRANSLATING ->
                     LiveTranslateProgress(done = item.done, total = item.total, queued = false)
                 TranslationItem.Status.ERROR -> null
@@ -447,12 +562,40 @@ class ReaderViewModel @JvmOverloads constructor(
         // streams as the managed queue completes pages, without routing them through Downloader.
         translationManager.donePageEvents
             .onEach { (chapterId, name) ->
-                val chapter = getCurrentChapter()?.takeIf { it.chapter.id == chapterId } ?: return@onEach
-                val directory = chapter.pageLoader as? DirectoryPageLoader ?: return@onEach
-                val uri = withIOContext { runCatching { directory.file.findFile(name)?.uri }.getOrNull() }
-                chapter.pages.orEmpty().filter { it.uri == uri && uri != null }.forEach {
-                    it.clearOriginalPreview()
-                    it.reload()
+                val viewerChapters = state.value.viewerChapters ?: return@onEach
+                val targets = listOfNotNull(
+                    viewerChapters.currChapter,
+                    viewerChapters.prevChapter,
+                    viewerChapters.nextChapter,
+                ).filter { it.chapter.id == chapterId }
+                if (targets.isEmpty()) return@onEach
+                if (chapterId == viewerChapters.currChapter.chapter.id) {
+                    ocrPendingLookupRevision.update { it + 1 }
+                }
+                for (chapter in targets) {
+                    val uri = withIOContext {
+                        val directory = when (val pageLoader = chapter.pageLoader) {
+                            is DirectoryPageLoader -> pageLoader.file
+                            is DownloadPageLoader -> if (!pageLoader.isArchive) {
+                                pageLoader.looseChapterDir ?: resolveChapterDir(chapter)?.takeIf { it.isDirectory }
+                            } else {
+                                null
+                            }
+                            else -> null
+                        } ?: return@withIOContext null
+                        try {
+                            directory.findFile(name)?.uri
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    chapter.pages.orEmpty().filter { it.uri == uri && uri != null }.forEach {
+                        chapter.pageLoader?.selectedPageTranslationController()?.onStoredPageChanged(it)
+                        it.clearOriginalPreview()
+                        it.reload()
+                    }
                 }
             }
             .launchIn(viewModelScope)
@@ -467,12 +610,54 @@ class ReaderViewModel @JvmOverloads constructor(
                 }.mapTo(HashSet()) { it.chapter.id }
                 val finished = activeLocalTranslations - active
                 activeLocalTranslations = active
-                val chapter = getCurrentChapter() ?: return@onEach
-                if (manga?.isLocal() != true || chapter.chapter.id !in finished) return@onEach
-                when (chapter.pageLoader) {
-                    is ArchivePageLoader -> withIOContext { reloadCurrentChapterPreservingPage() }
-                    is DirectoryPageLoader -> chapter.pages.orEmpty().forEach { it.reload() }
-                    else -> Unit
+                val viewerChapters = state.value.viewerChapters ?: return@onEach
+                val current = viewerChapters.currChapter
+                if (current.chapter.id in finished) {
+                    ocrPendingLookupRevision.update { it + 1 }
+                    refreshChapterAfterTranslation(current)
+                }
+                val neighbors = listOfNotNull(viewerChapters.prevChapter, viewerChapters.nextChapter)
+                    .filter { it.chapter.id in finished }
+                for (neighbor in neighbors) {
+                    when (val pageLoader = neighbor.pageLoader) {
+                        is DownloadPageLoader -> if (pageLoader.isArchive) {
+                            neighbor.resetLoader()
+                            preload(neighbor)
+                        } else {
+                            neighbor.pages.orEmpty().forEach {
+                                it.clearOriginalPreview()
+                                it.reload()
+                            }
+                        }
+                        is ArchivePageLoader -> if (manga?.isLocal() == true) {
+                            neighbor.resetLoader()
+                            preload(neighbor)
+                        }
+                        is DirectoryPageLoader -> neighbor.pages.orEmpty().forEach {
+                            it.clearOriginalPreview()
+                            it.reload()
+                        }
+                        else -> {
+                            val currentManga = manga
+                            if (
+                                currentManga != null &&
+                                neighbor.hasOnlinePages() &&
+                                withIOContext {
+                                    downloadManager.isChapterDownloaded(
+                                        neighbor.chapter.name,
+                                        neighbor.chapter.scanlator,
+                                        neighbor.chapter.url,
+                                        currentManga.title,
+                                        currentManga.source,
+                                        skipCache = true,
+                                    )
+                                }
+                            ) {
+                                neighbor.resetLoader()
+                                preload(neighbor)
+                            }
+                        }
+                    }
                 }
             }
             .launchIn(viewModelScope)
@@ -480,14 +665,20 @@ class ReaderViewModel @JvmOverloads constructor(
         // 有效夜讀模式（總開關 AND 夜讀模式）切換 → 對 curr/prev/next 三章已載入的頁逐頁 reload()（holder 就地重 decode、
         // 保留縮放）。loader 的 stream 每次解碼都重讀開關 → 重 decode 就會換成夜讀版／原圖，不必離開章節。
         // drop(1) 跳過初始值（開 reader 時不重畫）；之後每次值真的改變才觸發。
-        nightEffective
-            .drop(1)
-            .onEach { on ->
-                reloadLoadedPages()
-                // 在線上章打開夜讀模式：這話沒有夜讀版、也做不了，問一次要不要先下載（[OnlineNightPrompt]）
-                if (on) promptOnlineNight(OnlineNightPrompt.Trigger.NIGHT_ON)
-            }
-            .launchIn(viewModelScope)
+        viewModelScope.launch {
+            nightEffective.drop(1)
+                .onEach { on ->
+                    // Returning to day mode must not wait for an in-flight storage scan.
+                    if (on) {
+                        promptOnlineNight(OnlineNightPrompt.Trigger.NIGHT_ON)
+                    } else {
+                        reloadLoadedPages(nightEnabled = false)
+                    }
+                }
+                .collectLatest { on ->
+                    if (on) reloadLoadedPages(nightEnabled = true)
+                }
+        }
 
         observeNightTier()
 
@@ -522,8 +713,7 @@ class ReaderViewModel @JvmOverloads constructor(
                 done = item.done,
                 total = item.total,
                 running = item.status == TranslationItem.Status.TRANSLATING,
-                paused = item.status == TranslationItem.Status.QUEUE &&
-                    (poolPaused || item.paused || item.poolKey in pausedMangas),
+                paused = item.isQueuePaused(poolPaused, pausedMangas),
             )
         }
             .distinctUntilChanged()
@@ -546,13 +736,24 @@ class ReaderViewModel @JvmOverloads constructor(
                         if (missed) {
                             // Bounded event buffer overflow: conservatively refresh at most the
                             // three loaded chapters, rather than retaining an unbounded page map.
-                            runCatching { streams.refresh() }
+                            try {
+                                streams.refresh()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                // Best-effort refresh before reloading pages.
+                            }
                             pages.forEach { it.reload() }
                         } else {
-                            runCatching { streams.changedPages(change, pages) }.getOrElse {
+                            val changed = try {
+                                streams.changedPages(change, pages)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
                                 streams.index.invalidate()
                                 pages
-                            }.forEach { it.reload() }
+                            }
+                            changed.forEach { it.reload() }
                         }
                     }
                 }
@@ -569,7 +770,15 @@ class ReaderViewModel @JvmOverloads constructor(
                     .filter { it.chapter.id == chapterId }
                 if (hit.isEmpty()) return@onEach
                 withIOContext {
-                    hit.forEach { runCatching { (it.pageLoader as? NightPageSource)?.nightStreams?.refresh() } }
+                    hit.forEach { chapter ->
+                        try {
+                            (chapter.pageLoader as? NightPageSource)?.nightStreams?.refresh()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            // Best-effort refresh before availability check / reload.
+                        }
+                    }
                 }
                 if (chapters.currChapter.chapter.id == chapterId) refreshNightAvailability(chapters.currChapter)
                 if (nightEffective.value) hit.flatMap { it.pages.orEmpty() }.forEach { it.reload() }
@@ -582,7 +791,11 @@ class ReaderViewModel @JvmOverloads constructor(
     }
 
     override fun onCleared() {
-        selectedOnlinePage.value = null
+        diagnosticExportJob?.cancel()
+        diagnosticExportSession.clear()
+        preparedDiagnosticAnchor = null
+        synchronized(onlineTranslationLock) { selectedOnlinePage.value = null }
+        clearOnlinePageStatus()
         activeOnlinePageLoader?.stop()
         val currentChapters = state.value.viewerChapters
         if (currentChapters != null) {
@@ -598,7 +811,8 @@ class ReaderViewModel @JvmOverloads constructor(
      * trigger deletion of the downloaded chapters.
      */
     fun onActivityFinish() {
-        selectedOnlinePage.value = null
+        synchronized(onlineTranslationLock) { selectedOnlinePage.value = null }
+        clearOnlinePageStatus()
         activeOnlinePageLoader?.stop()
         deletePendingChapters()
     }
@@ -620,9 +834,11 @@ class ReaderViewModel @JvmOverloads constructor(
                 val source = sourceManager.getOrStub(manga.source)
                 loader = ChapterLoader(context, downloadManager, downloadProvider, manga, source)
 
-                loadChapter(loader!!, chapterList.first { chapterId == it.chapter.id })
+                loadChapter(loader!!, chapterList.first { chapterId == it.chapter.id }) {
+                    chapterPageIndex.takeIf { it >= 0 }
+                }
             } catch (e: Throwable) {
-                if (e is CancellationException) {
+                if (e is CancellationException || e is Error) {
                     throw e
                 }
                 mutableState.update { it.copy(initError = e) }
@@ -637,49 +853,77 @@ class ReaderViewModel @JvmOverloads constructor(
     private suspend fun loadChapter(
         loader: ChapterLoader,
         chapter: ReaderChapter,
+        pageOnPublish: () -> Int?,
     ): ViewerChapters {
-        loader.loadChapter(chapter)
+        // Own the chapter until the viewer accepts it, including cancellation on the dispatcher handoff.
+        chapter.ref()
+        try {
+            loader.loadChapter(chapter)
 
-        val chapterPos = chapterList.indexOf(chapter)
-        val newChapters = ViewerChapters(
-            chapter,
-            chapterList.getOrNull(chapterPos - 1),
-            chapterList.getOrNull(chapterPos + 1),
-        )
+            val chapterPos = chapterList.indexOf(chapter)
+            val newChapters = ViewerChapters(
+                chapter,
+                chapterList.getOrNull(chapterPos - 1),
+                chapterList.getOrNull(chapterPos + 1),
+            )
 
-        withUIContext {
-            mutableState.update {
-                // Add new references first to avoid unnecessary recycling
-                newChapters.ref()
-                it.viewerChapters?.unref()
-
+            withUIContext {
+                val pages = chapter.pages ?: throw CancellationException("Chapter pages were released")
+                val jump = pageOnPublish()
+                val previousToDownload = chapterToDownload
+                if (
+                    previousToDownload != null &&
+                    previousToDownload.chapter.id != newChapters.currChapter.chapter.id &&
+                    !previousToDownload.chapter.read
+                ) {
+                    downloadManager.addDownloadsToStartOfQueue(listOf(previousToDownload))
+                }
                 chapterToDownload = cancelQueuedDownloads(newChapters.currChapter)
-                it.copy(
-                    viewerChapters = newChapters,
-                    bookmarked = newChapters.currChapter.chapter.bookmark,
-                )
+                val outgoing = getCurrentChapter()
+                if (outgoing != null && outgoing !== chapter && chapterReadStartTime != null) {
+                    updateHistory()
+                    restartReadTimer()
+                }
+                chapter.requestedPage = (jump ?: chapter.requestedPage).coerceIn(0, pages.lastIndex)
+                pendingChapterJump = jump?.let { newChapters to pages[chapter.requestedPage] }
+                chapterId = chapter.chapter.id!!
+                chapterPageIndex = chapter.requestedPage
+                newChapters.ref()
+                visibleBannerPageIndices.value = emptySet()
+                val previous = mutableState.getAndUpdate {
+                    it.copy(
+                        viewerChapters = newChapters,
+                        currentPage = chapterPageIndex + 1,
+                        bookmarked = newChapters.currChapter.chapter.bookmark,
+                    )
+                }
+                previous.viewerChapters?.unref()
             }
+            return newChapters
+        } finally {
+            chapter.unref()
         }
-        return newChapters
     }
 
     /**
      * Called when the user changed to the given [chapter] when changing pages from the viewer.
      * It's used only to set this chapter as active.
      */
-    private fun loadNewChapter(chapter: ReaderChapter) {
+    private fun loadNewChapter(chapter: ReaderChapter, version: Long) {
         val loader = loader ?: return
 
         viewModelScope.launchIO {
             logcat { "Loading ${chapter.chapter.url}" }
 
-            updateHistory()
-            restartReadTimer()
-
             try {
-                loadChapter(loader, chapter)
+                loadChapter(loader, chapter) {
+                    if (version != chapterNavigationVersion || getCurrentChapter() === chapter) {
+                        throw CancellationException("Visible chapter changed")
+                    }
+                    null
+                }
             } catch (e: Throwable) {
-                if (e is CancellationException) {
+                if (e is CancellationException || e is Error) {
                     throw e
                 }
                 logcat(LogPriority.ERROR, e)
@@ -690,7 +934,11 @@ class ReaderViewModel @JvmOverloads constructor(
     /** Activate whole-chapter work only for stored loaders; HTTP work is selected-page-only. */
     private suspend fun onCurrentChapterActivated(chapter: ReaderChapter) {
         val pageLoader = chapter.pageLoader
-        if (pageLoader is OnlineTranslatedPageLoader) return
+        if (pageLoader is OnlineTranslatedPageLoader ||
+            (pageLoader is DownloadPageLoader && getSource() != null)
+        ) {
+            return
+        }
         if (pageLoader is TranslatingPageLoader) {
             // 已下載 + 已包裝：整章插隊排入翻譯佇列（冪等；loader 內 enqueued 旗標去重）。
             synchronized(onlineTranslationLock) {
@@ -728,11 +976,16 @@ class ReaderViewModel @JvmOverloads constructor(
                     OnlinePagePlan(selection, master, live, chapter.first, chapter.second)
                 }.collectLatest { plan ->
                     val selection = plan.selection
+                    if (!plan.masterEnabled && selection != null && selection.retryVersion > 0L) {
+                        // Turning translation back on must not replay a previous manual action.
+                        selectedOnlinePage.compareAndSet(selection, selection.copy(retryVersion = 0L))
+                        return@collectLatest
+                    }
                     val page = selection?.page
                     val online = page?.takeIf {
                         it.chapter === plan.currentChapter || selection.retryVersion > 0L
                     }
-                        ?.chapter?.pageLoader as? OnlineTranslatedPageLoader
+                        ?.chapter?.pageLoader?.selectedPageTranslationController()
                     if (activeOnlinePageLoader !== online) {
                         // A non-cooperative native call must drain before a different chapter's
                         // loader can start. Cancelling a selection cannot skip this ownership handoff.
@@ -740,10 +993,13 @@ class ReaderViewModel @JvmOverloads constructor(
                         onlinePageProgressJob?.cancel()
                         activeOnlinePageLoader = online
                         activeOnlinePageChapter = page?.chapter.takeIf { online != null }
-                        mutableState.update { it.copy(onlinePageProgress = null, onlinePageIndex = null) }
+                        clearOnlinePageStatus()
                         if (online != null) observeOnlinePageProgress(online)
                     }
                     if (online == null) return@collectLatest
+                    if (!plan.masterEnabled) {
+                        mutableState.update { it.copy(onlinePagePartial = false) }
+                    }
 
                     val chapterId = page.chapter.chapter.id
                     val manuallyRequested = selection.retryVersion > 0L
@@ -751,7 +1007,9 @@ class ReaderViewModel @JvmOverloads constructor(
                         chapterId != null &&
                             (chapterId in stoppedTranslationChapters || (chapterId to page.index) in stoppedOnlinePages)
                     }
-                    val automaticallyAllowed = if (plan.liveEnabled && !plan.wholeChapterBusy && !stopped) {
+                    val automaticallyAllowed = if (
+                        plan.masterEnabled && plan.liveEnabled && !plan.wholeChapterBusy && !stopped
+                    ) {
                         try {
                             loader?.engineReady() == true && loader?.autoTranslateAllowed() == true
                         } catch (error: Exception) {
@@ -764,53 +1022,93 @@ class ReaderViewModel @JvmOverloads constructor(
                     }
                     val translate = plan.masterEnabled && (manuallyRequested || automaticallyAllowed)
                     val retry = manuallyRequested && selection.retryVersion != deliveredManualVersion
-                    if (translate && retry) {
-                        deliveredManualVersion = selection.retryVersion
+                    if (translate && manuallyRequested) {
                         val context = Injekt.get<Application>()
-                        if (!TranslationEngineConfig.modelsResolvable(context)) {
+                        if (TranslationEngineConfig.isProviderBaseMissing(translationPreferences)) {
                             online.select(page, translate = false, retryVersion = selection.retryVersion)
-                            eventChannel.send(
-                                Event.TranslateModelsUnavailable(TranslationEngineConfig.modelsOutdated(context)),
-                            )
+                            if (retry) {
+                                deliveredManualVersion = selection.retryVersion
+                                val currentLoader = page.chapter.pageLoader
+                                withUIContext {
+                                    setPageFailureBannerIfCurrent(
+                                        page = page,
+                                        loader = currentLoader,
+                                        banner = ReaderFailureBanner(
+                                            failureCode = TranslationFailureCode.PROVIDER_CONFIGURATION,
+                                            retryTarget = RetryTarget.SinglePageTranslate(page, currentLoader),
+                                        ),
+                                    )
+                                }
+                                eventChannel.send(
+                                    Event.TranslatePageResult(false, TranslationFailureCode.PROVIDER_CONFIGURATION),
+                                )
+                            }
                             return@collectLatest
                         }
-                        eventChannel.send(Event.TranslatePageStarted)
+                        if (!translationEngineService.ensureModelsResolvable(context)) {
+                            online.select(page, translate = false, retryVersion = selection.retryVersion)
+                            if (retry) {
+                                deliveredManualVersion = selection.retryVersion
+                                eventChannel.send(
+                                    Event.TranslateModelsUnavailable(TranslationEngineConfig.modelsOutdated(context)),
+                                )
+                            }
+                            return@collectLatest
+                        }
+                    }
+                    val explicitRetry = retry && translate
+                    if (explicitRetry) {
+                        deliveredManualVersion = selection.retryVersion
+                        withUIContext {
+                            if (selectedOnlinePage.value?.page === page) {
+                                pageFailureBanner.value = null
+                            }
+                        }
                     }
                     online.select(
                         page,
                         translate = translate,
-                        explicitRetry = retry && translate,
+                        explicitRetry = explicitRetry,
                         retryVersion = selection.retryVersion,
                     )
+                    if (explicitRetry) {
+                        eventChannel.send(Event.TranslatePageStarted)
+                    }
                 }
             } finally {
                 withContext(NonCancellable) { activeOnlinePageLoader?.stopAndJoin() }
                 onlinePageProgressJob?.cancel()
                 activeOnlinePageLoader = null
                 activeOnlinePageChapter = null
+                clearOnlinePageStatus()
             }
         }
     }
 
-    private fun observeOnlinePageProgress(online: OnlineTranslatedPageLoader) {
+    private fun observeOnlinePageProgress(online: SelectedPageTranslationController) {
         onlinePageProgressJob = online.progress.onEach { progress ->
             // A cancelled old observer must not clear a new loader's current progress.
             if (activeOnlinePageLoader !== online) return@onEach
             val selection = selectedOnlinePage.value
             if (progress == null || selection == null) {
-                mutableState.update { it.copy(onlinePageProgress = null, onlinePageIndex = null) }
+                clearOnlinePageStatus()
                 return@onEach
             }
             // A delayed old terminal must neither announce a new retry nor clear its progress.
             if (!progress.matchesSelection(
                     selection.page,
                     selection.retryVersion,
-                    online,
+                    online.owner,
                     activeOnlinePageChapter,
                     getCurrentChapter(),
                 )
             ) {
                 return@onEach
+            }
+            val chapterId = progress.page.chapter.chapter.id
+            val pageStopped = synchronized(onlineTranslationLock) {
+                chapterId != null &&
+                    (chapterId in stoppedTranslationChapters || (chapterId to progress.pageIndex) in stoppedOnlinePages)
             }
             val active = progress.stage == OnlineTranslatedPageLoader.Stage.WAITING_IMAGE ||
                 progress.stage == OnlineTranslatedPageLoader.Stage.CAPTURING ||
@@ -818,6 +1116,14 @@ class ReaderViewModel @JvmOverloads constructor(
             mutableState.update {
                 it.copy(
                     onlinePageIndex = progress.pageIndex.takeIf { active },
+                    onlinePagePartial = translationPreferences.translationMasterEnabled.get() &&
+                        (
+                            (progress.stage == OnlineTranslatedPageLoader.Stage.STORED_PARTIAL && !pageStopped) ||
+                                (
+                                    progress.stage == OnlineTranslatedPageLoader.Stage.FINISHED &&
+                                        progress.result == PageTranslator.SinglePageResult.PARTIAL
+                                    )
+                            ),
                     onlinePageProgress = if (active) {
                         LiveTranslateProgress(
                             done = 0,
@@ -829,21 +1135,63 @@ class ReaderViewModel @JvmOverloads constructor(
                     },
                 )
             }
+            if (online is StoredPageTranslationController &&
+                progress.stage == OnlineTranslatedPageLoader.Stage.FINISHED &&
+                (
+                    progress.result == PageTranslator.SinglePageResult.TRANSLATED ||
+                        progress.result == PageTranslator.SinglePageResult.PARTIAL ||
+                        progress.result == PageTranslator.SinglePageResult.SKIPPED
+                    )
+            ) {
+                manga?.id?.let { Injekt.get<eu.kanade.tachiyomi.data.translation.TranslationCache>().invalidate(it) }
+                ocrPendingLookupRevision.update { it + 1 }
+            }
+            if (ReaderFailureBannerPolicy.shouldClearPageBannerOnOnlineProgress(progress.stage, progress.result)) {
+                pageFailureBanner.value = null
+            }
             if (progress.stage == OnlineTranslatedPageLoader.Stage.FAILED ||
                 (progress.stage == OnlineTranslatedPageLoader.Stage.FINISHED && selection.retryVersion > 0L)
             ) {
                 val event = when (progress.result) {
-                    PageTranslator.SinglePageResult.TRANSLATED -> Event.TranslatePageResult(true)
-                    PageTranslator.SinglePageResult.PARTIAL -> Event.TranslatePagePartial
-                    PageTranslator.SinglePageResult.SKIPPED -> Event.TranslatePageSkipped
+                    PageTranslator.SinglePageResult.TRANSLATED -> {
+                        pageFailureBanner.value = null
+                        Event.TranslatePageResult(true)
+                    }
+                    PageTranslator.SinglePageResult.PARTIAL -> {
+                        pageFailureBanner.value = null
+                        Event.TranslatePagePartial
+                    }
+                    PageTranslator.SinglePageResult.SKIPPED -> {
+                        pageFailureBanner.value = null
+                        Event.TranslatePageSkipped(progress.skipReason)
+                    }
                     PageTranslator.SinglePageResult.NO_ORIGINAL -> Event.TranslatePageNoOriginal
                     PageTranslator.SinglePageResult.SOURCE_AMBIGUOUS -> Event.TranslatePageSourceAmbiguous
                     PageTranslator.SinglePageResult.TOO_LARGE -> Event.TranslatePageTooLarge
-                    else -> Event.TranslatePageResult(false, progress.failureCode)
+                    else -> {
+                        val code = progress.failureCode ?: TranslationFailureCode.UNKNOWN
+                        val currentLoader = selection.page.chapter.pageLoader
+                        setPageFailureBannerIfCurrent(
+                            page = selection.page,
+                            loader = currentLoader,
+                            banner = ReaderFailureBanner(
+                                failureCode = code,
+                                failureHttpCode = progress.failureHttpCode,
+                                retryTarget = RetryTarget.SinglePageTranslate(selection.page, currentLoader),
+                            ),
+                        )
+                        Event.TranslatePageResult(false, progress.failureCode, progress.failureHttpCode)
+                    }
                 }
-                eventChannel.trySend(event)
+                eventChannel.send(event)
             }
         }.launchIn(viewModelScope)
+    }
+
+    private fun clearOnlinePageStatus() {
+        mutableState.update {
+            it.copy(onlinePageProgress = null, onlinePageIndex = null, onlinePagePartial = false)
+        }
     }
 
     /**
@@ -856,14 +1204,14 @@ class ReaderViewModel @JvmOverloads constructor(
      * 範圍：只預取**已下載**的下一章（不在此自動下載未下載章——尊重資料/電量；未下載章仍由原路徑在讀到時處理）。
      * gate 與即時翻一致（開關 + 引擎就緒 + 來源/分類），且跳過已整章翻好的章。深度＝下 1 章（保守、夠用）。
      */
-    private suspend fun prefetchNextChapters(current: ReaderChapter) {
-        val manga = manga ?: return
-        val loader = loader ?: return
-        if (!translationPreferences.translationMasterEnabled.get()) return
-        if (!translationPreferences.liveTranslate.get()) return
-        if (!loader.engineReady()) return
-        if (!loader.autoTranslateAllowed()) return
-        val currentId = current.chapter.id ?: return
+    private suspend fun prefetchNextChapters(current: ReaderChapter) = withIOContext {
+        val manga = manga ?: return@withIOContext
+        val loader = loader ?: return@withIOContext
+        if (!translationPreferences.translationMasterEnabled.get()) return@withIOContext
+        if (!translationPreferences.liveTranslate.get()) return@withIOContext
+        if (!loader.engineReady()) return@withIOContext
+        if (!loader.autoTranslateAllowed()) return@withIOContext
+        val currentId = current.chapter.id ?: return@withIOContext
         val nextChapters = getNextChapters.await(manga.id, currentId, onlyUnread = false)
             .filter { it.id != currentId } // await 回傳含當前章起 → 去掉自己
             .take(1) // 預取深度＝下 1 章
@@ -912,41 +1260,52 @@ class ReaderViewModel @JvmOverloads constructor(
             // or enqueue the complete chapter in DownloadManager.
             return
         }
-        val stopVersion = synchronized(onlineTranslationLock) {
-            if (chapterId in stoppedTranslationChapters) return
-            translationStopVersions[chapterId] ?: 0L
-        }
-        if (chapterId in onlineTriggeredChapterIds) return
-
+        val domainChapter = chapter.chapter.toDomainChapter() ?: return
         // gate：即時翻開關 + 引擎就緒（key+模型，**不含**「下載時翻譯」開關）+ 分類（與已下載路徑 shouldTranslateLive 同一份語義）。
         // ★ 用 loader.engineReady() 而非 translationManager.isReady()——後者含 translationEnabled，
         //   「只開即時翻、沒開下載時翻」的使用者會被它擋掉（線上顯示「未啟動」即此 bug）。
-        if (!translationPreferences.translationMasterEnabled.get()) return
-        if (!translationPreferences.liveTranslate.get()) return
-        if (!loader.engineReady()) return
-        if (!loader.autoTranslateAllowed()) return
-
-        val domainChapter = chapter.chapter.toDomainChapter() ?: return
-        if (translationManager.isTranslated(manga, domainChapter)) return
-        val format = runCatching { source.getFormat(chapter.chapter) }.getOrNull()
-        if (format !is Format.Directory && format !is Format.Archive) return
-        synchronized(onlineTranslationLock) {
-            if (chapterId in stoppedTranslationChapters ||
-                (translationStopVersions[chapterId] ?: 0L) != stopVersion ||
-                getCurrentChapter()?.chapter?.id != chapterId ||
-                !translationPreferences.translationMasterEnabled.get() ||
-                !translationPreferences.liveTranslate.get() ||
-                !onlineTriggeredChapterIds.add(chapterId)
-            ) {
-                return
-            }
-            translationManager.translate(
-                manga,
-                listOf(domainChapter),
-                atFront = true,
-                method = translationManager.liveInpaintMethod(),
-            )
-        }
+        // Keep all disk/SAF/DB checks strictly off Dispatchers.Main and outside synchronized(onlineTranslationLock).
+        ReaderChapterTranslationActivation.runGuardedByStopVersion(
+            lock = onlineTranslationLock,
+            readStopVersionLocked = {
+                if (chapterId in stoppedTranslationChapters || chapterId in onlineTriggeredChapterIds) {
+                    null
+                } else {
+                    translationStopVersions[chapterId] ?: 0L
+                }
+            },
+            evaluateOffMain = {
+                if (!translationPreferences.translationMasterEnabled.get()) return@runGuardedByStopVersion false
+                if (!translationPreferences.liveTranslate.get()) return@runGuardedByStopVersion false
+                if (!loader.engineReady()) return@runGuardedByStopVersion false
+                if (!loader.autoTranslateAllowed()) return@runGuardedByStopVersion false
+                if (translationManager.isTranslated(manga, domainChapter)) return@runGuardedByStopVersion false
+                val format = try {
+                    source.getFormat(chapter.chapter, manga.url)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Error) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                format is Format.Directory || format is Format.Archive
+            },
+            commitLocked = {
+                if (getCurrentChapter()?.chapter?.id == chapterId &&
+                    translationPreferences.translationMasterEnabled.get() &&
+                    translationPreferences.liveTranslate.get() &&
+                    onlineTriggeredChapterIds.add(chapterId)
+                ) {
+                    translationManager.translate(
+                        manga,
+                        listOf(domainChapter),
+                        atFront = true,
+                        method = translationManager.liveInpaintMethod(),
+                    )
+                }
+            },
+        )
     }
 
     /** Explicit whole-chapter request only: download, await publication, then reload stored pages. */
@@ -982,24 +1341,69 @@ class ReaderViewModel @JvmOverloads constructor(
         }
     }
 
-    /**
-     * 線上章按了下載之後（即時翻譯、夜讀共用）：**有界輪詢**章節夾出現（下載完成、改名成正式名稱後才有；權威信號、無漏接），
-     * 每一步照 [OnlineDownloadPoll.step]：
-     *  - 使用者換到別話 → 放棄重載（下載與排入的工作在背景照做，靠 markForTranslate／markForNight）。
-     *  - 鬆散資料夾出現 → 重載當前章、保留頁碼（[reloadCurrentChapterPreservingPage]）。即時翻譯與夜讀可能同時在等同一話：
-     *    先到的那個重載，後到的看這話已經不是線上章了就不再重載、只重算夜讀狀態。
-     *  - 下載成壓縮檔 → 維持線上原圖（即時翻與夜讀都只支援鬆散資料夾）。
-     *  - 等太久 → 放棄重載。
-     * 綁在 viewModelScope：使用者離開閱讀器（VM cleared）就取消。[what]＝紀錄用的流程名。在 IO 呼叫。
-     */
+    private suspend fun refreshChapterAfterTranslation(current: ReaderChapter) = downloadedChapterRefresh.withLock {
+        if (getCurrentChapter() !== current) return@withLock
+        when (val pageLoader = current.pageLoader) {
+            is DownloadPageLoader -> if (pageLoader.isArchive) {
+                withIOContext { reloadCurrentChapterPreservingPage(current) }
+            } else {
+                current.pages.orEmpty().forEach { page ->
+                    pageLoader.selectedPageTranslationController()?.onStoredPageChanged(page)
+                    page.clearOriginalPreview()
+                    page.reload()
+                }
+            }
+            is TranslatingPageLoader -> current.pages.orEmpty().forEach { page ->
+                page.clearOriginalPreview()
+                page.reload()
+            }
+            is ArchivePageLoader -> if (manga?.isLocal() == true) {
+                withIOContext { reloadCurrentChapterPreservingPage(current) }
+            }
+            is DirectoryPageLoader -> current.pages.orEmpty().forEach {
+                it.clearOriginalPreview()
+                it.reload()
+            }
+            else -> {
+                val currentManga = manga
+                if (
+                    currentManga != null &&
+                    current.hasOnlinePages() &&
+                    withIOContext {
+                        downloadManager.isChapterDownloaded(
+                            current.chapter.name,
+                            current.chapter.scanlator,
+                            current.chapter.url,
+                            currentManga.title,
+                            currentManga.source,
+                            skipCache = true,
+                        )
+                    }
+                ) {
+                    withIOContext { reloadCurrentChapterPreservingPage(current) }
+                }
+            }
+        }
+    }
+
+    private suspend fun openDownloadedChapter(chapter: ReaderChapter) = downloadedChapterRefresh.withLock {
+        if (getCurrentChapter() !== chapter) return@withLock
+        if (chapter.hasOnlinePages()) {
+            reloadCurrentChapterPreservingPage(chapter)
+        } else {
+            refreshNightAvailability(chapter)
+        }
+    }
+
+    /** Switch the open reader to a readable published download, independently of translation or night rendering. */
     private suspend fun awaitDownloadThenReload(chapter: ReaderChapter, what: String) {
         val manga = manga ?: return
         val source = sourceManager.getOrStub(manga.source)
         var waited = 0L
         while (true) {
             val stillCurrent = getCurrentChapter()?.chapter?.id == chapter.chapter.id
-            val dir = if (stillCurrent) {
-                downloadProvider.findChapterDir(
+            val download = if (stillCurrent) {
+                downloadProvider.findReadableDownloadedChapterDir(
                     chapter.chapter.name,
                     chapter.chapter.scanlator,
                     chapter.chapter.url,
@@ -1012,8 +1416,7 @@ class ReaderViewModel @JvmOverloads constructor(
             when (
                 OnlineDownloadPoll.step(
                     stillCurrent = stillCurrent,
-                    dirFound = dir != null,
-                    isDirectory = dir?.isDirectory == true,
+                    downloadFound = download != null,
                     timedOut = waited >= ONLINE_DOWNLOAD_TIMEOUT_MS,
                 )
             ) {
@@ -1022,15 +1425,7 @@ class ReaderViewModel @JvmOverloads constructor(
                     waited += ONLINE_DOWNLOAD_POLL_MS
                 }
                 OnlineDownloadPoll.Step.RELOAD -> {
-                    if (chapter.hasOnlinePages()) {
-                        reloadCurrentChapterPreservingPage()
-                    } else {
-                        refreshNightAvailability(chapter)
-                    }
-                    return
-                }
-                OnlineDownloadPoll.Step.ARCHIVE -> {
-                    logcat(LogPriority.WARN) { "$what：下載成壓縮檔，只支援鬆散資料夾，維持線上原圖" }
+                    openDownloadedChapter(chapter)
                     return
                 }
                 OnlineDownloadPoll.Step.LEFT -> {
@@ -1049,7 +1444,7 @@ class ReaderViewModel @JvmOverloads constructor(
      * 重載**當前章**並保留閱讀位置（線上下載完成後轉入已下載路徑用；復用 reader 既有的章節重載樣式）。
      *
      * 做法：
-     *  1. 記下當前頁 index（[chapterPageIndex]，由 [updateChapterProgress] 持續更新；退化用 last_page_read）。
+     *  1. 記下目前章節的 [ReaderChapter.requestedPage]，由 [onPageSelected] 更新。
      *  2. **回收並重置** curr/prev/next 三個 [ReaderChapter] 的 loader（recycle + pageLoader=null + state=Wait）
      *     → 讓 [ChapterLoader.getPageLoader] 重跑：當前章現已下載 → 重新包成 [TranslatingPageLoader]。
      *  3. 把當前章的 [ReaderChapter.requestedPage] 設成記下的頁 → viewer `setChapters` 會定位回該頁
@@ -1058,23 +1453,35 @@ class ReaderViewModel @JvmOverloads constructor(
      *
      * 已在背景（viewModelScope.launchIO）呼叫。失敗只記 log、維持原狀（線上原圖仍可讀，§11 不變式）。
      */
-    private suspend fun reloadCurrentChapterPreservingPage() {
+    private suspend fun reloadCurrentChapterPreservingPage(currChapter: ReaderChapter) {
         val loader = loader ?: return
-        val chapters = state.value.viewerChapters ?: return
-        val currChapter = chapters.currChapter
-        // 保留閱讀位置：優先用即時追蹤的可見頁 index，退化用 last_page_read（≥0 才有意義）。
-        val targetPage = chapterPageIndex.takeIf { it >= 0 } ?: currChapter.chapter.last_page_read
 
         try {
-            // 回收 + 重置三章 loader，逼 ChapterLoader 重建（當前章已下載 → 重新包成 TranslatingPageLoader）。
-            listOfNotNull(chapters.currChapter, chapters.prevChapter, chapters.nextChapter).forEach { rc ->
-                rc.pageLoader?.recycle()
-                rc.pageLoader = null
-                rc.state = ReaderChapter.State.Wait
+            val activeController = withUIContext {
+                currChapter.takeIf { state.value.viewerChapters?.currChapter === it }
+                    ?.pageLoader
+                    ?.selectedPageTranslationController()
             }
-            currChapter.requestedPage = targetPage
-
-            loadChapter(loader, currChapter)
+            if (activeController != null) {
+                withContext(NonCancellable) { activeController.stopAndJoin() }
+            }
+            val (version, targetPage) = withUIContext {
+                val chapters = state.value.viewerChapters
+                if (chapters == null || chapters.currChapter !== currChapter) {
+                    return@withUIContext null
+                }
+                pageFailureBanner.value = null
+                val index = currChapter.requestedPage
+                listOfNotNull(chapters.currChapter, chapters.prevChapter, chapters.nextChapter)
+                    .forEach { it.resetLoader() }
+                chapterNavigationVersion to index
+            } ?: return
+            loadChapter(loader, currChapter) {
+                if (version != chapterNavigationVersion || getCurrentChapter() !== currChapter) {
+                    throw CancellationException("Reader left the chapter")
+                }
+                targetPage
+            }
             eventChannel.send(Event.ReloadViewerChapters)
 
             // 重載後當前章已下載 → 已重新包成 TranslatingPageLoader。**必須在此直接啟動**：
@@ -1089,7 +1496,11 @@ class ReaderViewModel @JvmOverloads constructor(
             refreshNightAvailability(currChapter)
             logcat { "線上即時翻：已重載當前章進已下載路徑（保留第 $targetPage 頁）" }
         } catch (e: Throwable) {
-            if (e is CancellationException) throw e
+            if (e is Error) throw e
+            if (e is CancellationException) {
+                currentCoroutineContext().ensureActive()
+                return
+            }
             logcat(LogPriority.ERROR, e) { "線上即時翻：重載當前章失敗，維持原狀" }
         }
     }
@@ -1097,24 +1508,42 @@ class ReaderViewModel @JvmOverloads constructor(
     /**
      * Called when the user is going to load the prev/next chapter through the toolbar buttons.
      */
-    private suspend fun loadAdjacent(chapter: ReaderChapter) {
-        val loader = loader ?: return
+    private suspend fun loadAdjacent(chapter: ReaderChapter, firstPage: Boolean): Unit = withContext(
+        Dispatchers.Main.immediate,
+    ) {
+        val loader = loader ?: return@withContext
+        val version = ++chapterNavigationVersion
+        adjacentRequest = version
 
         logcat { "Loading adjacent ${chapter.chapter.url}" }
 
         mutableState.update { it.copy(isLoadingAdjacentChapter = true) }
         try {
             withIOContext {
-                loadChapter(loader, chapter)
+                loadChapter(loader, chapter) {
+                    if (version != chapterNavigationVersion) throw CancellationException("Chapter navigation changed")
+                    if (firstPage) 0 else chapter.requestedPage
+                }
             }
         } catch (e: Throwable) {
-            if (e is CancellationException) {
+            if (e is CancellationException || e is Error) {
                 throw e
             }
             logcat(LogPriority.ERROR, e)
+            if (version == chapterNavigationVersion) eventChannel.send(Event.ChapterLoadFailed(e))
         } finally {
-            mutableState.update { it.copy(isLoadingAdjacentChapter = false) }
+            if (adjacentRequest == version) {
+                adjacentRequest = null
+                mutableState.update { it.copy(isLoadingAdjacentChapter = false) }
+            }
         }
+    }
+
+    internal fun takeChapterJump(chapters: ViewerChapters): ReaderPage? {
+        val (owner, page) = pendingChapterJump ?: return null
+        if (owner.currChapter !== chapters.currChapter || owner.currChapter !== getCurrentChapter()) return null
+        pendingChapterJump = null
+        return page
     }
 
     /**
@@ -1122,26 +1551,6 @@ class ReaderViewModel @JvmOverloads constructor(
      * that the user doesn't have to wait too long to continue reading.
      */
     suspend fun preload(chapter: ReaderChapter) {
-        if (chapter.state is ReaderChapter.State.Loaded || chapter.state == ReaderChapter.State.Loading) {
-            return
-        }
-
-        if (chapter.pageLoader?.isLocal == false) {
-            val manga = manga ?: return
-            val dbChapter = chapter.chapter
-            val isDownloaded = downloadManager.isChapterDownloaded(
-                dbChapter.name,
-                dbChapter.scanlator,
-                dbChapter.url,
-                manga.title,
-                manga.source,
-                skipCache = true,
-            )
-            if (isDownloaded) {
-                chapter.state = ReaderChapter.State.Wait
-            }
-        }
-
         if (chapter.state != ReaderChapter.State.Wait && chapter.state !is ReaderChapter.State.Error) {
             return
         }
@@ -1149,14 +1558,14 @@ class ReaderViewModel @JvmOverloads constructor(
         val loader = loader ?: return
         try {
             logcat { "Preloading ${chapter.chapter.url}" }
-            loader.loadChapter(chapter)
+            loader.loadChapter(chapter, requireReference = true)
         } catch (e: Throwable) {
-            if (e is CancellationException) {
+            if (e is CancellationException || e is Error) {
                 throw e
             }
             return
         }
-        eventChannel.trySend(Event.ReloadViewerChapters)
+        eventChannel.send(Event.ReloadViewerChapters)
     }
 
     fun onViewerLoaded(viewer: Viewer?) {
@@ -1170,40 +1579,84 @@ class ReaderViewModel @JvmOverloads constructor(
      * read, update tracking services, enqueue downloaded chapter deletion, and updating the active chapter if this
      * [page]'s chapter is different from the currently active.
      */
-    fun onPageSelected(page: ReaderPage, visible: List<ReaderPage>? = listOf(page)) {
+    fun onPageSelected(
+        page: ReaderPage,
+        visible: List<ReaderPage>? = listOf(page),
+        allowComplete: Boolean = true,
+    ) {
+        // Rebinding the adapter can report its old selection before it applies an explicit jump.
+        if (pendingChapterJump != null) return
+        val actualPage = (page as? InsertPage)?.parent ?: page
+        val selectedChapter = actualPage.chapter
+        val pages = selectedChapter.pages ?: return
+        if (pages.getOrNull(actualPage.index) !== actualPage) return
+        val previousPage = readerSelectedPage
+        val previousActualPage = previousPage?.sourcePage
+        val changedChapter = previousPage?.chapter !== selectedChapter
+        if (changedChapter && previousPage != null &&
+            (adjacentRequest == null || selectedChapter !== getCurrentChapter())
+        ) {
+            chapterNavigationVersion++
+        }
+        if (previousActualPage !== actualPage) {
+            pageFailureBanner.value = null
+        }
+        if (previousPage !== page) {
+            originalPreviewJob?.cancel()
+            if (state.value.dialog is Dialog.ReRenderMethod) closeDialog()
+            readerSelectedPage = page
+            readerSelectionVersion++
+        }
         // 夜讀換檔位的「這頁沒差異」提示看的是畫面上看得到的頁（分割頁的半頁＝parent 那個檔）
         visibleNightPages = visible?.map { (it as? InsertPage)?.parent ?: it }
-
-        val actualPage = (page as? InsertPage)?.parent ?: page
-        val onlinePage = actualPage.takeIf { it.chapter.pageLoader is OnlineTranslatedPageLoader }
-        // Split halves and repeated callbacks retain the same selection/manual request.
-        if (selectedOnlinePage.value?.page !== onlinePage) {
-            // A previous native call can take time to drain; its indicator belongs to the old page.
-            mutableState.update { it.copy(onlinePageProgress = null, onlinePageIndex = null) }
-            selectedOnlinePage.value = onlinePage?.let { OnlinePageSelection(it) }
+        if (selectedChapter === getCurrentChapter()) {
+            val visibleForBanner = visible
+                ?.asSequence()
+                ?.map { it.sourcePage }
+                ?.filter { it.chapter === selectedChapter }
+                ?.mapTo(LinkedHashSet()) { it.index }
+                ?.takeIf { it.isNotEmpty() }
+                ?: setOf(actualPage.index)
+            visibleBannerPageIndices.value = visibleForBanner
         }
 
-        // InsertPage doesn't change page progress
-        if (page is InsertPage) {
-            return
+        val onlinePage = actualPage.takeIf { it.chapter.pageLoader?.selectedPageTranslationController() != null }
+        // Split halves and repeated callbacks retain the same selection/manual request.
+        synchronized(onlineTranslationLock) {
+            if (selectedOnlinePage.value?.page !== onlinePage) {
+                // A previous native call can take time to drain; its indicator belongs to the old page.
+                clearOnlinePageStatus()
+                selectedOnlinePage.value = onlinePage?.let { OnlinePageSelection(it) }
+            }
+        }
+
+        // Both halves share progress, including when reading backward lands on the second half first.
+        if (page is InsertPage || previousPage is InsertPage) {
+            val previousOriginal = (previousPage as? InsertPage)?.parent ?: previousPage
+            if (previousOriginal === actualPage) {
+                if (allowComplete && actualPage.index == pages.lastIndex && !selectedChapter.chapter.read) {
+                    persistReadingProgress {
+                        updateChapterProgress(selectedChapter, actualPage, pages.lastIndex, allowComplete = true)
+                    }
+                }
+                return
+            }
         }
 
         // 即時翻譯：頁剛變成當前頁 → 若已翻好就補換譯圖（修「預載的相鄰頁在 off-screen 翻好、變當前頁卻卡原圖」）。
-        (page.chapter.pageLoader as? TranslatingPageLoader)?.refreshSelected(page)
-        val selectedChapter = page.chapter
-        val pages = selectedChapter.pages ?: return
+        (selectedChapter.pageLoader as? TranslatingPageLoader)?.refreshSelected(actualPage)
+        selectedChapter.requestedPage = actualPage.index
+        chapterId = selectedChapter.chapter.id!!
+        chapterPageIndex = actualPage.index
+        mutableState.update { it.copy(currentPage = actualPage.number) }
+        persistReadingProgress { updateChapterProgress(selectedChapter, actualPage, pages.lastIndex, allowComplete) }
 
-        // Save last page read and mark as read if needed
-        viewModelScope.launchNonCancellable {
-            updateChapterProgress(selectedChapter, page)
-        }
-
-        if (selectedChapter != getCurrentChapter()) {
+        if (selectedChapter !== getCurrentChapter()) {
             logcat { "Setting ${selectedChapter.chapter.url} as active" }
-            loadNewChapter(selectedChapter)
+            loadNewChapter(selectedChapter, chapterNavigationVersion)
         }
 
-        val inDownloadRange = page.number.toDouble() / pages.size > 0.25
+        val inDownloadRange = actualPage.number.toDouble() / pages.size > 0.25
         if (inDownloadRange) {
             downloadNextChapters()
         }
@@ -1249,7 +1702,9 @@ class ReaderViewModel @JvmOverloads constructor(
      * if setting is enabled and [currentChapter] is queued for download
      */
     private fun cancelQueuedDownloads(currentChapter: ReaderChapter): Download? {
-        return downloadManager.getQueuedDownloadOrNull(currentChapter.chapter.id!!)?.also {
+        val id = currentChapter.chapter.id ?: return null
+        if (translationManager.isPendingTranslate(id) || translationManager.isPendingNight(id)) return null
+        return downloadManager.getQueuedDownloadOrNull(id)?.also {
             downloadManager.cancelQueuedDownloads(listOf(it))
         }
     }
@@ -1275,23 +1730,35 @@ class ReaderViewModel @JvmOverloads constructor(
         }
     }
 
+    fun onPageConfirmedUnsplit(page: ReaderPage) {
+        if (pendingChapterJump != null) return
+        if (page is InsertPage || readerSelectedPage !== page) return
+        val selectedChapter = page.chapter
+        val pages = selectedChapter.pages ?: return
+        if (pages.getOrNull(page.index) !== page) return
+        if (page.index == pages.lastIndex && !selectedChapter.chapter.read) {
+            persistReadingProgress {
+                updateChapterProgress(selectedChapter, page, pages.lastIndex, allowComplete = true)
+            }
+        }
+    }
+
     /**
      * Saves the chapter progress (last read page and whether it's read)
      * if incognito mode isn't on.
      */
-    private suspend fun updateChapterProgress(readerChapter: ReaderChapter, page: Page) {
+    private suspend fun updateChapterProgress(
+        readerChapter: ReaderChapter,
+        page: Page,
+        lastPageIndex: Int,
+        allowComplete: Boolean = true,
+    ) {
         val pageIndex = page.index
-
-        mutableState.update {
-            it.copy(currentPage = pageIndex + 1)
-        }
-        readerChapter.requestedPage = pageIndex
-        chapterPageIndex = pageIndex
 
         if (!incognitoMode && page.status !is Page.State.Error) {
             readerChapter.chapter.last_page_read = pageIndex
 
-            if (readerChapter.pages?.lastIndex == pageIndex) {
+            if (allowComplete && lastPageIndex == pageIndex) {
                 updateChapterProgressOnComplete(readerChapter)
             }
 
@@ -1336,7 +1803,9 @@ class ReaderViewModel @JvmOverloads constructor(
     /**
      * Saves the chapter last read history if incognito mode isn't on.
      */
-    suspend fun updateHistory() {
+    fun updateHistory() {
+        val startedAt = chapterReadStartTime ?: return
+        chapterReadStartTime = null
         val readerChapter = getCurrentChapter()
         if (readerChapter == null) {
             // Yakuyomi 診斷（#9 已讀翻譯章不進歷史）：currentChapter 為 null → 不寫歷史。
@@ -1350,12 +1819,15 @@ class ReaderViewModel @JvmOverloads constructor(
 
         val chapterId = readerChapter.chapter.id!!
         val endTime = Date()
-        val sessionReadDuration = chapterReadStartTime?.let { endTime.time - it } ?: 0
+        val history = HistoryUpdate(chapterId, endTime, endTime.time - startedAt)
+        persistReadingProgress { upsertHistory.await(history) }
+    }
 
-        upsertHistory.await(HistoryUpdate(chapterId, endTime, sessionReadDuration))
-        chapterReadStartTime = null
-        logcat {
-            "Yakuyomi/history: wrote chapterId=$chapterId name=${readerChapter.chapter.name} dur=$sessionReadDuration"
+    private fun persistReadingProgress(write: suspend () -> Unit) {
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            withContext(NonCancellable) {
+                progressWrites.withLock { withIOContext { write() } }
+            }
         }
     }
 
@@ -1364,7 +1836,7 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     suspend fun loadNextChapter() {
         val nextChapter = state.value.viewerChapters?.nextChapter ?: return
-        loadAdjacent(nextChapter)
+        loadAdjacent(nextChapter, firstPage = true)
     }
 
     /**
@@ -1372,7 +1844,7 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     suspend fun loadPreviousChapter() {
         val prevChapter = state.value.viewerChapters?.prevChapter ?: return
-        loadAdjacent(prevChapter)
+        loadAdjacent(prevChapter, firstPage = true)
     }
 
     /**
@@ -1389,8 +1861,8 @@ class ReaderViewModel @JvmOverloads constructor(
     fun loadChapterFromList(chapterId: Long) {
         if (chapterId == currentChapterId) return
         val chapter = chapterList.firstOrNull { it.chapter.id == chapterId } ?: return
-        viewModelScope.launchIO {
-            loadAdjacent(chapter)
+        viewModelScope.launch {
+            loadAdjacent(chapter, firstPage = false)
         }
     }
 
@@ -1457,7 +1929,8 @@ class ReaderViewModel @JvmOverloads constructor(
         val after = getMangaReadingMode()
         if (before == after) return false
         val currChapters = state.value.viewerChapters ?: return false
-        currChapters.currChapter.requestedPage = currChapters.currChapter.chapter.last_page_read
+        val currChapter = currChapters.currChapter
+        currChapter.requestedPage = chapterPageIndex.takeIf { it >= 0 } ?: currChapter.requestedPage
         return true
     }
 
@@ -1506,7 +1979,8 @@ class ReaderViewModel @JvmOverloads constructor(
         if (!isAutoWebtoonEligible()) return
         autoDetectedReadingMode = ReadingMode.CONTINUOUS_VERTICAL.flagValue
         val currChapters = state.value.viewerChapters ?: return
-        currChapters.currChapter.requestedPage = currChapters.currChapter.chapter.last_page_read
+        val currChapter = currChapters.currChapter
+        currChapter.requestedPage = chapterPageIndex.takeIf { it >= 0 } ?: currChapter.requestedPage
         eventChannel.trySend(Event.RebuildViewer)
     }
 
@@ -1521,12 +1995,11 @@ class ReaderViewModel @JvmOverloads constructor(
             if (currChapters != null) {
                 // Save current page
                 val currChapter = currChapters.currChapter
-                currChapter.requestedPage = currChapter.chapter.last_page_read
+                currChapter.requestedPage = chapterPageIndex.takeIf { it >= 0 } ?: currChapter.requestedPage
 
                 mutableState.update {
                     it.copy(
                         manga = getManga.await(manga.id),
-                        viewerChapters = currChapters,
                     )
                 }
                 eventChannel.send(Event.ReloadViewerChapters)
@@ -1557,12 +2030,11 @@ class ReaderViewModel @JvmOverloads constructor(
             if (currChapters != null) {
                 // Save current page
                 val currChapter = currChapters.currChapter
-                currChapter.requestedPage = currChapter.chapter.last_page_read
+                currChapter.requestedPage = chapterPageIndex.takeIf { it >= 0 } ?: currChapter.requestedPage
 
                 mutableState.update {
                     it.copy(
                         manga = getManga.await(manga.id),
-                        viewerChapters = currChapters,
                     )
                 }
                 eventChannel.send(Event.SetOrientation(getMangaOrientation()))
@@ -1621,23 +2093,42 @@ class ReaderViewModel @JvmOverloads constructor(
     fun openPageProcessingRecord() {
         val selected = (state.value.dialog as? Dialog.PageActions)?.page ?: return
         val page = (selected as? InsertPage)?.parent ?: selected
-        if (page.uri == null) return
-        when (page.chapter.pageLoader) {
+        val uri = page.uri ?: return
+        val pageLoader = page.chapter.pageLoader ?: return
+        when (pageLoader) {
             is DownloadPageLoader, is TranslatingPageLoader, is DirectoryPageLoader,
             is OnlineTranslatedPageLoader,
             -> Unit
             else -> return
         }
-        val request = Dialog.ProcessingSummary()
+        val onlineSelection = selectedOnlinePage.value
+        val anchor = ProcessingSummaryAnchor(
+            sessionId = ++processingSummarySessionId,
+            originalPage = selected,
+            page = page,
+            chapter = page.chapter,
+            pageLoader = pageLoader,
+            uri = uri,
+            currentChapterAtOpen = state.value.currentChapter,
+            currentPageAtOpen = state.value.currentPage,
+            selectedPageAtOpen = readerSelectedPage,
+            selectionVersionAtOpen = readerSelectionVersion,
+            onlineSelectedPage = onlineSelection?.page,
+            onlineRetryVersion = onlineSelection?.retryVersion,
+            onlineRefreshVersion = onlineSelection?.refreshVersion,
+        )
+        val request = Dialog.ProcessingSummary(anchor = anchor)
+        val sourceAtOpen = loader?.sourceForDiagnostics
+        val mangaTitleAtOpen = manga?.title
         mutableState.update { it.copy(dialog = request) }
         viewModelScope.launchIO {
             val online = page.chapter.pageLoader as? OnlineTranslatedPageLoader
-            val retained = online?.retainPage(page)
+            val retained = online?.retainPage(page, touch = false)
             val details = try {
                 if (online != null && retained == null) {
                     null
                 } else {
-                    resolveDownloadedPageFile(page)?.let { (directory, name) ->
+                    resolvePageDiagnosticFile(page, sourceAtOpen, mangaTitleAtOpen)?.let { (directory, name) ->
                         pageTranslator.getPageProcessingDetails(directory, name)
                     }
                 }
@@ -1650,7 +2141,7 @@ class ReaderViewModel @JvmOverloads constructor(
             mutableState.update {
                 // A dismissed dialog or a later page action owns the slot once this request is gone.
                 if (it.dialog === request) {
-                    it.copy(dialog = Dialog.ProcessingSummary(details = details, isLoading = false))
+                    it.copy(dialog = request.copy(details = details, isLoading = false))
                 } else {
                     it
                 }
@@ -1658,38 +2149,238 @@ class ReaderViewModel @JvmOverloads constructor(
         }
     }
 
+    /** Capture one bounded, read-only snapshot before asking where to save it. */
+    fun preparePageDiagnosticExport() {
+        val dialog = state.value.dialog as? Dialog.ProcessingSummary ?: return
+        val anchor = dialog.anchor ?: return
+        if (dialog.isLoading || dialog.isPreparingExport) return
+        if (!isDiagnosticAnchorCurrent(anchor)) {
+            viewModelScope.launch { eventChannel.send(Event.DiagnosticSaved(false)) }
+            return
+        }
+        // Freeze the reader's existing objects and exact lookup inputs before asynchronous I/O.
+        val chapterLoaderAtCapture = loader
+        val sourceAtCapture = chapterLoaderAtCapture?.sourceForDiagnostics
+        val mangaAtCapture = manga
+        val chapterAtCapture = anchor.chapter.chapter
+        val mangaTitleAtCapture = mangaAtCapture?.title
+        val chapterNameAtCapture = chapterAtCapture.name
+        val chapterScanlatorAtCapture = chapterAtCapture.scanlator
+        val chapterUrlAtCapture = chapterAtCapture.url
+        val loaderKindAtCapture = when (anchor.pageLoader) {
+            is OnlineTranslatedPageLoader -> ReaderLoaderKind.ONLINE_CACHE
+            is DownloadPageLoader -> ReaderLoaderKind.DOWNLOADED
+            is DirectoryPageLoader -> ReaderLoaderKind.LOCAL_DIRECTORY
+            is TranslatingPageLoader -> ReaderLoaderKind.TRANSLATING_WRAPPER
+            else -> ReaderLoaderKind.OTHER
+        }
+        fun areReaderLookupInputsCurrent(): Boolean =
+            loader === chapterLoaderAtCapture &&
+                chapterLoaderAtCapture?.sourceForDiagnostics === sourceAtCapture &&
+                manga === mangaAtCapture && manga?.title == mangaTitleAtCapture &&
+                anchor.chapter.chapter === chapterAtCapture &&
+                chapterAtCapture.name == chapterNameAtCapture &&
+                chapterAtCapture.scanlator == chapterScanlatorAtCapture &&
+                chapterAtCapture.url == chapterUrlAtCapture
+
+        diagnosticExportJob?.cancel()
+        diagnosticExportSession.cancelPrepared()
+        preparedDiagnosticAnchor = null
+        val preparationVersion = ++diagnosticPreparationVersion
+        mutableState.update { current ->
+            if (current.dialog === dialog) current.copy(dialog = dialog.copy(isPreparingExport = true)) else current
+        }
+        diagnosticExportJob = viewModelScope.launchIO {
+            var bytes: ByteArray? = null
+            try {
+                val online = anchor.pageLoader as? OnlineTranslatedPageLoader
+                online?.retainPage(anchor.page, touch = false).use { retained ->
+                    check(online == null || retained != null)
+                    check(isDiagnosticAnchorCurrent(anchor) && areReaderLookupInputsCurrent())
+                    val (directory, name) = resolvePageDiagnosticFile(
+                        anchor.page,
+                        sourceAtCapture,
+                        mangaTitleAtCapture,
+                    ) ?: error("Page unavailable")
+                    val downloadLookup = PageDiagnosticReport.observe {
+                        if (sourceAtCapture !is HttpSource || mangaTitleAtCapture == null) {
+                            null
+                        } else {
+                            downloadProvider.captureReadOnlyDiagnosticLookup(
+                                chapterName = chapterNameAtCapture,
+                                chapterScanlator = chapterScanlatorAtCapture,
+                                chapterUrl = chapterUrlAtCapture,
+                                mangaTitle = mangaTitleAtCapture,
+                                source = sourceAtCapture,
+                            )
+                        }
+                    }
+                    bytes = PageDiagnosticReport.capture(
+                        context = Injekt.get<Application>(),
+                        pageTranslator = pageTranslator,
+                        chapterDirectory = directory,
+                        pageName = name,
+                        pageIndex = anchor.page.index,
+                        onlineRetryVersion = anchor.onlineRetryVersion.takeIf {
+                            anchor.onlineSelectedPage === anchor.page && online != null
+                        },
+                        readerLocation = ReaderLocationDiagnostic(
+                            actualLoaderKind = loaderKindAtCapture,
+                            actualSourceIsBuiltinHitomi = sourceAtCapture?.let { it is HitomiSource },
+                            downloadLookup = downloadLookup,
+                        ),
+                    )
+                }
+                // The cache lease is already closed. The picker receives only frozen metadata.
+                withUIContext {
+                    if (!isDiagnosticDialogCurrent(anchor)) return@withUIContext
+                    if (!isDiagnosticAnchorCurrent(anchor) || !areReaderLookupInputsCurrent()) {
+                        eventChannel.send(Event.DiagnosticSaved(false))
+                        return@withUIContext
+                    }
+                    val prepared = diagnosticExportSession.prepare(bytes ?: return@withUIContext)
+                        ?: return@withUIContext
+                    preparedDiagnosticAnchor = prepared.token to anchor
+                    eventChannel.send(Event.PrepareDiagnosticPicker(prepared.token, prepared.suggestedFileName))
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                withUIContext {
+                    if (diagnosticPreparationVersion == preparationVersion && isDiagnosticDialogCurrent(anchor)) {
+                        eventChannel.send(Event.DiagnosticSaved(false))
+                    }
+                }
+            } finally {
+                bytes?.fill(0)
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    mutableState.update { current ->
+                        val summary = current.dialog as? Dialog.ProcessingSummary
+                        if (diagnosticPreparationVersion == preparationVersion && summary?.anchor === anchor) {
+                            current.copy(dialog = summary.copy(isPreparingExport = false))
+                        } else {
+                            current
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Called immediately before the picker opens, while the original page is still selected. */
+    fun markDiagnosticPickerLaunched(token: String): Boolean {
+        val prepared = preparedDiagnosticAnchor ?: return false
+        if (prepared.first != token) return false
+        if (!isDiagnosticDialogCurrent(prepared.second) ||
+            !isDiagnosticAnchorCurrent(prepared.second)
+        ) {
+            diagnosticExportSession.cancel(token)
+            preparedDiagnosticAnchor = null
+            if (isDiagnosticDialogCurrent(prepared.second)) {
+                viewModelScope.launch { eventChannel.send(Event.DiagnosticSaved(false)) }
+            }
+            return false
+        }
+        if (!diagnosticExportSession.markLaunched(token)) return false
+        preparedDiagnosticAnchor = null
+        closeDialog()
+        return true
+    }
+
+    fun onDiagnosticPickerLaunchFailed(token: String) {
+        diagnosticExportSession.cancel(token)
+        viewModelScope.launch { eventChannel.send(Event.DiagnosticSaved(false)) }
+    }
+
+    /** No current page or settings are consulted after a picker has been launched. */
+    fun onDiagnosticDocumentResult(token: String?, uri: Uri?) {
+        if (uri == null) {
+            token?.let(diagnosticExportSession::cancel)
+            return
+        }
+        val bytes = token?.let(diagnosticExportSession::takeForWrite)
+        if (bytes == null) {
+            viewModelScope.launch { eventChannel.send(Event.DiagnosticSaved(false)) }
+            return
+        }
+        val writer = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val success = try {
+                writeDiagnosticDocument(bytes) {
+                    Injekt.get<Application>().contentResolver.openOutputStream(uri, "w")
+                }
+                true
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                false
+            }
+            eventChannel.send(Event.DiagnosticSaved(success))
+        }
+        // Also clear a payload if the scope was cancelled before this lazy job ever started.
+        writer.invokeOnCompletion { bytes.fill(0) }
+        writer.start()
+    }
+
+    private fun isDiagnosticDialogCurrent(anchor: ProcessingSummaryAnchor): Boolean =
+        (state.value.dialog as? Dialog.ProcessingSummary)?.anchor === anchor
+
+    private fun isDiagnosticAnchorCurrent(anchor: ProcessingSummaryAnchor): Boolean {
+        val current = state.value
+        val online = selectedOnlinePage.value
+        return anchor.page.chapter === anchor.chapter &&
+            ((anchor.originalPage as? InsertPage)?.parent ?: anchor.originalPage) === anchor.page &&
+            anchor.chapter.pageLoader === anchor.pageLoader && !anchor.pageLoader.isRecycled &&
+            anchor.page.uri == anchor.uri &&
+            current.currentChapter === anchor.currentChapterAtOpen && current.currentPage == anchor.currentPageAtOpen &&
+            readerSelectedPage === anchor.selectedPageAtOpen &&
+            readerSelectionVersion == anchor.selectionVersionAtOpen &&
+            online?.page === anchor.onlineSelectedPage && online?.retryVersion == anchor.onlineRetryVersion &&
+            online?.refreshVersion == anchor.onlineRefreshVersion
+    }
+
     /** Compare the saved original without rewriting the translated page or its completion state. */
     fun toggleOriginalPreview() {
         val selected = (state.value.dialog as? Dialog.PageActions)?.page ?: return
         val page = (selected as? InsertPage)?.parent ?: selected
+        originalPreviewJob?.cancel()
         closeDialog()
         if (page.isOriginalPreview) {
             page.clearOriginalPreview()
             return
         }
-        if (page.status != Page.State.Ready) return
-        viewModelScope.launchIO {
-            val online = page.chapter.pageLoader as? OnlineTranslatedPageLoader
-            val retained = online?.retainPage(page)
-            try {
-                if (online != null && retained == null) {
-                    eventChannel.send(Event.OriginalPreviewUnavailable)
-                    return@launchIO
-                }
-                val target = resolveDownloadedPageFile(page)
-                val original = target?.let { pageTranslator.originalForPreview(it.first, it.second) }
-                if (original == null) {
-                    eventChannel.send(Event.OriginalPreviewUnavailable)
-                    return@launchIO
+        if (!state.value.canReadPageForAction(page)) return
+        val loader = page.chapter.pageLoader ?: return
+        val uri = page.uri
+        originalPreviewJob = viewModelScope.launchIO {
+            val online = loader as? OnlineTranslatedPageLoader
+            online?.retainPage(page).use { retained ->
+                val original: (() -> InputStream)? = try {
+                    if (page is ArchivePageLoader.PageWithOriginal) {
+                        page.originalForPreview()
+                    } else {
+                        val target = if (online == null || retained != null) resolveDownloadedPageFile(page) else null
+                        target?.let { pageTranslator.originalForPreview(it.first, it.second) }?.let { saved ->
+                            { openRetainedOriginalPreview(page, saved.uri) }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    if (error is CancellationException || error is Error) throw error
+                    null
                 }
                 withUIContext {
-                    page.showOriginalPreview { openRetainedOriginalPreview(page, original.uri) }
+                    if (
+                        page.chapter.pageLoader !== loader ||
+                        loader.isRecycled ||
+                        page.uri != uri ||
+                        (page is ArchivePageLoader.PageWithOriginal && !page.archiveOpen) ||
+                        !state.value.canReadPageForAction(page)
+                    ) {
+                        return@withUIContext
+                    }
+                    if (original == null) {
+                        eventChannel.send(Event.OriginalPreviewUnavailable)
+                    } else {
+                        page.showOriginalPreview(original)
+                    }
                 }
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                eventChannel.send(Event.OriginalPreviewUnavailable)
-            } finally {
-                retained?.close()
             }
         }
     }
@@ -1886,11 +2577,15 @@ class ReaderViewModel @JvmOverloads constructor(
      * 三章都重畫＝pager 預載的相鄰頁（含跨章邊界）也一起換，不會滑過去才看到舊模式的圖。
      * 尚未載入/未綁 holder 的頁不受影響（它們之後首次解碼時本來就會讀當時的開關）。
      */
-    private fun reloadLoadedPages() {
+    private suspend fun reloadLoadedPages(nightEnabled: Boolean) {
         val chapters = state.value.viewerChapters ?: return
-        listOfNotNull(chapters.currChapter, chapters.prevChapter, chapters.nextChapter)
-            .flatMap { it.pages.orEmpty() }
-            .forEach { it.reload() }
+        for (chapter in listOfNotNull(chapters.currChapter, chapters.prevChapter, chapters.nextChapter)) {
+            // Enabling Night retries a failed storage scan before the holder decodes the page again.
+            if (nightEnabled && chapter.pageLoader is NightPageSource) {
+                withIOContext { updateNightAvailability(chapter) }
+            }
+            chapter.pages.orEmpty().forEach { it.reload() }
+        }
     }
 
     /**
@@ -1921,29 +2616,30 @@ class ReaderViewModel @JvmOverloads constructor(
      * 只在 [chapter] 仍是當前章時才寫回（換章期間舊掃描完成不得蓋掉新章的結果）；失敗視為沒有（只影響檔位鈕可不可用）。
      */
     private fun refreshNightAvailability(chapter: ReaderChapter) {
-        viewModelScope.launchIO {
-            // 同一次列目錄順便判「舊規則產生的頁」（檔名快取裡含規則版本記號，見 NightPages.listFinal）
-            val (availability, outdated) = try {
-                val streams = (chapter.pageLoader as? NightPageSource)?.nightStreams
-                val dir = if (streams != null) resolveChapterDir(chapter)?.takeIf { it.isDirectory } else null
-                if (streams == null || dir == null) {
-                    NightPages.availability(supported = false, names = emptyList()) to false
-                } else {
-                    streams.chapterDir = dir
-                    val names = streams.refresh().keys
-                    NightPages.availability(supported = true, names = names) to NightPages.summarize(names).outdated
-                }
-            } catch (e: Throwable) {
-                if (e is CancellationException) throw e
-                logcat(LogPriority.WARN, e) { "掃描夜讀版失敗" }
-                NightAvailability.NONE to false
+        viewModelScope.launchIO { updateNightAvailability(chapter) }
+    }
+
+    private fun updateNightAvailability(chapter: ReaderChapter) {
+        // 同一次列目錄順便判「舊規則產生的頁」（檔名快取裡含規則版本記號，見 NightPages.listFinal）
+        val (availability, outdated) = try {
+            val streams = (chapter.pageLoader as? NightPageSource)?.nightStreams
+            val dir = if (streams != null) resolveChapterDir(chapter)?.takeIf { it.isDirectory } else null
+            if (streams == null || dir == null) {
+                NightAvailability.UNSUPPORTED to false
+            } else {
+                val summary = streams.refreshSummary(dir)
+                summary.availability to summary.outdated
             }
-            mutableState.update { s ->
-                if (s.currentChapter?.chapter?.id == chapter.chapter.id) {
-                    s.copy(nightAvailability = availability, nightOutdated = outdated)
-                } else {
-                    s
-                }
+        } catch (e: Throwable) {
+            if (e is CancellationException || e is Error) throw e
+            logcat(LogPriority.WARN, e) { "掃描夜讀版失敗" }
+            NightAvailability.NONE to false
+        }
+        mutableState.update { s ->
+            if (s.currentChapter === chapter) {
+                s.copy(nightAvailability = availability, nightOutdated = outdated)
+            } else {
+                s
             }
         }
     }
@@ -1978,7 +2674,7 @@ class ReaderViewModel @JvmOverloads constructor(
                 val changed = try {
                     streams.pagesToReload(pages)
                 } catch (e: Throwable) {
-                    if (e is CancellationException) throw e
+                    if (e is CancellationException || e is Error) throw e
                     logcat(LogPriority.WARN, e) { "比對夜讀檔位失敗，整章重畫" }
                     pages
                 }
@@ -2001,41 +2697,49 @@ class ReaderViewModel @JvmOverloads constructor(
      * lost. Keep the existing fallback when the chapter directory or page cannot be resolved.
      */
     fun openReRenderDialog(page: ReaderPage) {
+        val menu = state.value.dialog as? Dialog.PageActions ?: return
+        if (menu.page !== page) return
         val actualPage = (page as? InsertPage)?.parent ?: page
+        val request = Dialog.ReRenderMethod(
+            actualPage,
+            actualPage.chapter.pageLoader ?: return,
+            actualPage.uri ?: return,
+        )
+        val selection = readerSelectionVersion
         viewModelScope.launchIO {
-            val online = actualPage.chapter.pageLoader as? OnlineTranslatedPageLoader
-            online?.retainPage(actualPage).use { retained ->
-                if (online != null && retained == null) {
-                    closeDialog()
-                    eventChannel.send(Event.ReRenderNoMaterials)
-                    return@launchIO
-                }
+            val online = request.loader as? OnlineTranslatedPageLoader
+            val methods = online?.retainPage(actualPage).use { retained ->
+                if (online != null && retained == null) return@use null
                 val target = try {
-                    resolveDownloadedPageFile(actualPage)
+                    resolveDownloadedPageFile(actualPage, request.uri)
                 } catch (e: Throwable) {
-                    if (e is CancellationException) throw e
+                    if (e is CancellationException || e is Error) throw e
                     logcat(LogPriority.WARN, e) { "查重繪素材失敗" }
                     null
                 }
-                var allowReRender = true
-                if (target != null) {
-                    allowReRender = pageTranslator.hasReRenderMaterials(target.first, target.second)
-                    if (!allowReRender) {
-                        val hasOriginal = try {
-                            pageTranslator.originalForPreview(target.first, target.second) != null
-                        } catch (e: Throwable) {
-                            if (e is CancellationException) throw e
-                            logcat(LogPriority.WARN, e) { "Checking saved original for restoration failed" }
-                            false
-                        }
-                        if (!hasOriginal) {
-                            closeDialog()
-                            eventChannel.send(Event.ReRenderNoMaterials)
-                            return@launchIO
-                        }
-                    }
+                if (target == null || pageTranslator.hasReRenderMaterials(target.first, target.second)) {
+                    return@use request
                 }
-                mutableState.update { it.copy(dialog = Dialog.ReRenderMethod(actualPage, allowReRender)) }
+                try {
+                    pageTranslator.originalForPreview(target.first, target.second)?.let {
+                        request.copy(allowReRender = false)
+                    }
+                } catch (e: Throwable) {
+                    if (e is CancellationException || e is Error) throw e
+                    logcat(LogPriority.WARN, e) { "Checking saved original for restoration failed" }
+                    null
+                }
+            }
+            withUIContext {
+                if (state.value.dialog !== menu) return@withUIContext
+                if (readerSelectionVersion != selection || !request.isBound) {
+                    closeDialog()
+                } else if (methods == null) {
+                    closeDialog()
+                    eventChannel.send(Event.ReRenderNoMaterials)
+                } else {
+                    mutableState.update { it.copy(dialog = methods) }
+                }
             }
         }
     }
@@ -2044,20 +2748,51 @@ class ReaderViewModel @JvmOverloads constructor(
      * Finds a downloaded or local directory page by its loader URI, including split-page parents.
      * Returns null when the chapter directory or exact child file no longer exists. Performs IO.
      */
-    private fun resolveDownloadedPageFile(page: ReaderPage): Pair<UniFile, String>? {
+    private fun resolveDownloadedPageFile(page: ReaderPage, expectedUri: Uri? = null): Pair<UniFile, String>? {
+        val actualPage = (page as? InsertPage)?.parent ?: page
+        val chapter = actualPage.chapter
+        (chapter.pageLoader as? OnlineTranslatedPageLoader)?.let { online ->
+            val stored = online.resolvePage(actualPage) ?: return null
+            if (expectedUri != null && stored.pageFile.uri != expectedUri) return null
+            return stored.chapterDir to (stored.pageFile.name ?: return null)
+        }
+        // DirectoryPageLoader owns the real local chapter. Archives deliberately have no loose
+        // page URI. Original comparison for an archive uses its own entry stream.
+        val chapterDir = resolveChapterDir(chapter)?.takeIf { it.isDirectory } ?: return null
+        val fileUri = expectedUri ?: actualPage.uri ?: return null
+        val name = chapterDir.findChildFileByUri(fileUri)?.name
+            ?: return null
+        return chapterDir to name
+    }
+
+    /** Diagnostics use only existing storage and the source already bound to this reader. */
+    private fun resolvePageDiagnosticFile(
+        page: ReaderPage,
+        source: Source?,
+        mangaTitle: String?,
+    ): Pair<UniFile, String>? {
         val actualPage = (page as? InsertPage)?.parent ?: page
         val chapter = actualPage.chapter
         (chapter.pageLoader as? OnlineTranslatedPageLoader)?.let { online ->
             val stored = online.resolvePage(actualPage) ?: return null
             return stored.chapterDir to (stored.pageFile.name ?: return null)
         }
-        // DirectoryPageLoader owns the real local chapter. Archives deliberately have no loose
-        // page URI and cannot use destructive single-page operations or original-file preview.
-        val chapterDir = resolveChapterDir(chapter)?.takeIf { it.isDirectory } ?: return null
+        val chapterDir = when (val pageLoader = chapter.pageLoader) {
+            is DirectoryPageLoader -> pageLoader.file
+            is DownloadPageLoader, is TranslatingPageLoader -> {
+                if (source == null || mangaTitle == null) return null
+                downloadProvider.findChapterDirReadOnly(
+                    chapterName = chapter.chapter.name,
+                    chapterScanlator = chapter.chapter.scanlator,
+                    chapterUrl = chapter.chapter.url,
+                    mangaTitle = mangaTitle,
+                    source = source,
+                )
+            }
+            else -> null
+        }?.takeIf { it.isDirectory } ?: return null
         val fileUri = actualPage.uri ?: return null
-        val name = chapterDir.listFiles()
-            ?.firstOrNull { it.isFile && it.uri == fileUri }
-            ?.name
+        val name = chapterDir.findChildFileByUri(fileUri)?.name
             ?: return null
         return chapterDir to name
     }
@@ -2072,6 +2807,11 @@ class ReaderViewModel @JvmOverloads constructor(
     }
 
     fun closeDialog() {
+        diagnosticPreparationVersion++
+        diagnosticExportJob?.cancel()
+        diagnosticExportJob = null
+        diagnosticExportSession.cancelPrepared()
+        preparedDiagnosticAnchor = null
         mutableState.update { it.copy(dialog = null) }
     }
 
@@ -2084,8 +2824,8 @@ class ReaderViewModel @JvmOverloads constructor(
      * There's also a notification to allow sharing the image somewhere else or deleting it.
      */
     fun saveImage() {
-        val page = (state.value.dialog as? Dialog.PageActions)?.page
-        if (page?.status != Page.State.Ready) return
+        val page = (state.value.dialog as? Dialog.PageActions)?.page ?: return
+        if (!state.value.canReadPageForAction(page)) return
         val manga = manga ?: return
         val stream = page.displayStream ?: return
 
@@ -2118,7 +2858,8 @@ class ReaderViewModel @JvmOverloads constructor(
                     notifier.onComplete(uri)
                     eventChannel.send(Event.SavedImage(SaveImageResult.Success(uri)))
                 }
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 notifier.onError(e.message)
                 eventChannel.send(Event.SavedImage(SaveImageResult.Error(e)))
             }
@@ -2133,19 +2874,15 @@ class ReaderViewModel @JvmOverloads constructor(
      * image will be kept so it won't be taking lots of internal disk space.
      */
     fun shareImage(copyToClipboard: Boolean) {
-        val page = (state.value.dialog as? Dialog.PageActions)?.page
-        if (page?.status != Page.State.Ready) return
+        val page = (state.value.dialog as? Dialog.PageActions)?.page ?: return
+        if (!state.value.canReadPageForAction(page)) return
         val manga = manga ?: return
         val stream = page.displayStream ?: return
-
-        val context = Injekt.get<Application>()
-        val destDir = context.cacheImageDir
 
         val filename = generateFilename(manga, page)
 
         viewModelScope.launchNonCancellable {
             try {
-                destDir.deleteRecursively()
                 val uri = imageSaver.save(
                     image = Image.Page(
                         inputStream = stream,
@@ -2165,20 +2902,23 @@ class ReaderViewModel @JvmOverloads constructor(
      * Sets the image of the selected page as cover and notifies the UI of the result.
      */
     fun setAsCover() {
-        val page = (state.value.dialog as? Dialog.PageActions)?.page
-        if (page?.status != Page.State.Ready) return
+        val page = (state.value.dialog as? Dialog.PageActions)?.page ?: return
+        if (!state.value.canReadPageForAction(page)) return
         val manga = manga ?: return
         val stream = page.displayStream ?: return
 
         viewModelScope.launchNonCancellable {
             val result = try {
-                manga.editCover(Injekt.get(), stream())
-                if (manga.isLocal() || manga.favorite) {
+                if (manga.canEditCover) {
+                    stream().use { input ->
+                        manga.editCover(Injekt.get(), input)
+                    }
                     SetAsCoverResult.Success
                 } else {
                     SetAsCoverResult.AddToLibraryFirst
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 SetAsCoverResult.Error
             }
             eventChannel.send(Event.SetCoverResult(result))
@@ -2191,24 +2931,65 @@ class ReaderViewModel @JvmOverloads constructor(
      * then reload the saved file in place on either result: an interrupted write can restore the
      * original image even when re-rendering reports failure.
      */
-    fun reRenderPage(method: String) {
-        val dialog = state.value.dialog as? Dialog.ReRenderMethod ?: return
+    fun reRenderPage(method: String, dialog: Dialog.ReRenderMethod) {
+        if (state.value.dialog !== dialog) return
         if (!dialog.allowReRender && method != "original") return
-        val selected = dialog.page
-        val page = (selected as? InsertPage)?.parent ?: selected
+        val page = dialog.page
         closeDialog()
+        if (!dialog.isBound) return
+        reRenderPageInternal(method, page, dialog.loader, dialog.uri, dialog.allowReRender)
+    }
+
+    private fun reRenderPageInternal(
+        method: String,
+        page: ReaderPage,
+        pageLoader: PageLoader,
+        expectedUri: Uri,
+        allowReRender: Boolean,
+    ) {
         if (!translationPreferences.translationMasterEnabled.get()) return // 硬總開關：關時不重繪、不載引擎
         val manga = manga ?: return
         val chapter = page.chapter
+        val sourcePage = page.sourcePage
+        if (chapter.pageLoader !== pageLoader || pageLoader.isRecycled) return
+        pageFailureBanner.value = null
 
         viewModelScope.launchIO {
-            val online = page.chapter.pageLoader as? OnlineTranslatedPageLoader
+            val previous = mutableState.getAndUpdate {
+                it.copy(reRenderingPages = it.reRenderingPages + sourcePage)
+            }
+            if (sourcePage in previous.reRenderingPages) return@launchIO
+
+            val online = pageLoader as? OnlineTranslatedPageLoader
+            val selectedController = pageLoader.selectedPageTranslationController()
             val retained = online?.retainPage(page)
+
+            var failureCode: TranslationFailureCode? = null
+            suspend fun reRender(dir: UniFile, name: String) =
+                pageTranslator.reRenderPage(dir, name, method) { failureCode = it }
 
             // A failed write can restore the original file, so the visible holder must reload it too.
             suspend fun finish(ok: Boolean) {
-                withUIContext { page.reload() }
-                eventChannel.send(Event.ReRenderResult(ok))
+                withUIContext {
+                    if (!ok) {
+                        setPageFailureBannerIfCurrent(
+                            page = page,
+                            loader = pageLoader,
+                            banner = ReaderFailureBanner(
+                                failureCode = failureCode ?: TranslationFailureCode.UNKNOWN,
+                                retryTarget = RetryTarget.SinglePageReRender(
+                                    method = method,
+                                    page = page,
+                                    loader = pageLoader,
+                                    uri = page.uri ?: expectedUri,
+                                    allowReRender = allowReRender,
+                                ),
+                            ),
+                        )
+                    }
+                    page.reload()
+                }
+                eventChannel.send(Event.ReRenderResult(ok, failureCode))
             }
 
             try {
@@ -2217,7 +2998,7 @@ class ReaderViewModel @JvmOverloads constructor(
                     finish(false)
                     return@launchIO
                 }
-                val target = resolveDownloadedPageFile(page)
+                val target = resolveDownloadedPageFile(page, expectedUri)
                 if (target == null) {
                     finish(false)
                     return@launchIO
@@ -2227,28 +3008,38 @@ class ReaderViewModel @JvmOverloads constructor(
                 // 覆寫前先問這章有沒有夜讀版（覆寫會刪掉這頁的夜讀檔，事後問會漏掉「只有這頁有」的章）
                 val hadNight = translationManager.chapterHasNightBeforePage(chapterDir)
                 val ok = if (online != null) {
-                    online.withPageOperation(page) { stored ->
-                        pageTranslator.reRenderPage(stored.chapterDir, stored.pageFile.name!!, method)
+                    online.withPageOperation(page, expectedUri) { stored ->
+                        reRender(stored.chapterDir, stored.pageFile.name!!)
+                    }
+                } else if (selectedController != null) {
+                    selectedController.withExclusivePageOperation(page) {
+                        reRender(chapterDir, pageFileName)
                     }
                 } else {
-                    pageTranslator.reRenderPage(chapterDir, pageFileName, method)
+                    reRender(chapterDir, pageFileName)
                 }
                 // 補排夜讀放在 finish 前：finish 會等 UI 收事件，使用者這時退出 reader 的話後面的程式碼不會跑
                 if (ok) {
                     withUIContext { page.clearOriginalPreview() }
+                    ocrPendingLookupRevision.update { it + 1 }
                     requeueNightAfterPage(manga, chapter, hadNight)
                 }
                 finish(ok)
             } catch (e: Throwable) {
-                if (e is CancellationException) throw e
+                if (e is CancellationException || e is Error) throw e
                 logcat(LogPriority.ERROR, e) { "重繪當頁失敗" }
                 finish(false)
             } finally {
+                mutableState.update { it.copy(reRenderingPages = it.reRenderingPages - sourcePage) }
                 retained?.close()
-                if (online != null && !online.isRecycled) {
+                if (selectedController != null && !pageLoader.isRecycled) {
                     synchronized(onlineTranslationLock) {
                         val latest = selectedOnlinePage.value
-                        if (latest != null && latest.page !== page && latest.page.chapter.pageLoader === online) {
+                        if (
+                            latest != null &&
+                            latest.page !== sourcePage &&
+                            latest.page.chapter.pageLoader === pageLoader
+                        ) {
                             selectedOnlinePage.value = latest.copy(refreshVersion = ++onlinePageRefreshVersion)
                         }
                     }
@@ -2275,24 +3066,217 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     fun translateThisPage() {
         val selected = (state.value.dialog as? Dialog.PageActions)?.page ?: return
-        val page = (selected as? InsertPage)?.parent ?: selected
         closeDialog()
+        translatePageInternal(selected)
+    }
+
+    fun retryFailureBanner() {
+        val banner = state.value.failureBanner ?: return
+        pageFailureBanner.value = null
+        when (val target = banner.retryTarget) {
+            is RetryTarget.SinglePageTranslate -> translatePageInternal(target.page)
+            is RetryTarget.SinglePageReRender -> reRenderPageInternal(
+                method = target.method,
+                page = target.page,
+                pageLoader = target.loader,
+                expectedUri = target.page.uri ?: target.uri,
+                allowReRender = target.allowReRender,
+            )
+            is RetryTarget.ChapterQueue -> {
+                if (target.kind != TranslationItem.Kind.NIGHT) {
+                    synchronized(onlineTranslationLock) {
+                        stoppedTranslationChapters.remove(target.chapterId)
+                    }
+                }
+                dismissedQueueErrors.update { dismissed ->
+                    dismissed.filterNotTo(LinkedHashSet()) { (chapterId, kind, _) ->
+                        chapterId == target.chapterId && kind == target.kind
+                    }
+                }
+                translationManager.retryChapter(target.chapterId, target.kind)
+            }
+        }
+    }
+
+    private suspend fun observeOcrPendingPageScope() {
+        combine(
+            state.map { it.viewerChapters?.currChapter to it.viewerChapters?.currChapter?.pageLoader }
+                .distinctUntilChanged { a, b -> a.first === b.first && a.second === b.second },
+            translationManager.queueState,
+            ocrPendingLookupRevision,
+        ) { (chapter, pageLoader), queue, revision ->
+            val chapterId = chapter?.chapter?.id
+            val hasOcrPending = chapterId != null && queue.any {
+                it.chapter.id == chapterId &&
+                    it.kind == TranslationItem.Kind.TRANSLATE &&
+                    it.status == TranslationItem.Status.ERROR &&
+                    it.failureCode == TranslationFailureCode.OCR_PENDING
+            }
+            OcrPendingLookupTrigger(chapter, pageLoader, hasOcrPending, revision)
+        }
+            .distinctUntilChanged { a, b ->
+                a.chapter === b.chapter &&
+                    a.pageLoader === b.pageLoader &&
+                    a.hasChapterOcrPendingError == b.hasChapterOcrPendingError &&
+                    a.revision == b.revision
+            }
+            .onEach { trigger ->
+                val chapter = trigger.chapter
+                val pageLoader = trigger.pageLoader
+                val chapterId = chapter?.chapter?.id
+                if (chapter == null || pageLoader == null || chapterId == null || !trigger.hasChapterOcrPendingError) {
+                    ocrPendingCompletedSnapshot.value = null
+                } else {
+                    ocrPendingCompletedSnapshot.update { prev ->
+                        if (prev?.chapterId == chapterId && prev.pageLoader === pageLoader) prev else null
+                    }
+                }
+            }
+            .collectLatest { trigger ->
+                val chapter = trigger.chapter ?: return@collectLatest
+                val pageLoader = trigger.pageLoader ?: return@collectLatest
+                val chapterId = chapter.chapter.id ?: return@collectLatest
+                if (!trigger.hasChapterOcrPendingError) return@collectLatest
+                val completed = withIOContext {
+                    resolveOcrPendingCompletedPageIndices(chapter, pageLoader)
+                }
+                if (
+                    !pageLoader.isRecycled &&
+                    state.value.currentChapter === chapter &&
+                    chapter.pageLoader === pageLoader
+                ) {
+                    ocrPendingCompletedSnapshot.value = completed?.let {
+                        ChapterOcrPendingSnapshot(chapterId, pageLoader, it)
+                    }
+                }
+            }
+    }
+
+    private fun resolveOcrPendingCompletedPageIndices(
+        chapter: ReaderChapter,
+        pageLoader: PageLoader,
+    ): Set<Int>? {
+        if (pageLoader.isRecycled) return null
+        return when (pageLoader) {
+            is ArchivePageLoader -> pageLoader.completedPageIndices()
+            is DownloadPageLoader -> if (pageLoader.isArchive) {
+                pageLoader.archiveCompletedPageIndices()
+            } else {
+                val dir = pageLoader.looseChapterDir ?: resolveChapterDir(chapter)?.takeIf { it.isDirectory }
+                    ?: return null
+                resolveLooseCompletedPageIndices(chapter, dir, precomputedNames = null)
+            }
+            is DirectoryPageLoader -> resolveLooseCompletedPageIndices(
+                chapter,
+                pageLoader.file,
+                precomputedNames = pageLoader.pageNames,
+            )
+            is TranslatingPageLoader -> {
+                val dir = (pageLoader.delegateLoader as? DownloadPageLoader)?.looseChapterDir
+                    ?: resolveChapterDir(chapter)?.takeIf { it.isDirectory }
+                    ?: return null
+                resolveLooseCompletedPageIndices(chapter, dir, precomputedNames = null)
+            }
+            else -> null
+        }
+    }
+
+    private fun resolveLooseCompletedPageIndices(
+        chapter: ReaderChapter,
+        chapterDir: UniFile,
+        precomputedNames: List<String>?,
+    ): Set<Int>? {
+        val pages = chapter.pages?.takeIf { it.isNotEmpty() } ?: return null
+        val completedNames = pageTranslator.completedPageNamesReadOnly(chapterDir) ?: return null
+        if (completedNames.isEmpty()) return emptySet()
+        if (!precomputedNames.isNullOrEmpty()) {
+            return precomputedNames.mapIndexedNotNullTo(HashSet()) { index, name ->
+                index.takeIf { name in completedNames }
+            }
+        }
+        val children = chapterDir.listFiles() ?: return null
+        val completedUris = HashMap<Uri, String>(completedNames.size)
+        for (file in children) {
+            val name = file.name ?: continue
+            if (
+                name in completedNames &&
+                LocalChapterStorage.isContainedFile(chapterDir, file, name, allowDotFile = false)
+            ) {
+                completedUris[file.uri] = name
+            }
+        }
+        return pages.mapNotNullTo(HashSet()) { page ->
+            val target = page.sourcePage
+            val uri = target.uri ?: return@mapNotNullTo null
+            target.index.takeIf { uri in completedUris }
+        }
+    }
+
+    fun dismissFailureBanner() {
+        val banner = state.value.failureBanner
+        pageFailureBanner.value = null
+        val target = banner?.retryTarget as? RetryTarget.ChapterQueue
+        if (target != null) {
+            val key = ReaderFailureBannerPolicy.queueErrorKey(target.chapterId, target.kind, banner.failureCode)
+            dismissedQueueErrors.update { it + key }
+        }
+    }
+
+    private fun setPageFailureBannerIfCurrent(
+        page: ReaderPage,
+        loader: PageLoader?,
+        banner: ReaderFailureBanner,
+    ) {
+        val currentState = state.value
+        val canPublish = ReaderFailureBannerPolicy.shouldPublishPageBanner(
+            page = page,
+            loader = loader,
+            currentChapterId = currentState.currentChapter?.chapter?.id,
+            currentPage = currentState.currentPage,
+            masterEnabled = translationPreferences.translationMasterEnabled.get(),
+            visiblePageIndices = visibleBannerPageIndices.value,
+        )
+        if (canPublish) {
+            pageFailureBanner.value = banner
+        }
+    }
+
+    private fun translatePageInternal(selected: ReaderPage) {
+        val page = (selected as? InsertPage)?.parent ?: selected
+        pageFailureBanner.value = null
         if (!translationPreferences.translationMasterEnabled.get()) return // 硬總開關：關時不翻、不載引擎
-        if (page.chapter.pageLoader is OnlineTranslatedPageLoader) {
+        if (page.chapter.pageLoader?.selectedPageTranslationController() != null) {
             synchronized(onlineTranslationLock) {
                 page.chapter.chapter.id?.let { stoppedOnlinePages.remove(it to page.index) }
+                mutableState.update { it.copy(onlinePagePartial = false) }
                 selectedOnlinePage.value = OnlinePageSelection(page, ++onlinePageRetryVersion)
             }
             return
         }
         val manga = manga ?: return
         val chapter = page.chapter
+        val pageLoader = chapter.pageLoader ?: return
+        if (pageLoader.isRecycled) return
         val method = translationPreferences.inpaintMethod.get()
 
         viewModelScope.launchIO {
             // 模型不可用（缺 / 舊版 v1）→ 明確提示去設定更新，別轉圈圈後用 generic「翻譯失敗」冒充網路錯（修 0.16.0 舊模型靜默）。
             val ctx = Injekt.get<Application>()
-            if (!TranslationEngineConfig.modelsResolvable(ctx)) {
+            if (TranslationEngineConfig.isProviderBaseMissing(translationPreferences)) {
+                withUIContext {
+                    setPageFailureBannerIfCurrent(
+                        page = page,
+                        loader = pageLoader,
+                        banner = ReaderFailureBanner(
+                            failureCode = TranslationFailureCode.PROVIDER_CONFIGURATION,
+                            retryTarget = RetryTarget.SinglePageTranslate(page, pageLoader),
+                        ),
+                    )
+                }
+                eventChannel.send(Event.TranslatePageResult(false, TranslationFailureCode.PROVIDER_CONFIGURATION))
+                return@launchIO
+            }
+            if (!translationEngineService.ensureModelsResolvable(ctx)) {
                 eventChannel.send(Event.TranslateModelsUnavailable(TranslationEngineConfig.modelsOutdated(ctx)))
                 return@launchIO
             }
@@ -2301,26 +3285,49 @@ class ReaderViewModel @JvmOverloads constructor(
                 eventChannel.send(event)
             }
 
+            // The file stays readable while translation runs, including after a reader rotation.
+            val previous = mutableState.getAndUpdate {
+                it.copy(manuallyTranslatingPages = it.manuallyTranslatingPages + page)
+            }
+            if (page in previous.manuallyTranslatingPages) return@launchIO
             try {
-                withUIContext { page.status = Page.State.Queue }
                 eventChannel.send(Event.TranslatePageStarted)
                 val target = resolveDownloadedPageFile(page)
                 if (target == null) {
+                    withUIContext {
+                        setPageFailureBannerIfCurrent(
+                            page = page,
+                            loader = pageLoader,
+                            banner = ReaderFailureBanner(
+                                failureCode = TranslationFailureCode.UNKNOWN,
+                                retryTarget = RetryTarget.SinglePageTranslate(page, pageLoader),
+                            ),
+                        )
+                    }
                     finish(false)
                     return@launchIO
                 }
                 val (chapterDir, pageFileName) = target
                 // 覆寫前先問這章有沒有夜讀版（同 reRenderPage）
                 val hadNight = translationManager.chapterHasNightBeforePage(chapterDir)
-                val outcome = pageTranslator.translateSinglePageDetailed(chapterDir, pageFileName, method)
+                val outcome = pageTranslator.translateSinglePageDetailed(
+                    chapterDir,
+                    manga.toGlossaryKey(),
+                    pageFileName,
+                    method,
+                )
                 when (outcome.result) {
                     PageTranslator.SinglePageResult.TRANSLATED -> {
                         withUIContext { page.clearOriginalPreview() }
+                        Injekt.get<eu.kanade.tachiyomi.data.translation.TranslationCache>().invalidate(manga.id)
+                        ocrPendingLookupRevision.update { it + 1 }
                         requeueNightAfterPage(manga, chapter, hadNight) // finish 前：見 reRenderPage
                         finish(true)
                     }
                     PageTranslator.SinglePageResult.PARTIAL -> {
                         withUIContext { page.clearOriginalPreview() }
+                        Injekt.get<eu.kanade.tachiyomi.data.translation.TranslationCache>().invalidate(manga.id)
+                        ocrPendingLookupRevision.update { it + 1 }
                         requeueNightAfterPage(manga, chapter, hadNight)
                         finish(false, Event.TranslatePagePartial)
                     }
@@ -2328,12 +3335,27 @@ class ReaderViewModel @JvmOverloads constructor(
                         // Only a stored source restoration invalidated the display and its Night image.
                         if (outcome.displayChanged) {
                             withUIContext { page.clearOriginalPreview() }
+                            Injekt.get<eu.kanade.tachiyomi.data.translation.TranslationCache>().invalidate(manga.id)
+                            ocrPendingLookupRevision.update { it + 1 }
                             requeueNightAfterPage(manga, chapter, hadNight)
                         }
-                        eventChannel.send(Event.TranslatePageSkipped)
+                        eventChannel.send(Event.TranslatePageSkipped(outcome.skipReason))
                     }
-                    PageTranslator.SinglePageResult.NOT_TRANSLATED ->
-                        finish(false, Event.TranslatePageResult(false, outcome.failureCode))
+                    PageTranslator.SinglePageResult.NOT_TRANSLATED -> {
+                        val code = outcome.failureCode ?: TranslationFailureCode.UNKNOWN
+                        withUIContext {
+                            setPageFailureBannerIfCurrent(
+                                page = page,
+                                loader = pageLoader,
+                                banner = ReaderFailureBanner(
+                                    failureCode = code,
+                                    failureHttpCode = outcome.failureHttpCode,
+                                    retryTarget = RetryTarget.SinglePageTranslate(page, pageLoader),
+                                ),
+                            )
+                        }
+                        finish(false, Event.TranslatePageResult(false, outcome.failureCode, outcome.failureHttpCode))
+                    }
                     // 已翻過、沒有原圖素材（只存夜讀素材的頁）：什麼都沒動，說清楚為什麼不翻、別冒充「翻譯失敗」
                     PageTranslator.SinglePageResult.NO_ORIGINAL -> finish(false, Event.TranslatePageNoOriginal)
                     PageTranslator.SinglePageResult.SOURCE_AMBIGUOUS ->
@@ -2341,11 +3363,22 @@ class ReaderViewModel @JvmOverloads constructor(
                     // 頁圖超過像素上限：沒翻、原圖沒動，說清楚原因
                     PageTranslator.SinglePageResult.TOO_LARGE -> finish(false, Event.TranslatePageTooLarge)
                 }
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 logcat(LogPriority.ERROR, e) { "翻譯這頁失敗" }
+                withUIContext {
+                    setPageFailureBannerIfCurrent(
+                        page = page,
+                        loader = pageLoader,
+                        banner = ReaderFailureBanner(
+                            failureCode = TranslationFailureCode.UNKNOWN,
+                            retryTarget = RetryTarget.SinglePageTranslate(page, pageLoader),
+                        ),
+                    )
+                }
                 finish(false)
             } finally {
+                mutableState.update { it.copy(manuallyTranslatingPages = it.manuallyTranslatingPages - page) }
                 eu.kanade.tachiyomi.ui.reader.loader.refreshAfterPageOperation(page)
             }
         }
@@ -2356,13 +3389,13 @@ class ReaderViewModel @JvmOverloads constructor(
         val selected = (state.value.dialog as? Dialog.PageActions)?.page ?: selectedOnlinePage.value?.page ?: return
         val page = (selected as? InsertPage)?.parent ?: selected
         closeDialog()
-        val online = page.chapter.pageLoader as? OnlineTranslatedPageLoader ?: return
+        val online = page.chapter.pageLoader?.selectedPageTranslationController() ?: return
         synchronized(onlineTranslationLock) {
             page.chapter.chapter.id?.let { stoppedOnlinePages.add(it to page.index) }
             selectedOnlinePage.value = OnlinePageSelection(page)
         }
         online.stop()
-        mutableState.update { it.copy(onlinePageProgress = null, onlinePageIndex = null) }
+        clearOnlinePageStatus()
     }
 
     /** Explicit whole-chapter translation; online sources first download the entire chapter. */
@@ -2373,14 +3406,7 @@ class ReaderViewModel @JvmOverloads constructor(
         val readerChapter = getCurrentChapter() ?: return
         val domainChapter = readerChapter.chapter.toDomainChapter() ?: return
 
-        if (readerChapter.pageLoader is OnlineTranslatedPageLoader) {
-            selectedOnlinePage.value?.page?.takeIf { it.chapter === readerChapter }?.let { page ->
-                synchronized(onlineTranslationLock) { stoppedOnlinePages.add(domainChapter.id to page.index) }
-            }
-            activeOnlinePageLoader?.stop()
-            selectedOnlinePage.value = null
-        }
-
+        val selectedController = readerChapter.pageLoader?.selectedPageTranslationController()
         val stopVersion = synchronized(onlineTranslationLock) {
             stoppedTranslationChapters.remove(domainChapter.id)
             translationStopVersions[domainChapter.id] ?: 0L
@@ -2388,16 +3414,26 @@ class ReaderViewModel @JvmOverloads constructor(
         viewModelScope.launchIO {
             // 模型不可用（缺 / 舊版 v1）→ 明確提示去設定更新，別送假「已開始」再默默變紅（修 0.16.0 舊模型靜默）。
             val ctx = Injekt.get<Application>()
-            if (!TranslationEngineConfig.modelsResolvable(ctx)) {
+            if (!translationEngineService.ensureModelsResolvable(ctx)) {
                 eventChannel.send(Event.TranslateModelsUnavailable(TranslationEngineConfig.modelsOutdated(ctx)))
                 return@launchIO
             }
+            if (selectedController != null) {
+                synchronized(onlineTranslationLock) {
+                    selectedOnlinePage.value?.page?.takeIf { it.chapter === readerChapter }?.let { page ->
+                        stoppedOnlinePages.add(domainChapter.id to page.index)
+                        selectedOnlinePage.value = OnlinePageSelection(page)
+                    }
+                }
+                clearOnlinePageStatus()
+            }
             try {
+                withContext(NonCancellable) { selectedController?.stopAndJoin(keepSelection = true) }
                 val local = sourceManager.getOrStub(manga.source) as? LocalSource
                 if (local != null) {
                     // Local chapters already exist outside downloads. Never mark them as pending
                     // HTTP downloads; TranslationManager resolves and safely commits their format.
-                    val format = local.getFormat(readerChapter.chapter)
+                    val format = local.getFormat(readerChapter.chapter, manga.url)
                     if (format !is Format.Directory && format !is Format.Archive) {
                         eventChannel.send(Event.TranslatePageResult(false))
                         return@launchIO
@@ -2427,14 +3463,23 @@ class ReaderViewModel @JvmOverloads constructor(
                         if ((translationStopVersions[domainChapter.id] ?: 0L) != stopVersion) return@launchIO
                     }
                     // A timed-out download poll may have left this reader using its HTTP loader.
-                    if (readerChapter.hasOnlinePages()) reloadCurrentChapterPreservingPage()
-                    synchronized(onlineTranslationLock) {
+                    if (readerChapter.hasOnlinePages()) openDownloadedChapter(readerChapter)
+                    val pageLoader = synchronized(onlineTranslationLock) {
                         if ((translationStopVersions[domainChapter.id] ?: 0L) != stopVersion) return@launchIO
-                        // Explicit retries must bypass the loader's one-time automatic activation latch.
-                        val pageLoader = readerChapter.pageLoader
-                        if (pageLoader is TranslatingPageLoader) {
-                            pageLoader.restartTranslation()
-                        } else {
+                        readerChapter.pageLoader
+                    }
+                    if (pageLoader is TranslatingPageLoader) {
+                        // Explicit retries check disk/SAF/CBZ translation state off-main and outside locks.
+                        val alreadyTranslated = pageLoader.isAlreadyTranslatedForRestart()
+                        synchronized(onlineTranslationLock) {
+                            if ((translationStopVersions[domainChapter.id] ?: 0L) != stopVersion) return@launchIO
+                            if (!alreadyTranslated && readerChapter.pageLoader === pageLoader) {
+                                pageLoader.enqueueRestartLocked()
+                            }
+                        }
+                    } else {
+                        synchronized(onlineTranslationLock) {
+                            if ((translationStopVersions[domainChapter.id] ?: 0L) != stopVersion) return@launchIO
                             // reader 控制鈕「翻這話」＝即時情境 → 即時去字法（預設 AI 去字，與自動即時翻一致）。
                             translationManager.translate(
                                 manga,
@@ -2455,7 +3500,7 @@ class ReaderViewModel @JvmOverloads constructor(
                 }
                 eventChannel.send(Event.ChapterTranslateStarted)
             } catch (e: Throwable) {
-                if (e is CancellationException) throw e
+                if (e is CancellationException || e is Error) throw e
                 logcat(LogPriority.ERROR, e) { "開始翻譯這話失敗" }
             }
         }
@@ -2538,6 +3583,7 @@ class ReaderViewModel @JvmOverloads constructor(
         val bookmarked: Boolean = false,
         val isLoadingAdjacentChapter: Boolean = false,
         val currentPage: Int = -1,
+        val visiblePageIndices: Set<Int> = emptySet(),
 
         /**
          * Viewer used to display the pages (pager, webtoon, ...).
@@ -2556,6 +3602,10 @@ class ReaderViewModel @JvmOverloads constructor(
         /** One selected online page; never a whole-chapter download or translation queue. */
         val onlinePageProgress: LiveTranslateProgress? = null,
         val onlinePageIndex: Int? = null,
+        val manuallyTranslatingPages: Set<ReaderPage> = emptySet(),
+        val reRenderingPages: Set<ReaderPage> = emptySet(),
+        /** Saved partial output on the selected page; this is not an active translation. */
+        val onlinePagePartial: Boolean = false,
         /** Pending online translation download; used for Stop, never as translated-page progress. */
         val translationDownloadPending: Boolean = false,
         /** 引擎是否正在載入（~100MB）：reader 角落指示器顯示「引擎載入中…」（[eu.kanade.presentation.reader.ReaderLiveTranslateIndicator]）。 */
@@ -2574,12 +3624,24 @@ class ReaderViewModel @JvmOverloads constructor(
         val nightOutdated: Boolean = false,
         /** 當前章在夜讀佇列的進度（排隊或產生中）；null＝不在佇列（或失敗待重試）。 */
         val nightProgress: NightProgress? = null,
+        val failureBanner: ReaderFailureBanner? = null,
     ) {
         val currentChapter: ReaderChapter?
             get() = viewerChapters?.currChapter
 
         val totalPages: Int
             get() = currentChapter?.pages?.size ?: -1
+
+        fun canReadPageForAction(page: ReaderPage, status: Page.State = page.sourcePage.status): Boolean {
+            val source = page.sourcePage
+            val onlineBusy = onlinePageProgress != null &&
+                onlinePageIndex == source.index &&
+                source.chapter === currentChapter
+            return status == Page.State.Ready &&
+                source !in manuallyTranslatingPages &&
+                source !in reRenderingPages &&
+                !onlineBusy
+        }
     }
 
     /**
@@ -2591,6 +3653,7 @@ class ReaderViewModel @JvmOverloads constructor(
         val done: Int,
         val total: Int,
         val queued: Boolean,
+        val paused: Boolean = false,
     )
 
     /**
@@ -2616,6 +3679,50 @@ class ReaderViewModel @JvmOverloads constructor(
             }
     }
 
+    @Immutable
+    data class ReaderFailureBanner(
+        val failureCode: TranslationFailureCode?,
+        val failureHttpCode: Int? = null,
+        val retryTarget: RetryTarget,
+    )
+
+    sealed interface RetryTarget {
+        data class SinglePageTranslate(
+            val page: ReaderPage,
+            val loader: PageLoader? = page.chapter.pageLoader,
+        ) : RetryTarget
+
+        data class SinglePageReRender(
+            val method: String,
+            val page: ReaderPage,
+            val loader: PageLoader,
+            val uri: Uri,
+            val allowReRender: Boolean = true,
+        ) : RetryTarget
+
+        data class ChapterQueue(
+            val chapterId: Long,
+            val kind: TranslationItem.Kind,
+        ) : RetryTarget
+    }
+
+    /** Reader-only identity; none of these objects are serialized into an exported document. */
+    data class ProcessingSummaryAnchor(
+        val sessionId: Long,
+        val originalPage: ReaderPage,
+        val page: ReaderPage,
+        val chapter: ReaderChapter,
+        val pageLoader: PageLoader,
+        val uri: Uri,
+        val currentChapterAtOpen: ReaderChapter?,
+        val currentPageAtOpen: Int,
+        val selectedPageAtOpen: ReaderPage?,
+        val selectionVersionAtOpen: Long,
+        val onlineSelectedPage: ReaderPage?,
+        val onlineRetryVersion: Long?,
+        val onlineRefreshVersion: Long?,
+    )
+
     sealed interface Dialog {
         data object Loading : Dialog
         data object Settings : Dialog
@@ -2626,10 +3733,19 @@ class ReaderViewModel @JvmOverloads constructor(
         data class ProcessingSummary(
             val details: PageProcessingDetails? = null,
             val isLoading: Boolean = true,
+            val anchor: ProcessingSummaryAnchor? = null,
+            val isPreparingExport: Boolean = false,
         ) : Dialog
 
         /** 重繪當頁去字法選擇對話框（帶著要重繪的頁）。 */
-        data class ReRenderMethod(val page: ReaderPage, val allowReRender: Boolean = true) : Dialog
+        data class ReRenderMethod(
+            val page: ReaderPage,
+            val loader: PageLoader,
+            val uri: Uri,
+            val allowReRender: Boolean = true,
+        ) : Dialog {
+            val isBound: Boolean get() = page.chapter.pageLoader === loader && !loader.isRecycled && page.uri == uri
+        }
 
         /** Yakuyomi：reader 內章節清單（點章跳轉，不離開 reader）。 */
         data object ChapterList : Dialog
@@ -2643,6 +3759,7 @@ class ReaderViewModel @JvmOverloads constructor(
 
     sealed interface Event {
         data object ReloadViewerChapters : Event
+        data class ChapterLoadFailed(val error: Throwable) : Event
 
         /** Yakuyomi：自動偵測 webtoon 切閱讀模式後，重建 viewer（updateViewer + setChapters）。 */
         data object RebuildViewer : Event
@@ -2654,11 +3771,14 @@ class ReaderViewModel @JvmOverloads constructor(
         data class ShareImage(val uri: Uri, val page: ReaderPage) : Event
         data class CopyImage(val uri: Uri) : Event
 
+        data class PrepareDiagnosticPicker(val token: String, val suggestedFileName: String) : Event
+        data class DiagnosticSaved(val success: Boolean) : Event
+
         /** 開始重繪當頁（IO 約需數秒）：給 UI 提示「重繪中…」；頁面同時會顯示 per-page 轉圈圈。 */
         data object ReRenderStarted : Event
 
         /** 重繪當頁結果（true＝成功覆蓋並刷新／false＝無素材或失敗），給 UI 提示。 */
-        data class ReRenderResult(val success: Boolean) : Event
+        data class ReRenderResult(val success: Boolean, val failureCode: TranslationFailureCode?) : Event
 
         /** Neither complete re-render materials nor a readable saved original are available. */
         data object ReRenderNoMaterials : Event
@@ -2678,13 +3798,17 @@ class ReaderViewModel @JvmOverloads constructor(
         data object TranslatePageStarted : Event
 
         /** 翻譯當頁結果（true＝成功覆蓋並刷新／false＝失敗），給 UI 提示。 */
-        data class TranslatePageResult(val success: Boolean, val failureCode: TranslationFailureCode? = null) : Event
+        data class TranslatePageResult(
+            val success: Boolean,
+            val failureCode: TranslationFailureCode? = null,
+            val failureHttpCode: Int? = null,
+        ) : Event
 
         /** Saved successful regions remain visible while unread regions can be retried. */
         data object TranslatePagePartial : Event
 
         /** The current attempt safely kept/restored the source without applying a translation. */
-        data object TranslatePageSkipped : Event
+        data class TranslatePageSkipped(val reason: PageProcessingReason?) : Event
 
         /** 已把當前章排入翻譯（已下載＝排佇列／線上＝觸發下載 + 標記待翻），給 UI 提示「已開始」。 */
         data object ChapterTranslateStarted : Event
@@ -2732,5 +3856,160 @@ class ReaderViewModel @JvmOverloads constructor(
 
         /** 夜讀檔位連點：只算最後一下（停 150 ms 才重畫）。 */
         private val NIGHT_TIER_DEBOUNCE = 150.milliseconds
+    }
+}
+
+internal typealias QueueErrorKey = Triple<Long, TranslationItem.Kind, TranslationFailureCode?>
+
+private data class FailureBannerScope(
+    val currentChapterId: Long?,
+    val currentLoader: PageLoader?,
+    val currentPage: Int,
+    val visibleIndices: Set<Int>,
+    val queue: List<TranslationItem>,
+)
+
+private data class FailureBannerInputs(
+    val pageBanner: ReaderViewModel.ReaderFailureBanner?,
+    val dismissed: Set<QueueErrorKey>,
+    val masterEnabled: Boolean,
+    val nightEnabled: Boolean,
+    val ocrPendingCompleted: ReaderViewModel.ChapterOcrPendingSnapshot?,
+)
+
+internal object ReaderFailureBannerPolicy {
+    fun queueErrorKey(item: TranslationItem): QueueErrorKey =
+        queueErrorKey(item.chapter.id, item.kind, item.failureCode)
+
+    fun queueErrorKey(
+        chapterId: Long,
+        kind: TranslationItem.Kind,
+        failureCode: TranslationFailureCode?,
+    ): QueueErrorKey = Triple(chapterId, kind, failureCode ?: TranslationFailureCode.UNKNOWN)
+
+    fun pruneDismissedQueueErrors(
+        dismissed: Set<QueueErrorKey>,
+        queue: List<TranslationItem>,
+    ): Set<QueueErrorKey> {
+        if (dismissed.isEmpty()) return dismissed
+        val activeErrorKeys = queue.asSequence()
+            .filter { it.status == TranslationItem.Status.ERROR }
+            .mapTo(HashSet(), ::queueErrorKey)
+        return if (dismissed.all { it in activeErrorKeys }) {
+            dismissed
+        } else {
+            dismissed.filterTo(LinkedHashSet()) { it in activeErrorKeys }
+        }
+    }
+
+    fun shouldPublishPageBanner(
+        page: ReaderPage,
+        loader: PageLoader?,
+        currentChapterId: Long?,
+        currentPage: Int,
+        masterEnabled: Boolean,
+        visiblePageIndices: Set<Int> = emptySet(),
+    ): Boolean {
+        if (!masterEnabled || currentChapterId == null || loader == null) return false
+        val sourcePage = page.sourcePage
+        if (sourcePage.chapter.chapter.id != currentChapterId) return false
+        val effectiveVisibleIndices = visiblePageIndices.ifEmpty {
+            if (currentPage > 0) setOf(currentPage - 1) else emptySet()
+        }
+        if (sourcePage.index !in effectiveVisibleIndices) return false
+        if (loader.isRecycled || sourcePage.chapter.pageLoader !== loader) return false
+        return true
+    }
+
+    fun shouldClearPageBannerOnOnlineProgress(
+        stage: OnlineTranslatedPageLoader.Stage,
+        result: PageTranslator.SinglePageResult?,
+    ): Boolean = stage == OnlineTranslatedPageLoader.Stage.FINISHED && (
+        result == PageTranslator.SinglePageResult.TRANSLATED ||
+            result == PageTranslator.SinglePageResult.PARTIAL ||
+            result == PageTranslator.SinglePageResult.SKIPPED
+        )
+
+    fun resolveBanner(
+        currentChapterId: Long?,
+        currentPage: Int,
+        queue: List<TranslationItem>,
+        pageBanner: ReaderViewModel.ReaderFailureBanner?,
+        dismissed: Set<QueueErrorKey>,
+        masterEnabled: Boolean,
+        nightEnabled: Boolean,
+        ocrPendingCompletedPageIndices: Set<Int>? = null,
+        visiblePageIndices: Set<Int> = emptySet(),
+    ): ReaderViewModel.ReaderFailureBanner? {
+        if (pageBanner != null) {
+            val (page, loader) = when (val target = pageBanner.retryTarget) {
+                is ReaderViewModel.RetryTarget.SinglePageTranslate -> target.page to target.loader
+                is ReaderViewModel.RetryTarget.SinglePageReRender -> target.page to target.loader
+                is ReaderViewModel.RetryTarget.ChapterQueue -> null to null
+            }
+            if (
+                page != null &&
+                shouldPublishPageBanner(
+                    page,
+                    loader,
+                    currentChapterId,
+                    currentPage,
+                    masterEnabled,
+                    visiblePageIndices,
+                )
+            ) {
+                return pageBanner
+            }
+        }
+        val effectiveVisibleIndices = visiblePageIndices.ifEmpty {
+            if (currentPage > 0) setOf(currentPage - 1) else emptySet()
+        }
+        val currentPagesConfirmedComplete = ocrPendingCompletedPageIndices != null &&
+            effectiveVisibleIndices.isNotEmpty() &&
+            effectiveVisibleIndices.all { it in ocrPendingCompletedPageIndices }
+        val queueError = currentChapterId?.let { id ->
+            queue.firstOrNull { item ->
+                item.chapter.id == id &&
+                    item.status == TranslationItem.Status.ERROR &&
+                    (if (item.kind == TranslationItem.Kind.NIGHT) nightEnabled else masterEnabled) &&
+                    queueErrorKey(item) !in dismissed &&
+                    !(
+                        item.kind == TranslationItem.Kind.TRANSLATE &&
+                            item.failureCode == TranslationFailureCode.OCR_PENDING &&
+                            currentPagesConfirmedComplete
+                        )
+            }
+        }
+        if (queueError != null) {
+            return ReaderViewModel.ReaderFailureBanner(
+                failureCode = queueError.failureCode ?: TranslationFailureCode.UNKNOWN,
+                failureHttpCode = queueError.failureHttpCode,
+                retryTarget = ReaderViewModel.RetryTarget.ChapterQueue(queueError.chapter.id, queueError.kind),
+            )
+        }
+        return null
+    }
+}
+
+/**
+ * Lock-free off-main I/O boundary for chapter activation and explicit restart.
+ * Ensures disk/SAF/CBZ checks never execute on Main or while holding `onlineTranslationLock`,
+ * and re-validates `stopVersion` under the lock before mutating state or enqueuing work.
+ */
+internal object ReaderChapterTranslationActivation {
+    suspend fun runGuardedByStopVersion(
+        lock: Any,
+        readStopVersionLocked: () -> Long?,
+        evaluateOffMain: suspend () -> Boolean,
+        commitLocked: (Long) -> Unit,
+    ): Boolean {
+        val stopVersion = synchronized(lock) { readStopVersionLocked() } ?: return false
+        val eligible = withIOContext { evaluateOffMain() }
+        if (!eligible) return false
+        return synchronized(lock) {
+            if (readStopVersionLocked() != stopVersion) return@synchronized false
+            commitLocked(stopVersion)
+            true
+        }
     }
 }

@@ -166,6 +166,7 @@ class MangaReadingActionAccessibilityTest {
                             onMigrateClicked = null,
                             onReRenderAllClicked = null,
                             onContinueCaptureClicked = null,
+                            onTranslationGlossary = { otherClicks++ },
                             onEditNotesClicked = { otherClicks++ },
                             onMultiBookmarkClicked = { _, _ -> otherClicks++ },
                             onMultiMarkAsReadClicked = { _, _ -> otherClicks++ },
@@ -321,7 +322,7 @@ class MangaReadingActionAccessibilityTest {
     }
 
     /** The host is a foreground Activity; suppress native prewarm and restore only after it closes. */
-    private class OwnPrewarmGate : TestRule {
+    internal class OwnPrewarmGate : TestRule {
         override fun apply(base: Statement, description: Description): Statement = object : Statement() {
             override fun evaluate() {
                 val context = InstrumentationRegistry.getInstrumentation().targetContext

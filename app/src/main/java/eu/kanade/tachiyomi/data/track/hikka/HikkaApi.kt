@@ -36,14 +36,21 @@ class HikkaApi(
     private val client: OkHttpClient,
     interceptor: HikkaInterceptor,
 ) {
-    suspend fun getCurrentUser(): HKUser {
+    suspend fun getCurrentUser(accessToken: String? = null): HKUser {
         return withIOContext {
             val request = Request.Builder()
                 .url("${BASE_API_URL}/user/me")
+                .apply {
+                    if (accessToken != null) {
+                        header("auth", accessToken)
+                        header("accept", "application/json")
+                    }
+                }
                 .get()
                 .build()
+            val callClient = if (accessToken != null) client else authClient
             with(json) {
-                authClient.newCall(request)
+                callClient.newCall(request)
                     .awaitSuccess()
                     .parseAs<HKUser>()
             }
@@ -184,6 +191,8 @@ class HikkaApi(
     private val json: Json by injectLazy()
     private val authClient = client.newBuilder().addInterceptor(interceptor).build()
 
+    fun consumePendingLogin(): Boolean = Companion.consumePendingLogin()
+
     companion object {
         const val BASE_API_URL = "https://api.hikka.io"
         const val BASE_URL = "https://hikka.io"
@@ -191,10 +200,41 @@ class HikkaApi(
         private const val CLIENT_REFERENCE = BuildConfig.HIKKA_CLIENT_ID
         private const val CLIENT_SECRET = BuildConfig.HIKKA_CLIENT_SECRET
 
-        fun authUrl(): Uri = "$BASE_URL/oauth".toUri().buildUpon()
-            .appendQueryParameter("reference", CLIENT_REFERENCE)
-            .appendQueryParameter("scope", SCOPE)
-            .build()
+        private const val LOGIN_WINDOW_NANOS = 10L * 60L * 1_000_000_000L
+
+        // shortcut: Hikka does not echo OAuth state; replace this gate if the provider adds state or PKCE.
+        private val pendingLoginLock = Any()
+        private var pendingLoginStartedAtNanos: Long? = null
+
+        internal fun authUrlParameters(): Map<String, String> = authUrlParametersAt(System.nanoTime())
+
+        internal fun authUrlParametersAt(nowNanos: Long): Map<String, String> {
+            synchronized(pendingLoginLock) {
+                pendingLoginStartedAtNanos = nowNanos
+            }
+            return linkedMapOf(
+                "reference" to CLIENT_REFERENCE,
+                "scope" to SCOPE,
+            )
+        }
+
+        internal fun consumePendingLogin(): Boolean = consumePendingLoginAt(System.nanoTime())
+
+        internal fun consumePendingLoginAt(nowNanos: Long): Boolean = synchronized(pendingLoginLock) {
+            val startedAt = pendingLoginStartedAtNanos
+            pendingLoginStartedAtNanos = null
+            startedAt != null && nowNanos - startedAt in 0..LOGIN_WINDOW_NANOS
+        }
+
+        internal fun clearPendingLogin() {
+            synchronized(pendingLoginLock) {
+                pendingLoginStartedAtNanos = null
+            }
+        }
+
+        fun authUrl(): Uri = "$BASE_URL/oauth".toUri().buildUpon().apply {
+            authUrlParameters().forEach { (key, value) -> appendQueryParameter(key, value) }
+        }.build()
 
         fun refreshTokenRequest(accessToken: String): Request {
             val headers = Headers.Builder()

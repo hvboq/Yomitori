@@ -162,7 +162,8 @@ class VerticalBalloonAlphaInputTest {
                 .also { inpainter = it }
             assertNativeHandleLive(nativeDetector)
             assertNativeHandleLive(nativeOcr)
-            assertNativeHandleLive(nativeInpainter)
+            assertEquals("CPU boxfill must not allocate an AOT native handle", 0L, nativeHandle(nativeInpainter))
+            assertEquals("CPU", nativeInpainter.ep)
             val translator = ScriptedTranslator(evidence)
             val nativePipeline = Pipeline(
                 nativeDetector,

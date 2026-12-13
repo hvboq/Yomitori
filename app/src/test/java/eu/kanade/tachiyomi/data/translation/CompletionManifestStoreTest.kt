@@ -210,4 +210,137 @@ class CompletionManifestStoreTest {
         CompletionManifestCodec.resolve(files) shouldBe setOf("001.png", "002.png")
         files.filterKeys(CompletionManifestCodec::isCheckpoint).size shouldBe 1
     }
+
+    @Test
+    fun `shrinking commit skips redundant superset recovery checkpoint and detects surviving stale checkpoints`() {
+        val oldCheckpoint = CompletionManifestCodec.CHECKPOINT_PREFIX + "22222222-2222-2222-2222-222222222222"
+        val initial = setOf("001.png", "002.png")
+        val reduced = setOf("002.png")
+        val files = mutableMapOf(
+            CompletionManifestCodec.PRIMARY to CompletionManifestCodec.encode(initial),
+            oldCheckpoint to CompletionManifestCodec.encode(initial),
+        )
+        val writes = mutableListOf<Pair<String, Set<String>>>()
+        var refuseDelete = true
+        val store = CompletionManifestStore(
+            readFiles = { files.toMap() },
+            write = { name, bytes ->
+                writes += name to checkNotNull(CompletionManifestCodec.decode(bytes))
+                files[name] = bytes.copyOf()
+                true
+            },
+            delete = { name ->
+                if (!refuseDelete) files.remove(name)
+            },
+        )
+
+        // When delete fails to retire the stale superset checkpoint, commit must fail explicitly
+        // rather than silently resurrecting the removed page, and must not write a brand-new
+        // superset recovery checkpoint since oldCheckpoint already covered initial.
+        shouldThrow<IllegalStateException> { store.commit(reduced) }
+        writes.map { it.second } shouldBe listOf(reduced, reduced)
+
+        refuseDelete = false
+        writes.clear()
+        store.commit(reduced)
+        CompletionManifestCodec.resolve(files) shouldBe reduced
+        files.filterKeys(CompletionManifestCodec::isCheckpoint).size shouldBe 1
+    }
+
+    @Test
+    fun `single overlay commitManifest matches double overlay parity across pending, complete, corrupt, and known`() {
+        val mask = ByteArray(33).apply {
+            byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10).copyInto(this)
+            this[11] = 13
+            "IHDR".toByteArray().copyInto(this, 12)
+            this[19] = 4
+            this[23] = 3
+        }
+        val materials = linkedMapOf<String, ByteArray>()
+        val pages = mutableMapOf<String, ByteArray>()
+        val io = object : PartialPageStore.Io {
+            override fun materialNames(): Set<String> = materials.keys.toSet()
+            override fun readMaterial(name: String, maxBytes: Int): ByteArray? = materials[name]?.copyOf()
+            override fun createMaterial(name: String, bytes: ByteArray): Boolean {
+                if (name in materials) return false
+                materials[name] = bytes.copyOf()
+                return true
+            }
+
+            override fun deleteMaterial(name: String): Boolean = materials.remove(name) != null
+            override fun readPage(name: String, maxBytes: Int): ByteArray? = pages[name]?.copyOf()
+            override fun replacePage(name: String, bytes: ByteArray): Boolean {
+                pages[name] = bytes.copyOf()
+                return true
+            }
+        }
+        val partialStore = PartialPageStore(io)
+
+        fun commitJournal(page: String, complete: Boolean) {
+            val origBytes = "orig-$page".toByteArray()
+            val origName = OriginalMaterial.exactName(page)
+            materials[origName] = origBytes.copyOf()
+            pages[page] = origBytes.copyOf()
+            partialStore.commit(
+                pageName = page,
+                original = PartialPageStore.Original(
+                    origName,
+                    PartialPageStore.sha256(origBytes),
+                    origBytes.size.toLong(),
+                ),
+                width = 4,
+                height = 3,
+                progressPayload = "{\"regions\":[]}",
+                outputBytes = "out-$page".toByteArray(),
+                rawMaskBytes = mask,
+                baseRevision = null,
+                complete = complete,
+            )
+        }
+
+        commitJournal("known-pending.png", complete = false)
+        commitJournal("known-complete.png", complete = true)
+        commitJournal("legacy-now-pending.png", complete = false)
+        commitJournal("known-corrupt.png", complete = true)
+        val corruptPrefix = "partial-${PartialPageStore.sha256("known-corrupt.png".toByteArray())}-"
+        val corruptRecord = materials.keys.single { it.startsWith(corruptPrefix) && it.endsWith(".record") }
+        materials[corruptRecord] = byteArrayOf(0)
+
+        val legacy = linkedSetOf("legacy-plain.png", "legacy-now-pending.png")
+        val known = linkedSetOf("known-plain.png", "known-pending.png", "known-complete.png", "known-corrupt.png")
+
+        val doubleOverlay = partialStore.applyDoneOverlay(partialStore.applyDoneOverlay(legacy) + known)
+        val singleOverlay = partialStore.applyDoneOverlay(
+            legacy + known,
+            materials.keys.filterTo(LinkedHashSet()) { it.startsWith("partial-") },
+        )
+
+        val expected = setOf("legacy-plain.png", "known-plain.png", "known-complete.png")
+        singleOverlay shouldBe expected
+        singleOverlay shouldBe doubleOverlay
+
+        val manifestFiles = mutableMapOf(
+            CompletionManifestCodec.PRIMARY to CompletionManifestCodec.encode(legacy),
+        )
+        val writes = mutableListOf<String>()
+        var reads = 0
+        val manifestStore = CompletionManifestStore(
+            readFiles = {
+                reads++
+                manifestFiles.toMap()
+            },
+            write = { name, bytes ->
+                writes += name
+                manifestFiles[name] = bytes.copyOf()
+                true
+            },
+            delete = { manifestFiles.remove(it) },
+        )
+        manifestStore.commit(singleOverlay)
+
+        CompletionManifestCodec.resolve(manifestFiles) shouldBe expected
+        writes.size shouldBe 3
+        // Initial read + 3 write readbacks + removal verification read because legacy-now-pending.png was removed.
+        reads shouldBe 5
+    }
 }

@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.DeletableTracker
+import eu.kanade.tachiyomi.data.track.executeOAuthLogin
 import eu.kanade.tachiyomi.data.track.hikka.dto.HKOAuth
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import kotlinx.collections.immutable.ImmutableList
@@ -139,16 +140,22 @@ class Hikka(id: Long) : BaseTracker(id, "Hikka"), DeletableTracker {
     override suspend fun login(username: String, password: String) = login(password)
 
     suspend fun login(reference: String) {
-        try {
-            val oauth = api.accessToken(reference)
-            interceptor.setAuth(oauth)
-            val user = api.getCurrentUser()
-            saveDisplayUsername(user.username)
-            saveCredentials(user.reference, oauth.accessToken)
-        } catch (_: Throwable) {
-            logout()
-        }
+        executeOAuthLogin(
+            trackerName = name,
+            authenticate = {
+                val oauth = api.accessToken(reference)
+                val user = api.getCurrentUser(oauth.accessToken)
+                oauth to user
+            },
+            commit = { oauth, user ->
+                interceptor.setAuth(oauth)
+                saveDisplayUsername(user.username)
+                saveCredentials(user.reference, oauth.accessToken)
+            },
+        )
     }
+
+    fun consumePendingLogin(): Boolean = api.consumePendingLogin()
 
     override suspend fun delete(track: DomainTrack) = api.deleteUserManga(track)
 

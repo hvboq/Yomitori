@@ -4,6 +4,7 @@ import eu.kanade.domain.manga.interactor.UpdateManga
 import eu.kanade.domain.manga.model.toSManga
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.source.local.image.LocalCoverManager
 import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
@@ -20,6 +21,8 @@ fun Manga.removeCovers(coverCache: CoverCache = Injekt.get()): Manga {
     }
 }
 
+val Manga.canEditCover: Boolean get() = isLocal() || favorite
+
 suspend fun Manga.editCover(
     coverManager: LocalCoverManager,
     stream: InputStream,
@@ -27,10 +30,17 @@ suspend fun Manga.editCover(
     coverCache: CoverCache = Injekt.get(),
 ) {
     if (isLocal()) {
-        coverManager.update(toSManga(), stream)
-        updateManga.awaitUpdateCoverLastModified(id)
+        val cover = checkNotNull(coverManager.update(toSManga(), stream)) { "Local cover directory is unavailable" }
+        val update = MangaUpdate(
+            id = id,
+            thumbnailUrl = cover.uri.toString(),
+            coverLastModified = Clock.System.now().toEpochMilliseconds(),
+        )
+        check(updateManga.await(update)) { "Cannot save local cover information" }
     } else if (favorite) {
         coverCache.setCustomCoverToCache(this, stream)
-        updateManga.awaitUpdateCoverLastModified(id)
+        check(updateManga.awaitUpdateCoverLastModified(id)) { "Cannot save custom cover information" }
+    } else {
+        stream.close()
     }
 }

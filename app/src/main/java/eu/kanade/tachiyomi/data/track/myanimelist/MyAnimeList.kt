@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.DeletableTracker
+import eu.kanade.tachiyomi.data.track.executeOAuthLogin
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.data.track.myanimelist.dto.MALOAuth
 import kotlinx.serialization.json.Json
@@ -133,16 +134,24 @@ class MyAnimeList(id: Long) : BaseTracker(id, "MyAnimeList"), DeletableTracker {
     override suspend fun login(username: String, password: String) = login(password)
 
     suspend fun login(authCode: String) {
-        try {
-            val oauth = api.getAccessToken(authCode)
-            interceptor.setAuth(oauth)
-            val username = api.getCurrentUser()
-            saveDisplayUsername(username)
-            saveCredentials(username, oauth.accessToken)
-        } catch (e: Throwable) {
-            logout()
-        }
+        executeOAuthLogin(
+            trackerName = name,
+            authenticate = {
+                val oauth = api.getAccessToken(authCode)
+                val username = api.getCurrentUser(oauth.accessToken)
+                oauth to username
+            },
+            commit = { oauth, username ->
+                interceptor.setAuth(oauth)
+                saveDisplayUsername(username)
+                saveCredentials(username, oauth.accessToken)
+            },
+        )
     }
+
+    fun consumeOAuthState(state: String?): Boolean = api.consumeOAuthState(state)
+
+    fun clearPendingAuth() = api.clearPendingAuth()
 
     override fun logout() {
         super.logout()

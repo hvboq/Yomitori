@@ -26,6 +26,8 @@ import okio.BufferedSource
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -186,6 +188,144 @@ class TransparentReaderSurfaceTest {
         }
     }
 
+    @Test
+    fun oddWidthSplitKeepsEverySourceColumn() = withOddSpreads { input, rows ->
+        val midpoint = rows.first().size / 2
+        val left = if (midpoint == 0) rows else rows.map { it.take(midpoint) }
+        val right = rows.map { it.drop(midpoint) }
+        assertJpegRows(left, transform(input) { ImageUtil.splitInHalf(it, ImageUtil.Side.LEFT) })
+        assertJpegRows(right, transform(input) { ImageUtil.splitInHalf(it, ImageUtil.Side.RIGHT) })
+    }
+
+    @Test
+    fun oddWidthWebtoonStackPreservesPixelsAndPadsOuterEdge() = withOddSpreads { input, rows ->
+        val midpoint = rows.first().size / 2
+        val paddedLeft = rows.map { listOf(Color.WHITE) + it.take(midpoint) }
+        val right = rows.map { it.drop(midpoint) }
+        for (upper in ImageUtil.Side.entries) {
+            val expected = when {
+                midpoint == 0 -> rows
+                upper == ImageUtil.Side.LEFT -> paddedLeft + right
+                else -> right + paddedLeft
+            }
+            assertJpegRows(expected, transform(input) { ImageUtil.splitAndMerge(it, upper) })
+        }
+    }
+
+    @Test
+    fun switchingStaticAndAnimatedImagesReleasesOldChildrenAndDisplaysTheReplacement() {
+        requireAudit()
+        for (webtoon in listOf(false, true)) {
+            val first = fixture(opaque = false)
+            val second = fixture(opaque = true)
+            val animation = MovingInk()
+            val mounted = main {
+                Mounted(webtoon).also { it.reader.setImage(BitmapDrawable(context.resources, first), config) }
+            }
+            try {
+                awaitLoaded(mounted)
+                val oldStatic = main { mounted.reader.getChildAt(0) as SubsamplingScaleImageView }
+                main {
+                    assertTrue(oldStatic.isReady)
+                    assertFalse(first.isRecycled)
+                    mounted.loaded = false
+                    mounted.reader.setImage(animation, config)
+                    assertTrue("Replacing a static child must release its owned bitmap", first.isRecycled)
+                    assertEquals(0, oldStatic.sWidth)
+                    assertNull(oldStatic.parent)
+                }
+                awaitLoaded(mounted)
+                val oldAnimated = main { mounted.reader.getChildAt(0) as AppCompatImageView }
+                main {
+                    assertTrue(animation.isRunning())
+                    mounted.frame().useBitmap { frame -> assertEquals(Color.BLACK, frame.getPixel(56, 120)) }
+                    mounted.loaded = false
+                    mounted.reader.setImage(BitmapDrawable(context.resources, second), config)
+                    assertFalse("Replacing an animated child must stop it", animation.isRunning())
+                    assertNull("Retired image views must release their drawable", oldAnimated.drawable)
+                    assertNull(oldAnimated.parent)
+                }
+                awaitLoaded(mounted)
+                main {
+                    val current = mounted.reader.getChildAt(0) as SubsamplingScaleImageView
+                    assertTrue(current.isReady)
+                    assertFalse(second.isRecycled)
+                    mounted.frame().useBitmap { frame ->
+                        assertEquals(Color.rgb(32, 95, 157), frame.getPixel(120, 120))
+                    }
+                    mounted.reader.recycle()
+                    mounted.reader.recycle()
+                    assertTrue(second.isRecycled)
+                    assertEquals(0, current.sWidth)
+                }
+            } finally {
+                main {
+                    mounted.reader.recycle()
+                    mounted.parent.removeAllViews()
+                    if (!first.isRecycled) first.recycle()
+                    if (!second.isRecycled) second.recycle()
+                    animation.stop()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun recyclingAnimationClearsItsDrawableAndAllowsTheSameChildToLoadAgain() {
+        requireAudit()
+        for (webtoon in listOf(false, true)) {
+            val first = MovingInk()
+            val second = MovingInk().apply { secondFrame = true }
+            val mounted = main { Mounted(webtoon).also { it.reader.setImage(first, config) } }
+            try {
+                awaitLoaded(mounted)
+                val image = main { mounted.reader.getChildAt(0) as AppCompatImageView }
+                main {
+                    assertTrue(first.isRunning())
+                    mounted.reader.recycle()
+                    assertFalse(first.isRunning())
+                    assertNull(image.drawable)
+                    assertEquals(View.GONE, image.visibility)
+                    mounted.loaded = false
+                    mounted.reader.setImage(second, config)
+                }
+                awaitLoaded(mounted)
+                main {
+                    assertSame(image, mounted.reader.getChildAt(0))
+                    assertFalse(first.isRunning())
+                    assertTrue(second.isRunning())
+                    assertEquals(View.VISIBLE, image.visibility)
+                    mounted.frame().useBitmap { frame -> assertEquals(Color.BLUE, frame.getPixel(56, 120)) }
+                    mounted.reader.recycle()
+                    assertFalse(second.isRunning())
+                    assertNull(image.drawable)
+                }
+            } finally {
+                main {
+                    mounted.reader.recycle()
+                    mounted.parent.removeAllViews()
+                    first.stop()
+                    second.stop()
+                }
+            }
+        }
+    }
+
+    private fun awaitLoaded(mounted: Mounted) {
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        var ready = false
+        while (SystemClock.uptimeMillis() < deadline && !ready) {
+            main {
+                mounted.layout()
+                mounted.frame().recycle()
+                mounted.error?.let { throw AssertionError("Reader image load failed", it) }
+                ready = mounted.loaded
+            }
+            if (!ready) SystemClock.sleep(10)
+        }
+        assertTrue("The replacement reader image must finish loading", ready)
+    }
+
     private fun withSource(block: (Bitmap, ByteArray) -> Unit) {
         requireAudit()
         val source = fixture(opaque = false)
@@ -220,6 +360,38 @@ class TransparentReaderSurfaceTest {
             drawRect(72F, 24F, 104F, 56F, Paint().apply { color = 0x80FF0000.toInt() })
         }
         if (opaque) setHasAlpha(false)
+    }
+
+    private fun withOddSpreads(check: (ByteArray, List<List<Int>>) -> Unit) {
+        requireAudit()
+        for ((width, height) in listOf(17 to 6, 3 to 1, 1 to 3)) {
+            // Every opaque source location has a distinct gray value, including the center column.
+            val source = IntArray(width * height) { index ->
+                val value = (index * 37) % 251
+                Color.rgb(value, value, value)
+            }
+            source[0] = Color.TRANSPARENT
+            source[source.lastIndex] = Color.argb(128, 0, 0, 0)
+            val whitePaper = source.copyOf().apply {
+                this[0] = Color.WHITE
+                this[lastIndex] = Color.rgb(127, 127, 127)
+            }
+            Bitmap.createBitmap(source, width, height, Bitmap.Config.ARGB_8888).useBitmap {
+                check(png(it), whitePaper.asList().chunked(width))
+            }
+        }
+    }
+
+    private fun assertJpegRows(rows: List<List<Int>>, actual: ByteArray) {
+        val width = rows.first().size
+        val expectedPixels = rows.flatten().toIntArray()
+        Bitmap.createBitmap(expectedPixels, width, rows.size, Bitmap.Config.ARGB_8888).useBitmap { bitmap ->
+            val expected = ByteArrayOutputStream().use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 100, output))
+                output.toByteArray()
+            }
+            assertJpegPixels(expected, actual)
+        }
     }
 
     /** BitmapDrawable is the actual shared merged/Coil result entry into Reader SSIV. */

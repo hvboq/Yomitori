@@ -82,12 +82,13 @@ class RestoreBackupViewModelTest {
                 assertTrue(ready.canRestore)
                 assertEquals(null, ready.error)
                 assertFalse(ready.options.libraryEntries, "Validation reset selected restore options")
+                assertFalse(ready.options.privateSettings, "Private settings must default to false")
                 withContext(ui) {
                     viewModel.startRestore()
                     assertEquals(listOf(BACKUP_URI to ready.options), restores)
-                    viewModel.toggle({ _, _ -> RestoreOptions(false, false, false, false, false) }, false)
+                    viewModel.toggle({ _, _ -> RestoreOptions(false, false, false, false, false, true) }, false)
                     viewModel.startRestore()
-                    assertEquals(1, restores.size, "An empty selection started a restore")
+                    assertEquals(1, restores.size, "An empty selection with only privateSettings started a restore")
                 }
             } finally {
                 release.countDown()

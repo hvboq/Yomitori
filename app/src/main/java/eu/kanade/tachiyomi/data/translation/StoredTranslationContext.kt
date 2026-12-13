@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.data.translation
 
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -12,6 +13,7 @@ internal data class StoredPageResult(
     val result: PageResult,
     val contextPayload: String?,
     val restarted: Boolean,
+    val setupFailure: TranslationFailureCode? = null,
 )
 
 /**

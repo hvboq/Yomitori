@@ -6,4 +6,7 @@ import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 data class ChapterTranslationResult(
     val translatedPages: Int,
     val failureCode: TranslationFailureCode? = null,
+    val stoppedBeforeAllPages: Boolean = false,
+    val failureHttpCode: Int? = null,
+    val hasNewCompletion: Boolean = translatedPages > 0,
 )

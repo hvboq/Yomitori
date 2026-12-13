@@ -8,20 +8,39 @@ class LocalSourceFileSystem(
 ) {
 
     fun getBaseDirectory(): UniFile? {
-        return storageManager.getLocalSourceDirectory()
+        val storageRoot = storageManager.getBaseDirectory() ?: return null
+        val localDir = storageManager.getLocalSourceDirectory() ?: return null
+        return localDir.takeIf { LocalSourcePath.isValidLocalRoot(it, storageRoot) }
     }
 
     fun getFilesInBaseDirectory(): List<UniFile> {
-        return getBaseDirectory()?.listFiles().orEmpty().toList()
+        val baseDir = getBaseDirectory() ?: return emptyList()
+        return baseDir.listFiles().orEmpty()
+            .filter { LocalSourcePath.isContainedChild(baseDir, it, allowDotFile = true) }
     }
 
     fun getMangaDirectory(name: String): UniFile? {
-        return getBaseDirectory()
-            ?.findFile(name)
-            ?.takeIf { it.isDirectory }
+        if (!LocalSourcePath.isValidSegment(name)) return null
+        val baseDir = getBaseDirectory() ?: return null
+        val mangaDir = baseDir.findFile(name) ?: return null
+        return mangaDir.takeIf {
+            it.isDirectory && LocalSourcePath.isContainedChild(baseDir, it, expectedName = name)
+        }
     }
 
     fun getFilesInMangaDirectory(name: String): List<UniFile> {
-        return getMangaDirectory(name)?.listFiles().orEmpty().toList()
+        val mangaDir = getMangaDirectory(name) ?: return emptyList()
+        return mangaDir.listFiles().orEmpty()
+            .filter { LocalSourcePath.isContainedChild(mangaDir, it, allowDotFile = true) }
+    }
+
+    fun getChapterFile(chapterUrl: String, expectedMangaUrl: String? = null): UniFile? {
+        val parsed = LocalSourcePath.parseChapterUrl(chapterUrl, expectedMangaUrl) ?: return null
+        val mangaDir = getMangaDirectory(parsed.mangaDirName) ?: return null
+        val chapterFile = mangaDir.findFile(parsed.chapterName) ?: return null
+        return chapterFile.takeIf {
+            (it.isDirectory || it.isFile) &&
+                LocalSourcePath.isContainedChild(mangaDir, it, expectedName = parsed.chapterName)
+        }
     }
 }

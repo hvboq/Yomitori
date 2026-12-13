@@ -7,14 +7,14 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -63,6 +64,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,7 +74,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import cafe.adriel.voyager.navigator.LocalNavigator
-import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import cafe.adriel.voyager.navigator.tab.TabOptions
 import eu.kanade.presentation.components.AppBar
@@ -81,6 +83,7 @@ import eu.kanade.presentation.util.Screen
 import eu.kanade.presentation.util.Tab
 import eu.kanade.presentation.util.isTabletUi
 import eu.kanade.tachiyomi.data.translation.ModelDownloadManager
+import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
@@ -89,13 +92,9 @@ import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.setting.SettingsScreen
-import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.withContext
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
@@ -122,14 +121,8 @@ object TranslationQueueScreen : Screen() {
     }
 }
 
-/**
- * 翻譯佇列導覽列分頁（取代「更新」分頁的位置）。點＝開佇列；長按由 [eu.kanade.tachiyomi.ui.home.HomeScreen]
- * 攔截 → 顯示引擎狀態對話框（[TranslationEngineStatusDialog]，卸下/預載）。
- */
+/** Queue navigation preserves processing state; engine and queue controls are explicit page actions. */
 data object TranslationTab : Tab {
-
-    // Yakuyomi：再點一次「佇列」分頁 → 翻譯引擎三態循環（見 TranslationQueueViewModel.cycleEngineState）。
-    private val reselectChannel = Channel<Unit>()
 
     override val options: TabOptions
         @Composable
@@ -141,19 +134,9 @@ data object TranslationTab : Tab {
             icon = rememberVectorPainter(Icons.AutoMirrored.Outlined.PlaylistPlay),
         )
 
-    override suspend fun onReselect(navigator: Navigator) {
-        reselectChannel.send(Unit)
-    }
-
     @Composable
     override fun Content() {
         val viewModel = viewModel<TranslationQueueViewModel>(factory = TranslationQueueViewModel.Factory)
-        val context = LocalContext.current
-        LaunchedEffect(Unit) {
-            reselectChannel.receiveAsFlow().collectLatest {
-                context.toast(viewModel.cycleEngineState())
-            }
-        }
         TranslationQueueContent(viewModel, navigateUp = null)
     }
 }
@@ -174,6 +157,29 @@ private data class MangaGroup(
     val id: String get() = "${manga.id}:${if (night) 1 else 0}"
 }
 
+internal fun isPoolSwitchEnabled(night: Boolean, masterEnabled: Boolean, nightEnabled: Boolean): Boolean =
+    if (night) nightEnabled else masterEnabled
+
+internal fun canRetryQueueItem(
+    item: TranslationItem,
+    masterEnabled: Boolean,
+    nightEnabled: Boolean,
+): Boolean = item.status == TranslationItem.Status.ERROR &&
+    isPoolSwitchEnabled(item.kind.night, masterEnabled, nightEnabled)
+
+internal fun canRetryMangaGroup(
+    night: Boolean,
+    errorCount: Int,
+    masterEnabled: Boolean,
+    nightEnabled: Boolean,
+): Boolean = errorCount > 0 && isPoolSwitchEnabled(night, masterEnabled, nightEnabled)
+
+internal fun hasRetryableFailedItems(
+    items: List<TranslationItem>,
+    masterEnabled: Boolean,
+    nightEnabled: Boolean,
+): Boolean = items.any { canRetryQueueItem(it, masterEnabled, nightEnabled) }
+
 @Composable
 private fun TranslationQueueContent(
     viewModel: TranslationQueueViewModel,
@@ -184,6 +190,9 @@ private fun TranslationQueueContent(
     val isTranslatePaused by viewModel.isTranslatePaused.collectAsState()
     val isNightPaused by viewModel.isNightPaused.collectAsState()
     val pausedMangas by viewModel.pausedMangas.collectAsState()
+    val isChapterPaused: (TranslationItem) -> Boolean = { item ->
+        item.isQueuePaused(if (item.kind.night) isNightPaused else isTranslatePaused, pausedMangas)
+    }
     // 硬總開關：關閉時藏引擎面板（不讓手動預載繞過總開關）、佇列空則顯示「翻譯已關閉」。佇列非空（殘留）仍可看/清。
     val translationPreferences = remember { Injekt.get<TranslationPreferences>() }
     val masterEnabled by translationPreferences.translationMasterEnabled.collectAsState()
@@ -199,8 +208,8 @@ private fun TranslationQueueContent(
         saver = listSaver(save = { it.toList() }, restore = { it.toMutableStateList() }),
     ) { mutableStateListOf<String>() }
     val allExpanded = groups.isNotEmpty() && groups.all { it.id in expandedIds }
-    // 佇列是否有失敗章節（平板工具列「重試全部失敗」鈕的顯示條件）。
-    val hasFailed = groups.any { g -> g.chapters.any { it.status == TranslationItem.Status.ERROR } }
+    // 佇列是否有失敗章節（平板工具列「重試全部失敗」鈕的顯示條件）；該類總開關關著時不顯示無效重試鈕。
+    val hasFailed = hasRetryableFailedItems(items, masterEnabled, nightEnabled)
 
     // 平板/折疊機展開＝主從雙欄（左清單 + 右選中本章節）；直板＝手風琴。選中本（跨重啟保留；失效則回退第一本）。
     val isTablet = isTabletUi()
@@ -215,12 +224,16 @@ private fun TranslationQueueContent(
     val lazyListState = rememberLazyListState()
     val reorderGroups = remember { groups.toMutableStateList() }
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
+        if (from.index !in reorderGroups.indices || to.index !in reorderGroups.indices) {
+            return@rememberReorderableLazyListState
+        }
         val moved = reorderGroups.removeAt(from.index)
         reorderGroups.add(to.index, moved)
         viewModel.reorderGroups(reorderGroups.map { it.key })
     }
-    LaunchedEffect(groups) {
-        if (!reorderableState.isAnyItemDragging) {
+    val isDragging = reorderableState.isAnyItemDragging
+    LaunchedEffect(groups, isDragging) {
+        if (!isDragging) {
             reorderGroups.clear()
             reorderGroups.addAll(groups)
         }
@@ -253,17 +266,15 @@ private fun TranslationQueueContent(
                 navigateUp = navigateUp,
                 actions = {
                     if (groups.isNotEmpty()) {
-                        if (isTablet) {
-                            // 平板＝主從雙欄、無收合概念 → 把「展開/收合全部」換成「重試全部失敗」（有失敗才顯示）。
-                            if (hasFailed) {
-                                IconButton(onClick = { viewModel.retryAllFailed() }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Refresh,
-                                        contentDescription = stringResource(MR.strings.action_retry_all_failed),
-                                    )
-                                }
+                        if (hasFailed) {
+                            IconButton(onClick = { viewModel.retryAllFailed() }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Refresh,
+                                    contentDescription = stringResource(MR.strings.action_retry_all_failed),
+                                )
                             }
-                        } else {
+                        }
+                        if (!isTablet) {
                             // 手機＝手風琴：全部展開 / 全部收合。
                             IconButton(
                                 onClick = {
@@ -310,19 +321,18 @@ private fun TranslationQueueContent(
             // 優先權）；CPU 讓路由 TranslationManager 的 nightGovernor 自動處理（翻譯在跑時夜讀自動降為一次一頁、低優先權）。
             val hasTranslateItems = masterEnabled && items.any { it.kind != TranslationItem.Kind.NIGHT }
             val hasNightItems = nightEnabled && items.any { it.kind == TranslationItem.Kind.NIGHT }
+            val nightAction =
+                stringResource(if (isNightPaused) MR.strings.queue_resume_night else MR.strings.queue_pause_night)
+            val translateAction = stringResource(
+                if (isTranslatePaused) MR.strings.queue_resume_translate else MR.strings.queue_pause_translate,
+            )
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SmallExtendedFloatingActionButton(
-                    text = {
-                        Text(
-                            text = stringResource(
-                                if (isNightPaused) MR.strings.queue_resume_night else MR.strings.queue_pause_night,
-                            ),
-                        )
-                    },
+                    text = { Text(nightAction) },
                     icon = {
                         Icon(
                             imageVector = if (isNightPaused) Icons.Filled.PlayArrow else Icons.Outlined.DarkMode,
-                            contentDescription = null,
+                            contentDescription = nightAction,
                         )
                     },
                     onClick = { if (isNightPaused) viewModel.resume(night = true) else viewModel.pause(night = true) },
@@ -333,21 +343,11 @@ private fun TranslationQueueContent(
                     ),
                 )
                 SmallExtendedFloatingActionButton(
-                    text = {
-                        Text(
-                            text = stringResource(
-                                if (isTranslatePaused) {
-                                    MR.strings.queue_resume_translate
-                                } else {
-                                    MR.strings.queue_pause_translate
-                                },
-                            ),
-                        )
-                    },
+                    text = { Text(translateAction) },
                     icon = {
                         Icon(
                             imageVector = if (isTranslatePaused) Icons.Filled.PlayArrow else Icons.Outlined.Pause,
-                            contentDescription = null,
+                            contentDescription = translateAction,
                         )
                     },
                     onClick = {
@@ -389,7 +389,11 @@ private fun TranslationQueueContent(
                             items(groups, key = { it.id }) { group ->
                                 MangaGroupCard(
                                     group = group,
-                                    paused = group.key in pausedMangas,
+                                    mangaPaused = group.key in pausedMangas,
+                                    poolPaused = if (group.night) isNightPaused else isTranslatePaused,
+                                    masterEnabled = masterEnabled,
+                                    nightEnabled = nightEnabled,
+                                    isChapterPaused = isChapterPaused,
                                     expanded = false,
                                     selected = group.id == selectedGroupId,
                                     showExpandIcon = false,
@@ -404,6 +408,7 @@ private fun TranslationQueueContent(
                                     onCancelChapter = { ch -> viewModel.cancelChapter(ch) },
                                     onPauseChapter = { ch -> viewModel.pauseChapter(ch) },
                                     onResumeChapter = { ch -> viewModel.resumeChapter(ch) },
+                                    onRetryChapter = { ch -> viewModel.retryChapter(ch) },
                                 )
                             }
                         }
@@ -411,9 +416,13 @@ private fun TranslationQueueContent(
                     endContent = {
                         DetailPane(
                             group = groups.firstOrNull { it.id == selectedGroupId },
+                            masterEnabled = masterEnabled,
+                            nightEnabled = nightEnabled,
+                            isChapterPaused = isChapterPaused,
                             onCancelChapter = { ch -> viewModel.cancelChapter(ch) },
                             onPauseChapter = { ch -> viewModel.pauseChapter(ch) },
                             onResumeChapter = { ch -> viewModel.resumeChapter(ch) },
+                            onRetryChapter = { ch -> viewModel.retryChapter(ch) },
                             modifier = Modifier.fillMaxSize(),
                         )
                     },
@@ -425,7 +434,11 @@ private fun TranslationQueueContent(
                             MangaGroupCard(
                                 modifier = Modifier.longPressDraggableHandle(),
                                 group = group,
-                                paused = group.key in pausedMangas,
+                                mangaPaused = group.key in pausedMangas,
+                                poolPaused = if (group.night) isNightPaused else isTranslatePaused,
+                                masterEnabled = masterEnabled,
+                                nightEnabled = nightEnabled,
+                                isChapterPaused = isChapterPaused,
                                 expanded = group.id in expandedIds,
                                 onToggleExpand = {
                                     if (group.id in expandedIds) {
@@ -444,6 +457,7 @@ private fun TranslationQueueContent(
                                 onCancelChapter = { ch -> viewModel.cancelChapter(ch) },
                                 onPauseChapter = { ch -> viewModel.pauseChapter(ch) },
                                 onResumeChapter = { ch -> viewModel.resumeChapter(ch) },
+                                onRetryChapter = { ch -> viewModel.retryChapter(ch) },
                             )
                         }
                     }
@@ -460,7 +474,11 @@ private fun TranslationQueueContent(
 @Composable
 private fun MangaGroupCard(
     group: MangaGroup,
-    paused: Boolean,
+    mangaPaused: Boolean,
+    poolPaused: Boolean,
+    masterEnabled: Boolean,
+    nightEnabled: Boolean,
+    isChapterPaused: (TranslationItem) -> Boolean,
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onClickCover: () -> Unit,
@@ -473,15 +491,16 @@ private fun MangaGroupCard(
     onCancelChapter: (TranslationItem) -> Unit,
     onPauseChapter: (TranslationItem) -> Unit,
     onResumeChapter: (TranslationItem) -> Unit,
+    onRetryChapter: (TranslationItem) -> Unit,
     selected: Boolean = false,
     showExpandIcon: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val translating = group.chapters.firstOrNull { it.status == TranslationItem.Status.TRANSLATING }
     val errors = group.chapters.count { it.status == TranslationItem.Status.ERROR }
-    val method = group.chapters.firstOrNull { it.method.isNotBlank() }?.method
-    // 夜讀組 → 沒有去字法可顯示/可改，控制列改放「夜讀」靜態標籤（一組只有一種 pool，不會混）。
-    val allNight = group.night
+    val editableItem = group.chapters.firstOrNull {
+        it.kind == TranslationItem.Kind.TRANSLATE && it.status != TranslationItem.Status.ERROR
+    }
 
     Column(
         modifier = modifier
@@ -490,81 +509,89 @@ private fun MangaGroupCard(
                 if (selected) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
             ),
     ) {
-        // 表頭：封面左，右側欄（標題 + 副標 + 沉底的控制列）以 fillMaxHeight 撐滿封面高度 → 控制列下緣貼齊封面下緣。
-        // 點整列切換展開；點封面 → 跳作品頁。
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onToggleExpand)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            MangaCover.Book(
-                data = group.manga.thumbnailUrl,
+        Column(modifier = Modifier.clickable(onClick = onToggleExpand)) {
+            Row(
                 modifier = Modifier
-                    .width(56.dp)
-                    .clickable(onClick = onClickCover),
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight(),
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = group.manga.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = groupSubtitle(group, paused, translating, errors),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.weight(1f)) // 把控制列推到欄底，下緣對齊封面下緣
-                // 控制列（整本）：去字 chip + ⏫搶翻 / ⏸暫停⇄▶繼續 / ↻重試 / ✕刪除，靠左緊接。
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (method != null) {
-                        MethodChip(method = method, editable = true, onSetMethod = onSetMethod)
-                        Spacer(Modifier.width(4.dp))
-                    } else if (allNight) {
-                        NightKindLabel()
-                        Spacer(Modifier.width(4.dp))
-                    }
-                    GroupActionButton(
-                        Icons.Outlined.KeyboardDoubleArrowUp,
-                        MR.strings.action_priority_translate,
-                        onStartNow,
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MangaCover.Book(
+                        data = group.manga.thumbnailUrl,
+                        modifier = Modifier
+                            .width(56.dp)
+                            .clickable(onClick = onClickCover),
                     )
-                    if (paused) {
-                        GroupActionButton(Icons.Filled.PlayArrow, MR.strings.action_resume, onResumeManga)
-                    } else {
-                        GroupActionButton(Icons.Outlined.Pause, MR.strings.action_pause, onPauseManga)
+                    Column(modifier = Modifier.weight(1f).widthIn(min = 96.dp)) {
+                        Text(
+                            text = group.manga.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = groupSubtitle(group, mangaPaused || poolPaused, translating, errors),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    if (errors > 0) {
-                        GroupActionButton(Icons.Outlined.Refresh, MR.strings.action_retry, onRetryManga)
-                    }
-                    GroupActionButton(Icons.Outlined.Close, MR.strings.action_cancel, onCancelManga)
+                }
+                if (showExpandIcon) {
+                    Icon(
+                        imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = null,
+                    )
                 }
             }
-            if (showExpandIcon) {
-                Icon(
-                    imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
-                    contentDescription = null,
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (group.night) {
+                    NightKindLabel()
+                } else {
+                    MethodChip(
+                        method = (editableItem ?: group.chapters.first()).method,
+                        editable = editableItem != null,
+                        onSetMethod = onSetMethod,
+                    )
+                }
+                GroupActionButton(
+                    Icons.Outlined.KeyboardDoubleArrowUp,
+                    MR.strings.action_priority_translate,
+                    onStartNow,
                 )
+                if (mangaPaused) {
+                    GroupActionButton(Icons.Filled.PlayArrow, MR.strings.action_resume, onResumeManga)
+                } else {
+                    GroupActionButton(Icons.Outlined.Pause, MR.strings.action_pause, onPauseManga)
+                }
+                if (canRetryMangaGroup(group.night, errors, masterEnabled, nightEnabled)) {
+                    GroupActionButton(Icons.Outlined.Refresh, MR.strings.action_retry, onRetryManga)
+                }
+                GroupActionButton(Icons.Outlined.Close, MR.strings.action_cancel, onCancelManga)
             }
         }
         if (!expanded && errors > 0) {
-            val causes = group.chapters
-                .filter { it.status == TranslationItem.Status.ERROR }
+            val errored = group.chapters.filter { it.status == TranslationItem.Status.ERROR }
+            val causes = errored
                 .map { it.failureCode ?: TranslationFailureCode.UNKNOWN }
                 .distinct()
+            val singleCause = causes.singleOrNull()
+            val httpCode = if (singleCause != null) {
+                errored.mapNotNull { it.failureHttpCode }.distinct().singleOrNull()
+            } else {
+                null
+            }
             TranslationFailureHint(
-                failureCode = causes.singleOrNull() ?: TranslationFailureCode.MULTIPLE,
+                failureCode = singleCause ?: TranslationFailureCode.MULTIPLE,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                httpCode = httpCode,
             )
         }
         // 展開：章列（每章狀態 + ⏸/▶ 單章暫停⇄繼續 + ✕ 刪單章）。
@@ -573,11 +600,14 @@ private fun MangaGroupCard(
                 group.chapters.forEach { ch ->
                     ChapterRow(
                         item = ch,
+                        queuePaused = isChapterPaused(ch),
+                        canRetry = canRetryQueueItem(ch, masterEnabled, nightEnabled),
                         textStyle = MaterialTheme.typography.bodySmall,
                         startPadding = 12.dp,
                         onCancel = { onCancelChapter(ch) },
                         onPause = { onPauseChapter(ch) },
                         onResume = { onResumeChapter(ch) },
+                        onRetry = { onRetryChapter(ch) },
                     )
                 }
             }
@@ -586,70 +616,101 @@ private fun MangaGroupCard(
 }
 
 /**
- * 章列（手風琴展開列與平板右欄共用）：狀態文字 + ⏸/▶（單章暫停⇄繼續；三層 hold 的最細一層，只 hold 這一項）+ ✕。
+ * 章列（手風琴展開列與平板右欄共用）：狀態文字 + ⏸/▶（單章暫停⇄繼續；三層 hold 的最細一層，只 hold 這一項）+ ↻(失敗時) + ✕。
  * 失敗（ERROR）的章不給 ⏸——它本來就不會跑，重試才有意義。
  */
 @Composable
 private fun ChapterRow(
     item: TranslationItem,
+    queuePaused: Boolean,
+    canRetry: Boolean,
     textStyle: androidx.compose.ui.text.TextStyle,
     startPadding: androidx.compose.ui.unit.Dp,
     onCancel: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
+    onRetry: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = startPadding, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val status = chapterStatus(item, queuePaused)
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().padding(start = startPadding, end = 4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = statusLine(item),
-                style = textStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        Column(modifier = Modifier.weight(1f).widthIn(min = 96.dp)) {
+            Column(
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = "${item.chapter.name} • $status"
+                },
+            ) {
+                Text(
+                    text = item.chapter.name,
+                    style = textStyle,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = status,
+                    style = textStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (item.status == TranslationItem.Status.ERROR) {
-                TranslationFailureHint(item.failureCode)
+                TranslationFailureHint(item.failureCode, httpCode = item.failureHttpCode)
             }
         }
-        if (item.status != TranslationItem.Status.ERROR) {
+        Row {
+            if (item.status == TranslationItem.Status.ERROR) {
+                if (canRetry) {
+                    IconButton(
+                        onClick = onRetry,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = stringResource(MR.strings.translation_retry_chapter),
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            } else {
+                IconButton(
+                    onClick = if (item.paused) onResume else onPause,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Outlined.Pause,
+                        contentDescription = stringResource(
+                            if (item.paused) MR.strings.action_resume else MR.strings.action_pause,
+                        ),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             IconButton(
-                onClick = if (item.paused) onResume else onPause,
+                onClick = onCancel,
                 modifier = Modifier.size(36.dp),
             ) {
                 Icon(
-                    imageVector = if (item.paused) Icons.Filled.PlayArrow else Icons.Outlined.Pause,
-                    contentDescription = stringResource(
-                        if (item.paused) MR.strings.action_resume else MR.strings.action_pause,
-                    ),
+                    Icons.Outlined.Close,
+                    contentDescription = stringResource(MR.strings.action_cancel),
                     modifier = Modifier.size(20.dp),
                 )
             }
         }
-        IconButton(
-            onClick = onCancel,
-            modifier = Modifier.size(36.dp),
-        ) {
-            Icon(
-                Icons.Outlined.Close,
-                contentDescription = stringResource(MR.strings.action_cancel),
-                modifier = Modifier.size(20.dp),
-            )
-        }
     }
 }
 
-/** 主從雙欄的右欄：選中那組的章節清單（標題 header + 每章狀態 + ⏸/▶ + ✕）。沒選中則顯示空提示。 */
+/** 主從雙欄的右欄：選中那組的章節清單（標題 header + 每章狀態 + ⏸/▶/↻ + ✕）。沒選中則顯示空提示。 */
 @Composable
 private fun DetailPane(
     group: MangaGroup?,
+    masterEnabled: Boolean,
+    nightEnabled: Boolean,
+    isChapterPaused: (TranslationItem) -> Boolean,
     onCancelChapter: (TranslationItem) -> Unit,
     onPauseChapter: (TranslationItem) -> Unit,
     onResumeChapter: (TranslationItem) -> Unit,
+    onRetryChapter: (TranslationItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (group == null) {
@@ -661,7 +722,8 @@ private fun DetailPane(
         }
         return
     }
-    LazyColumn(modifier = modifier) {
+    val chapterListState = key(group.id) { rememberLazyListState() }
+    LazyColumn(state = chapterListState, modifier = modifier) {
         item {
             Text(
                 text = if (group.night) {
@@ -679,11 +741,14 @@ private fun DetailPane(
         items(group.chapters, key = { "${it.chapter.id}:${it.kind}" }) { ch ->
             ChapterRow(
                 item = ch,
+                queuePaused = isChapterPaused(ch),
+                canRetry = canRetryQueueItem(ch, masterEnabled, nightEnabled),
                 textStyle = MaterialTheme.typography.bodyMedium,
                 startPadding = 16.dp,
                 onCancel = { onCancelChapter(ch) },
                 onPause = { onPauseChapter(ch) },
                 onResume = { onResumeChapter(ch) },
+                onRetry = { onRetryChapter(ch) },
             )
         }
     }
@@ -754,8 +819,15 @@ internal fun EngineStatusPanel(onOpenModelSettings: () -> Unit, modifier: Modifi
     // 模型下載狀態（同一 singleton，設定頁下載也走它）：Done → 這裡的模型檢查重跑，避免更新完仍卡「更新模型」。
     val modelDownloadManager = remember { Injekt.get<ModelDownloadManager>() }
     val downloadState by modelDownloadManager.state.collectAsState()
-    // 模型是否可被引擎載入（strict）＋是否有舊檔待更新。key 在 warm/loading/downloadState → 引擎或模型狀態變就重查。
-    val modelState by produceState<Pair<Boolean, Boolean>?>(initialValue = null, warm, loading, downloadState) {
+    val filesRevision by modelDownloadManager.filesRevision.collectAsState()
+    // 模型是否可被引擎載入（strict）＋是否有舊檔待更新。key 在 warm/loading/downloadState/filesRevision → 引擎或模型狀態變就重查。
+    val modelState by produceState<Pair<Boolean, Boolean>?>(
+        null,
+        warm,
+        loading,
+        downloadState,
+        filesRevision,
+    ) {
         value = withContext(Dispatchers.IO) {
             TranslationEngineConfig.modelsResolvable(context) to TranslationEngineConfig.modelsOutdated(context)
         }
@@ -848,8 +920,6 @@ internal fun EngineStatusPanelContent(
  *  - [editable]＝可點的 [AssistChip]，點開 [DropdownMenu] 列 2 選項（快速去字 / AI 去字），
  *    選後呼叫 [onSetMethod]（傳原始字串 boxfill / auto_whole）。
  *  - 否則＝靜態文字（方法已鎖、不可改）。
- *
- * [method] 空字串（理論上不會發生：翻譯項都帶 method）→ 不畫任何東西。
  */
 @Composable
 private fun MethodChip(
@@ -857,7 +927,6 @@ private fun MethodChip(
     editable: Boolean,
     onSetMethod: (String) -> Unit,
 ) {
-    if (method.isBlank()) return
     val label = methodLabel(method)
     if (!editable) {
         Text(
@@ -880,7 +949,7 @@ private fun MethodChip(
                     text = { Text(methodLabel(raw)) },
                     onClick = {
                         expanded = false
-                        if (raw != method) onSetMethod(raw)
+                        onSetMethod(raw)
                     },
                 )
             }
@@ -902,6 +971,7 @@ private fun NightKindLabel() {
 /** 去字方法原始字串 → 友善標籤（對齊 MangaScreen/ReaderPageActionsDialog 的 2 門別命名）。 */
 @Composable
 private fun methodLabel(raw: String): String = when (raw) {
+    PageTranslator.ORIGINAL_METHOD -> stringResource(MR.strings.rerender_original)
     "boxfill" -> stringResource(MR.strings.rerender_boxfill)
     "auto_tile" -> stringResource(MR.strings.rerender_auto_tile) // 退役：只給舊存值顯示用，非可選項
     else -> stringResource(MR.strings.rerender_auto_whole) // auto_whole（預設）；舊存的 lama_* 等也落這
@@ -911,12 +981,9 @@ private fun methodLabel(raw: String): String = when (raw) {
 private val METHOD_IDS = listOf("boxfill", "auto_whole")
 
 @Composable
-private fun statusLine(item: TranslationItem): String {
-    val chapter = item.chapter.name
+private fun chapterStatus(item: TranslationItem, queuePaused: Boolean): String {
     val status = when {
-        // 單章暫停：QUEUE 但被 hold 住（TRANSLATING 被停下回 QUEUE 後也走這）
-        item.paused && item.status != TranslationItem.Status.ERROR ->
-            stringResource(MR.strings.queue_manga_paused)
+        queuePaused -> stringResource(MR.strings.queue_manga_paused)
         item.status == TranslationItem.Status.QUEUE -> stringResource(MR.strings.translation_status_queued)
         item.status == TranslationItem.Status.TRANSLATING -> {
             // 夜讀項不是在翻譯：進行中的文案用「產生中」
@@ -929,20 +996,21 @@ private fun statusLine(item: TranslationItem): String {
             )
             if (item.total > 0) "$running ${item.done}/${item.total}" else running
         }
+        item.status == TranslationItem.Status.ERROR &&
+            item.failureCode == TranslationFailureCode.OCR_PENDING ->
+            stringResource(MR.strings.translation_status_ocr_pending)
         else -> stringResource(MR.strings.translation_status_error)
     }
     // 夜讀項在章列多帶一個「夜讀」標籤：同章可能同時有翻譯項與夜讀項，沒標籤分不出哪列是哪個。
     return if (item.kind == TranslationItem.Kind.NIGHT) {
-        "$chapter • ${stringResource(MR.strings.queue_kind_nightread)} • $status"
+        "${stringResource(MR.strings.queue_kind_nightread)} • $status"
     } else {
-        "$chapter • $status"
+        status
     }
 }
 
 private class TranslationQueueViewModel(
     private val translationManager: TranslationManager = Injekt.get(),
-    private val engineService: TranslationEngineService = Injekt.get(),
-    private val translationPreferences: TranslationPreferences = Injekt.get(),
 ) : ViewModel() {
 
     companion object {
@@ -958,39 +1026,6 @@ private class TranslationQueueViewModel(
     val isNightPaused: StateFlow<Boolean> = translationManager.isNightPaused
     val pausedMangas: StateFlow<Set<QueuePoolKey>> = translationManager.pausedMangas
 
-    /**
-     * Yakuyomi：「翻譯」分頁再點一次的三態循環（總開關 × 引擎是否載入），一直切換循環：
-     *  A 總開關開 + 引擎已載入 → （有任務先暫停）卸載引擎（釋放 ~100MB）。
-     *  B 總開關開 + 引擎未載入 → 關總開關。
-     *  C 總開關關 → 開總開關 + 載入引擎。
-     * 回傳要 toast 的提示字串。
-     */
-    fun cycleEngineState(): dev.icerock.moko.resources.StringResource {
-        val master = translationPreferences.translationMasterEnabled.get()
-        val warm = engineService.warm.value
-        return when {
-            master && warm -> {
-                // 只暫停翻譯 pool（引擎是翻譯那條在用；夜讀 pool 不用 warm 引擎、不必陪停）
-                val hadTasks = translationManager.queueState.value.any { it.kind != TranslationItem.Kind.NIGHT }
-                if (hadTasks) translationManager.pause(night = false)
-                engineService.shutdownAsync()
-                if (hadTasks) MR.strings.translation_retap_paused_unloaded else MR.strings.translation_retap_unloaded
-            }
-            master -> {
-                translationPreferences.translationMasterEnabled.set(false)
-                // 同 MoreTab／設定頁：切換副作用走 manager（中止當前章、沒活就停前景服務、釋放引擎）
-                translationManager.onMasterEnabledChanged(false)
-                MR.strings.translation_retap_master_off
-            }
-            else -> {
-                translationPreferences.translationMasterEnabled.set(true)
-                translationManager.onMasterEnabledChanged(true) // 有排隊的翻譯項且未暫停 → 續跑 + 前景服務
-                engineService.warmUpAsync()
-                MR.strings.translation_retap_master_on
-            }
-        }
-    }
-
     fun clearQueue() = translationManager.clearQueue()
     fun pause(night: Boolean) = translationManager.pause(night)
     fun resume(night: Boolean) = translationManager.resume(night)
@@ -999,6 +1034,7 @@ private class TranslationQueueViewModel(
     fun cancelChapter(item: TranslationItem) = translationManager.cancel(listOf(item.chapter.id), item.kind)
     fun pauseChapter(item: TranslationItem) = translationManager.pauseChapter(item.chapter.id, item.kind)
     fun resumeChapter(item: TranslationItem) = translationManager.resumeChapter(item.chapter.id, item.kind)
+    fun retryChapter(item: TranslationItem) = translationManager.retryChapter(item.chapter.id, item.kind)
 
     // 以「本 × pool」組為單位的操作。
     fun startMangaNow(key: QueuePoolKey) = translationManager.startMangaNow(key.mangaId, key.night)

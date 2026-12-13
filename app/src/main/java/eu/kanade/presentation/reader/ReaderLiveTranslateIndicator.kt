@@ -15,13 +15,14 @@ import tachiyomi.presentation.core.i18n.stringResource
 /**
  * Reader 內的「當前章正在翻譯」小指示器（非侵入式角落藥丸）。
  *
- * - [loading]＝true → 顯示「引擎載入中…」（優先；引擎在背景載 ~100MB ONNX，讓使用者知道延遲是掛載模型而非卡死）。
+ * - [loading] shows engine initialization while the selected page has no partial result.
  * - [translating]＝true → 顯示「翻譯中 X/Y」（[done]/[total]）；false → 顯示「翻譯排隊中」。
+ * - [partial] shows the selected page's incomplete OCR result, ahead of background chapter progress.
  * - 半透明圓角底、`labelSmall` 小字、緊湊內距；放在角落不擋頁面、也不攔觸控
  *   （[Surface] 不帶 onClick、無 clickable modifier ⇒ 點擊穿透到底下的 viewer，照常切換選單）。
  * - 與切換式 chrome（app bars / 頁碼）獨立：這是常駐狀態，選單收起時也照顯示。
  *
- * 由呼叫端（[eu.kanade.tachiyomi.ui.reader.ReaderActivity]）在進度為 null 時整個不組合（不顯示）。
+ * The caller hides the indicator when neither active progress nor a partial selected-page result exists.
  */
 @Composable
 fun ReaderLiveTranslateIndicator(
@@ -29,10 +30,18 @@ fun ReaderLiveTranslateIndicator(
     done: Int,
     total: Int,
     loading: Boolean = false,
+    partial: Boolean = false,
     modifier: Modifier = Modifier,
+    paused: Boolean = false,
+    manualPage: Boolean = false,
+    reRendering: Boolean = false,
 ) {
     val text = when {
-        // 引擎正在載入（~100MB ONNX）→ 優先顯示，讓使用者知道延遲是在掛載模型（非卡死）。
+        manualPage -> stringResource(MR.strings.reader_translating_page)
+        reRendering -> stringResource(MR.strings.reader_rerendering)
+        partial -> stringResource(MR.strings.translation_status_ocr_pending)
+        paused -> stringResource(MR.strings.reader_translation_paused)
+        // Active work still distinguishes initialization from queued or translating progress.
         loading -> stringResource(MR.strings.reader_engine_loading)
         // 翻譯中且已知頁數 → 帶進度；total 還沒回報（剛開始）時退化成不帶數字、避免顯示「0/0」。
         translating && total > 0 -> stringResource(MR.strings.reader_translating_progress, done, total)

@@ -3,6 +3,7 @@ package eu.kanade.presentation.webview
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.os.Message
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
@@ -50,21 +51,34 @@ import eu.kanade.presentation.components.AppBarActions
 import eu.kanade.presentation.components.WarningBanner
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.R
-import eu.kanade.tachiyomi.util.system.getHtml
+import eu.kanade.tachiyomi.network.WebOrigin
+import eu.kanade.tachiyomi.network.WebViewNavigationDecision
+import eu.kanade.tachiyomi.network.WebViewRequestPolicy
+import eu.kanade.tachiyomi.util.system.hasCloudflareChallenge
 import eu.kanade.tachiyomi.util.system.setDefaultSettings
 import eu.kanade.tachiyomi.util.system.setUserAgent
 import kotlinx.coroutines.launch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.i18n.stringResource
+import java.util.Collections
+import java.util.IdentityHashMap
 
-class WebViewWindow(webContent: WebContent, val navigator: WebViewNavigator) {
+class WebViewWindow(
+    webContent: WebContent,
+    val navigator: WebViewNavigator,
+    val isPopup: Boolean = false,
+) {
     var state by mutableStateOf(WebViewState(webContent))
     var popupMessage: Message? = null
         private set
     var webView: WebView? = null
 
-    constructor(popupMessage: Message, navigator: WebViewNavigator) : this(WebContent.NavigatorOnly, navigator) {
+    constructor(popupMessage: Message, navigator: WebViewNavigator) : this(
+        webContent = WebContent.NavigatorOnly,
+        navigator = navigator,
+        isPopup = true,
+    ) {
         this.popupMessage = popupMessage
     }
 }
@@ -79,14 +93,35 @@ fun WebViewScreenContent(
     onOpenInBrowser: (String) -> Unit,
     onClearCookies: (String) -> Unit,
     headers: Map<String, String> = emptyMap(),
+    trustedOrigin: WebOrigin? = null,
+    userAgent: String? = null,
     onUrlChange: (String) -> Unit = {},
 ) {
     val coroutineScope = rememberCoroutineScope()
+    val safeSameOriginHeaders = remember(headers) {
+        WebViewRequestPolicy.filterAdditionalHeaders(headers)
+    }
+    val effectiveUserAgent = remember(userAgent, headers) {
+        userAgent ?: WebViewRequestPolicy.extractUserAgent(headers)
+    }
 
     val windowStack = remember {
+        val safeInitialUrl = WebViewRequestPolicy.initialUrlToLoad(url)
+        val initialContent = if (safeInitialUrl != null) {
+            WebContent.Url(
+                url = safeInitialUrl,
+                additionalHttpHeaders = WebViewRequestPolicy.headersForInitialLoad(
+                    initialUrl = safeInitialUrl,
+                    trustedOrigin = trustedOrigin,
+                    sameOriginHeaders = safeSameOriginHeaders,
+                ),
+            )
+        } else {
+            WebContent.NavigatorOnly
+        }
         mutableStateStackOf(
             WebViewWindow(
-                WebContent.Url(url = url, additionalHttpHeaders = headers),
+                initialContent,
                 WebViewNavigator(coroutineScope),
             ),
         )
@@ -101,6 +136,15 @@ fun WebViewScreenContent(
     var currentUrl by remember { mutableStateOf(url) }
     var showCloudflareHelp by remember { mutableStateOf(false) }
     var isActive by remember { mutableStateOf(true) }
+    val destroyedWebViews = remember { Collections.newSetFromMap(IdentityHashMap<WebView, Boolean>()) }
+
+    fun destroyWebViewOnce(webView: WebView) {
+        if (destroyedWebViews.add(webView)) {
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.stopLoading()
+            webView.destroy()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -108,59 +152,72 @@ fun WebViewScreenContent(
             // Yakuyomi：離開 WebView 時把 session cookie 寫盤（全 repo 唯一漏掉 flush → 行程被殺前
             // 未持久化的登入 cookie 遺失＝「每次都要重登入」的根因）。只讓 cookie 更可靠保存、不改行為。
             CookieManager.getInstance().flush()
+            windowStack.items.forEach { window ->
+                window.webView?.let(::destroyWebViewOnce)
+                window.webView = null
+            }
         }
     }
 
-    val webClient = remember {
-        object : AccompanistWebViewClient() {
-            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                url?.let {
-                    currentUrl = it
-                    onUrlChange(it)
-                }
-            }
-
-            override fun onPageFinished(view: WebView, url: String?) {
-                super.onPageFinished(view, url)
-                scope.launch {
-                    val html = view.getHtml()
-                    showCloudflareHelp = "window._cf_chl_opt" in html || "Ray ID is" in html
-                }
-            }
-
-            override fun doUpdateVisitedHistory(
-                view: WebView,
-                url: String?,
-                isReload: Boolean,
-            ) {
-                super.doUpdateVisitedHistory(view, url, isReload)
-                url?.let {
-                    currentUrl = it
-                    onUrlChange(it)
-                }
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView?,
-                request: WebResourceRequest?,
-            ): Boolean {
-                val url = request?.url?.toString() ?: return false
-
-                // Ignore intents urls
-                if (url.startsWith("intent://")) return true
-
-                // Only open valid web urls
-                if (url.startsWith("http") || url.startsWith("https")) {
-                    if (url != view?.url) {
-                        view?.loadUrl(url, headers)
-                        return true
-                    }
-                }
-
-                return false
+    fun createWebClient(isPopup: Boolean): AccompanistWebViewClient = object : AccompanistWebViewClient() {
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            url?.let {
+                currentUrl = it
+                onUrlChange(it)
             }
         }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            super.onPageFinished(view, url)
+            scope.launch {
+                showCloudflareHelp = view.hasCloudflareChallenge()
+            }
+        }
+
+        override fun doUpdateVisitedHistory(
+            view: WebView,
+            url: String?,
+            isReload: Boolean,
+        ) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            url?.let {
+                currentUrl = it
+                onUrlChange(it)
+            }
+        }
+
+        override fun shouldOverrideUrlLoading(
+            view: WebView?,
+            request: WebResourceRequest?,
+        ): Boolean {
+            return when (
+                val decision = WebViewRequestPolicy.decideNavigation(
+                    rawUrl = request?.url?.toString(),
+                    currentUrl = view?.url,
+                    method = request?.method,
+                    isForMainFrame = request?.isForMainFrame == true,
+                    isRedirect = request?.isRedirect == true,
+                    isPopup = isPopup,
+                    trustedOrigin = trustedOrigin,
+                    sameOriginHeaders = safeSameOriginHeaders,
+                )
+            ) {
+                WebViewNavigationDecision.AllowDefault -> false
+                WebViewNavigationDecision.Block -> true
+                is WebViewNavigationDecision.LoadUrl -> {
+                    view?.loadUrl(decision.url, decision.headers)
+                    true
+                }
+            }
+        }
+    }
+
+    val rootWebClient = remember(trustedOrigin, safeSameOriginHeaders) {
+        createWebClient(isPopup = false)
+    }
+    val popupWebClient = remember(trustedOrigin) {
+        createWebClient(isPopup = true)
     }
 
     val webChromeClient = remember {
@@ -340,6 +397,8 @@ fun WebViewScreenContent(
                 navigator = navigator,
                 onCreated = { webView ->
                     webView.setDefaultSettings()
+                    webView.settings.allowFileAccess = false
+                    webView.settings.allowContentAccess = false
 
                     // Debug mode (chrome://inspect/#devices)
                     if (BuildConfig.DEBUG &&
@@ -348,14 +407,19 @@ fun WebViewScreenContent(
                         WebView.setWebContentsDebuggingEnabled(true)
                     }
 
-                    webView.setUserAgent(headers["user-agent"] ?: defaultUserAgentProvider())
+                    val targetUserAgent = if (currentWindow.isPopup) {
+                        defaultUserAgentProvider()
+                    } else {
+                        effectiveUserAgent ?: defaultUserAgentProvider()
+                    }
+                    webView.setUserAgent(targetUserAgent)
                 },
                 onDispose = { webView ->
                     val window = windowStack.items.find { it.webView == webView }
-                    if (window == null) {
-                        // If we couldn't find any window on the stack that owns this WebView, it means that we can
-                        // safely dispose of it because the window containing it has been closed.
-                        webView.destroy()
+                    if (window == null || !isActive) {
+                        // If no window on the stack owns this WebView or the screen is leaving, destroy it cleanly.
+                        destroyWebViewOnce(webView)
+                        window?.webView = null
                     } else {
                         // The composable is being disposed but the WebView object is not.
                         // When the WebView element is recomposed, we will want the WebView to resume from its state
@@ -363,7 +427,7 @@ fun WebViewScreenContent(
                         window.state.content = WebContent.NavigatorOnly
                     }
                 },
-                client = webClient,
+                client = if (currentWindow.isPopup) popupWebClient else rootWebClient,
                 chromeClient = webChromeClient,
                 factory = { context ->
                     currentWindow.webView

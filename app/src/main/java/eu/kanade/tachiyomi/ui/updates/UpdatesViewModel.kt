@@ -15,6 +15,7 @@ import eu.kanade.presentation.updates.UpdatesUiModel
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.model.Download
+import eu.kanade.tachiyomi.data.download.model.DownloadFailure
 import eu.kanade.tachiyomi.data.library.LibraryUpdateJob
 import eu.kanade.tachiyomi.util.lang.toLocalDate
 import kotlinx.coroutines.channels.Channel
@@ -124,7 +125,7 @@ class UpdatesViewModel(
         viewModelScope.launchIO {
             merge(downloadManager.statusFlow(), downloadManager.progressFlow())
                 .catch { logcat(LogPriority.ERROR, it) }
-                .collect(this@UpdatesViewModel::updateDownloadState)
+                .collect { updateDownloadState(it) }
         }
 
         getUpdatesItemPreferenceFlow()
@@ -182,6 +183,9 @@ class UpdatesViewModel(
                     update = update,
                     downloadStateProvider = { downloadState },
                     downloadProgressProvider = { activeDownload?.progress ?: 0 },
+                    downloadFailureProvider = {
+                        activeDownload?.takeIf { downloadState == Download.State.ERROR }?.failure
+                    },
                     selected = update.chapterId in selectedChapterIds,
                 )
             }
@@ -201,15 +205,31 @@ class UpdatesViewModel(
      * @param download download object containing progress.
      */
     private fun updateDownloadState(download: Download) {
+        updateDownloadState(
+            chapterId = download.chapter.id,
+            status = download.status,
+            progress = download.progress,
+            failure = download.failure,
+        )
+    }
+
+    private fun updateDownloadState(
+        chapterId: Long,
+        status: Download.State,
+        progress: Int,
+        failure: DownloadFailure? = null,
+    ) {
         mutableState.update { state ->
             val newItems = state.items.toMutableList().also { list ->
-                val modifiedIndex = list.indexOfFirst { it.update.chapterId == download.chapter.id }
+                val modifiedIndex = list.indexOfFirst { it.update.chapterId == chapterId }
                 if (modifiedIndex < 0) return@also
 
                 val item = list[modifiedIndex]
+                val effectiveFailure = failure.takeIf { status == Download.State.ERROR }
                 list[modifiedIndex] = item.copy(
-                    downloadStateProvider = { download.status },
-                    downloadProgressProvider = { download.progress },
+                    downloadStateProvider = { status },
+                    downloadProgressProvider = { progress },
+                    downloadFailureProvider = { effectiveFailure },
                 )
             }
             state.copy(items = newItems)
@@ -221,9 +241,14 @@ class UpdatesViewModel(
         viewModelScope.launch {
             when (action) {
                 ChapterDownloadAction.START -> {
-                    downloadChapters(items)
-                    if (items.any { it.downloadStateProvider() == Download.State.ERROR }) {
-                        downloadManager.startDownloads()
+                    val errorIds = items.filter { it.downloadStateProvider() == Download.State.ERROR }
+                        .map { it.update.chapterId }
+                    val toEnqueue = items.filterNot { it.downloadStateProvider() == Download.State.ERROR }
+                    if (toEnqueue.isNotEmpty()) {
+                        downloadChapters(toEnqueue)
+                    }
+                    if (errorIds.isNotEmpty()) {
+                        downloadManager.retryFailedChapters(errorIds)
                     }
                 }
                 ChapterDownloadAction.START_NOW -> {
@@ -249,7 +274,11 @@ class UpdatesViewModel(
     private fun cancelDownload(chapterId: Long) {
         val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId) ?: return
         downloadManager.cancelQueuedDownloads(listOf(activeDownload))
-        updateDownloadState(activeDownload.apply { status = Download.State.NOT_DOWNLOADED })
+        updateDownloadState(
+            chapterId = chapterId,
+            status = Download.State.NOT_DOWNLOADED,
+            progress = 0,
+        )
     }
 
     /**
@@ -509,4 +538,5 @@ data class UpdatesItem(
     val downloadStateProvider: () -> Download.State,
     val downloadProgressProvider: () -> Int,
     val selected: Boolean = false,
+    val downloadFailureProvider: () -> DownloadFailure? = { null },
 )

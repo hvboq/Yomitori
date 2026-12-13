@@ -1,8 +1,12 @@
 package eu.kanade.tachiyomi.data.nightread
 
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
+import kotlinx.coroutines.CancellationException
 import li.joye.yakuyomi.nightread.NightRead
 import li.joye.yakuyomi.nightread.NightTier
+import tachiyomi.core.common.util.system.ImageUtil
+import java.io.IOException
 
 /** 閱讀器裡一章的夜讀狀態（見 [NightPages.availability]）。 */
 enum class NightAvailability {
@@ -68,6 +72,8 @@ object NightPages {
     /** 規則版本記號：第 1 組＝頁檔名、第 2 組＝版本（1–6 位數字）。 */
     private val RULES_STAMP = Regex("""^(.+)\.night\.rules(\d{1,6})$""")
 
+    private val HEX64 = Regex("[a-f0-9]{64}")
+
     /**
      * 產生端開跑前試寫的探測檔（`.yakuyomi/` 內）：試建這個空檔、確認檔名沒被儲存位置改掉、再刪掉，確定這裡寫得出版本記號
      * 才開始做。寫不出記號時每頁都會一直是舊版，使用者每按一次更新就整章重做一次，所以寧可整章報錯。它不是記號（沒有版本號）、
@@ -76,14 +82,11 @@ object NightPages {
     const val STAMP_PROBE = "night.rules.probe"
 
     /** 兩檔格式：`012.jpg` + 標準 → `012.jpg.night.std.webp`；更多 → `012.jpg.night.more.webp`。 */
-    fun levelName(pageFileName: String, level: NightLevel): String {
-        val stem = if (pageFileName.toByteArray(Charsets.UTF_8).size <= 220) {
-            pageFileName
-        } else {
-            "night-${NightSourceRevision.pageKey(pageFileName)}"
-        }
-        return "$stem.night.${level.fileKey}.webp"
-    }
+    fun levelName(pageFileName: String, level: NightLevel): String =
+        "${imageStem(pageFileName)}.night.${level.fileKey}.webp"
+
+    private fun imageStem(page: String): String =
+        if (page.toByteArray(Charsets.UTF_8).size <= 220) page else "night-${NightSourceRevision.pageKey(page)}"
 
     /** Historical three-tier name for migration/cleanup, not current read authority. */
     fun tierName(pageFileName: String, tier: NightTier): String = "$pageFileName.night.${tier.key}.webp"
@@ -193,7 +196,7 @@ object NightPages {
     fun pageRulesVersion(
         names: Set<String>,
         pageFileName: String,
-        stamps: Map<String, Int> = rulesStamps(names),
+        stamps: Map<String, Int> = emptyMap(),
     ): Int? = when {
         levelName(pageFileName, NightLevel.STANDARD) in names ->
             if (NightPolicy.recipe(names, pageFileName, NightLevel.STANDARD) != null) RULES_VERSION else 0
@@ -208,7 +211,7 @@ object NightPages {
     fun isPageOutdated(
         names: Set<String>,
         pageFileName: String,
-        stamps: Map<String, Int> = rulesStamps(names),
+        stamps: Map<String, Int> = emptyMap(),
         current: Int = RULES_VERSION,
     ): Boolean = pageRulesVersion(names, pageFileName, stamps)?.let { it < current } ?: false
 
@@ -234,16 +237,20 @@ object NightPages {
      * 暫存不在這裡（另外清）。
      */
     fun filesOfMissingPages(names: Iterable<String>, pages: Set<String>): Set<String> {
+        val pageKeys by lazy { pages.mapTo(HashSet()) { NightSourceRevision.pageKey(it) } }
         val out = LinkedHashSet<String>()
         for (n in names) {
+            val proof = NightPolicy.parse(n)
+            if (proof != null) {
+                if (proof.pageKey !in pageKeys) out += n
+                continue
+            }
             val page = pageOf(n) ?: parseRulesStamp(n)?.first ?: continue
             val hashedPage = page.removePrefix("night-").takeIf {
                 page.startsWith("night-") &&
-                    it.matches(Regex("[a-f0-9]{64}"))
+                    it.matches(HEX64)
             }
-            if (page !in pages &&
-                (hashedPage == null || pages.none { NightSourceRevision.pageKey(it) == hashedPage })
-            ) {
+            if (page !in pages && (hashedPage == null || hashedPage !in pageKeys)) {
                 out += n
             }
         }
@@ -256,23 +263,48 @@ object NightPages {
      *  - 永遠不會被顯示的最終檔（[leftovers]）；
      *  - 已經不在這章的頁留下的夜讀檔與記號（[filesOfMissingPages]）。[pageNames]＝章節夾頂層的檔名；null＝這次列目錄不可信
      *    （例如列出來是空的），這一項就不清——否則一次列目錄失敗會把整章的夜讀版刪光；
-     *  - 上面刪完後的可清記號（[staleStamps]）。
+     *  - 上面刪完後的可清記號（[staleStamps]）；
+     *  - 孤兒／過期／不相容策略的不可變證明檔（[NightPolicy]）。
      * 刪不掉的也當作已刪（reader 本來就不認、下次開跑再清），所以這一輪看得到的＝[names] 的夜讀最終檔與記號扣掉這些
      * （[needsRender] 拿那一份判斷）。
      */
     fun cleanupPlan(names: Iterable<String>, pageNames: Set<String>?): Set<String> {
         val out = LinkedHashSet<String>()
         val kept = HashSet<String>()
+        val proofs = ArrayList<Pair<String, NightPolicy.Stamp>>()
         for (n in names) {
             when {
                 isNightTmp(n) -> out += n
                 isFinalNightFile(n) || isRulesStamp(n) -> kept += n
+                else -> NightPolicy.parse(n)?.let { proofs += n to it }
             }
         }
         val dead = leftovers(kept) + (pageNames?.let { filesOfMissingPages(kept, it) } ?: emptySet())
         out += dead
         kept -= dead
         out += staleStamps(kept)
+        if (proofs.isNotEmpty()) {
+            val validPageKeys = pageNames?.mapTo(HashSet()) { NightSourceRevision.pageKey(it) }
+            val stdPageKeys = HashSet<String>()
+            for (n in kept) {
+                val page = pageOf(n) ?: continue
+                if (n != "$page.night.std.webp") continue
+                val hashed = page.removePrefix("night-").takeIf {
+                    page.startsWith("night-") && it.matches(HEX64)
+                }
+                if (hashed != null) stdPageKeys += hashed
+                stdPageKeys += NightSourceRevision.pageKey(page)
+            }
+            for ((name, stamp) in proofs) {
+                val missingPage = validPageKeys != null && stamp.pageKey !in validPageKeys
+                val missingStd = stamp.pageKey !in stdPageKeys
+                val outdatedPolicy = stamp.version != RULES_VERSION ||
+                    stamp.policy != li.joye.yakuyomi.engine.NightReadRenderer.INPUT_RGB_POLICY_ID
+                if (missingPage || missingStd || outdatedPolicy) {
+                    out += name
+                }
+            }
+        }
         return out
     }
 
@@ -284,13 +316,18 @@ object NightPages {
     fun needsRender(
         names: Set<String>,
         pageFileName: String,
-        stamps: Map<String, Int> = rulesStamps(names),
+        stamps: Map<String, Int> = emptyMap(),
         current: Int = RULES_VERSION,
         markerOk: (marker: String) -> Boolean,
     ): Boolean {
-        val marker = markerName(names, pageFileName) ?: return true
-        return !markerOk(marker) || isPageOutdated(names, pageFileName, stamps, current)
+        return needsRender(NightPolicy.recipe(names, pageFileName, NightLevel.STANDARD), current, markerOk)
     }
+
+    internal fun needsRender(
+        standard: NightPolicy.Recipe?,
+        current: Int = RULES_VERSION,
+        markerOk: (String) -> Boolean,
+    ): Boolean = standard == null || !markerOk(standard.imageName) || RULES_VERSION < current
 
     /** 一章的夜讀狀態（只看檔名；不支援的章由呼叫端另判）。 */
     enum class ChapterState {
@@ -308,54 +345,78 @@ object NightPages {
      * 一章的夜讀摘要：[state] 同 [chapterState]；[outdated]＝至少一頁有夜讀版而且是舊規則產生的（[isPageOutdated]）——
      * 章節列的「可更新」、設定頁「重新產生舊版夜讀頁」的計數都看它。只有舊版單檔、只有三檔格式的章一定是 true。
      */
-    data class ChapterSummary(val state: ChapterState, val outdated: Boolean)
+    data class ChapterSummary(val state: ChapterState, val outdated: Boolean) {
+        val availability: NightAvailability
+            get() = when (state) {
+                ChapterState.READY -> NightAvailability.READY
+                ChapterState.LEGACY -> NightAvailability.LEGACY
+                ChapterState.NONE -> NightAvailability.NONE
+            }
+    }
+
+    /** Ignore saved Night images whose source no longer appears among this chapter's readable pages. */
+    fun summarizeChapter(
+        chapterDir: UniFile,
+        names: Set<String>,
+        registeredSources: Collection<UniFile>? = null,
+    ): ChapterSummary {
+        val stems = names.mapNotNullTo(HashSet(), ::pageOf)
+        val empty = ChapterSummary(ChapterState.NONE, false)
+        if (stems.isEmpty()) return empty
+        val files = registeredSources ?: chapterDir.listFiles()?.asList() ?: return empty
+        val contained = try {
+            LocalChapterStorage.directChildFileChecker(chapterDir, allowDotFile = false)
+        } catch (_: IOException) {
+            return empty
+        }
+        val pages = files.mapNotNull { file ->
+            val name = file.name ?: return@mapNotNull null
+            name.takeIf {
+                (it in stems || imageStem(it) in stems) && contained(file, it) &&
+                    ImageUtil.isImage(it) { file.openInputStream() }
+            }
+        }
+        return summarize(names, sourcePages = pages)
+    }
 
     /**
      * Metadata-only summary including immutable policy proof names. Complete current recipes are
      * READY; unproved std and historical images are LEGACY/outdated. Orphan/temp/stamp-only sets
      * do not count as available images. Stream-time payload/revision checks remain mandatory.
      */
-    fun summarize(names: Iterable<String>, current: Int = RULES_VERSION): ChapterSummary {
+    fun summarize(
+        names: Iterable<String>,
+        current: Int = RULES_VERSION,
+        sourcePages: Iterable<String>? = null,
+    ): ChapterSummary {
         val set = names as? Set<String> ?: names.toHashSet()
-        val stamps = rulesStamps(set)
+        val recipes = NightPolicy.Recipes(set)
         var ready = false
         var legacy = false
         var outdated = false
-        // A maximum-length source uses a hashed image stem; the original filename is intentionally
-        // absent from auxiliary names. Its complete proof pair still contributes to chapter UI.
-        val policyByKey = set.mapNotNull(NightPolicy::parse).groupBy { it.pageKey }
-        val hashedStems = set.mapNotNull(::pageOf).filterTo(hashSetOf()) {
-            it.startsWith("night-") && it.removePrefix("night-").matches(Regex("[a-f0-9]{64}"))
-        }
-        for (stem in hashedStems) {
-            if ("$stem.night.std.webp" !in set) continue
-            val pair = policyByKey[stem.removePrefix("night-")].orEmpty()
-            val standard = pair.singleOrNull { it.level == NightLevel.STANDARD }
-            val more = pair.singleOrNull { it.level == NightLevel.MORE }
-            val valid = pair.size == 2 && standard != null && more != null && pair.all {
-                it.generation == standard.generation && it.version == RULES_VERSION &&
-                    it.policy == li.joye.yakuyomi.engine.NightReadRenderer.INPUT_RGB_POLICY_ID
-            } && (more.same != ("$stem.night.more.webp" in set))
-            if (valid) {
+        for (stem in sourcePages ?: set.mapNotNullTo(HashSet(), ::pageOf)) {
+            val standard = levelName(stem, NightLevel.STANDARD)
+            val hasStandard = standard in set
+            if (!hasStandard && tierName(stem, NightTier.L1) !in set && legacyName(stem) !in set) continue
+            val hashedKey = stem.removePrefix("night-").takeIf {
+                sourcePages == null && stem.startsWith("night-") &&
+                    HEX64.matches(it)
+            }
+            // A hashed image stem omits its long source name. A literal page may also have this spelling.
+            val proven = hasStandard && (
+                (
+                    hashedKey != null &&
+                        recipes.resolve(hashedKey, standard, "$stem.night.more.webp", NightLevel.STANDARD) != null
+                    ) ||
+                    recipes.forPage(stem, NightLevel.STANDARD) != null
+                )
+            if (proven) {
                 ready = true
                 if (RULES_VERSION < current) outdated = true
             } else {
                 legacy = true
-                outdated = true
+                if (hashedKey != null || 0 < current) outdated = true
             }
-        }
-        for (n in set) {
-            val page = pageOf(n) ?: continue
-            if (page in hashedStems) continue
-            when (n) {
-                levelName(page, NightLevel.STANDARD) -> {
-                    if (NightPolicy.recipe(set, page, NightLevel.STANDARD) != null) ready = true else legacy = true
-                }
-                tierName(page, NightTier.L1) -> legacy = true
-                legacyName(page) -> legacy = true
-                else -> continue // more／l2／l3：跟著標記走，不單獨算
-            }
-            if (!outdated && isPageOutdated(set, page, stamps, current)) outdated = true
         }
         val state = when {
             ready -> ChapterState.READY
@@ -372,14 +433,8 @@ object NightPages {
      * 閱讀器裡「這一章」的夜讀狀態（懸浮鈕的檔位可不可用、點了做什麼）。[supported]＝鬆散資料夾章（已下載或本機資料夾）；
      * 壓縮檔章、線上章 → [NightAvailability.UNSUPPORTED]。優先序：UNSUPPORTED > READY > LEGACY > NONE。
      */
-    fun availability(supported: Boolean, names: Iterable<String>): NightAvailability = when {
-        !supported -> NightAvailability.UNSUPPORTED
-        else -> when (chapterState(names)) {
-            ChapterState.READY -> NightAvailability.READY
-            ChapterState.LEGACY -> NightAvailability.LEGACY
-            ChapterState.NONE -> NightAvailability.NONE
-        }
-    }
+    fun availability(supported: Boolean, names: Iterable<String>): NightAvailability =
+        if (supported) summarize(names).availability else NightAvailability.UNSUPPORTED
 
     /** 這頁（[pageFileName]）在 [names] 裡有沒有任何夜讀最終檔（含孤兒、舊版單檔）。 */
     fun hasAnyArtifact(names: Set<String>, pageFileName: String): Boolean =
@@ -411,6 +466,7 @@ object NightPages {
         private class Prepared(val value: PageFiles?)
         private class Snapshot(val dir: UniFile, val files: Map<String, UniFile>) {
             val pages = HashMap<String, Prepared>()
+            val captureNames = files.keys.filterTo(HashSet()) { it.startsWith("capture-") }
 
             // Group policy URIs once. Per decode never walks a chapter-sized name collection.
             val proofs = files.entries.mapNotNull { (name, file) ->
@@ -424,7 +480,9 @@ object NightPages {
 
         /** Discard the snapshot; decode remains negative until explicit prepared refresh. */
         fun invalidate() {
-            snapshot = null
+            synchronized(refreshLock) {
+                snapshot = null
+            }
         }
 
         /** Metadata inventory API, with initial scan if needed; never called from decode. */
@@ -467,15 +525,24 @@ object NightPages {
 
         private fun prepare(current: Snapshot, source: UniFile, page: String): PageFiles? {
             current.pages[page]?.let { return it.value }
-            val value = runCatching {
+            val value = try {
                 val selected = LinkedHashMap<String, UniFile>()
                 current.proofs[NightSourceRevision.pageKey(page)].orEmpty().also {
                     if (it.size > 16) throw java.io.IOException("Ambiguous Night proof inventory")
                 }.forEach { (_, name, file) -> selected[name] = file }
                 NightPages.currentNames(page).forEach { name -> current.files[name]?.let { selected[name] = it } }
-                if (NightPolicy.recipe(selected.keys, page, NightLevel.STANDARD) == null) return@runCatching null
-                PageFiles(selected, NightPolicy.entry(source, page, current.files))
-            }.getOrNull()
+                if (NightPolicy.recipe(selected.keys, page, NightLevel.STANDARD) == null) {
+                    null
+                } else {
+                    PageFiles(selected, NightPolicy.entry(source, page, current.files, current.captureNames))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Error) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             current.pages[page] = Prepared(value)
             return value
         }

@@ -19,7 +19,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -27,11 +29,14 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.ConnectionPool
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
+import java.io.IOException
 import java.time.LocalDateTime
 import java.time.ZoneOffset
+import java.util.Locale
 
 class HitomiSource(private val networkHelper: NetworkHelper) : HttpSource(), ConfigurableSource {
     override val name = "Hitomi"
@@ -41,10 +46,13 @@ class HitomiSource(private val networkHelper: NetworkHelper) : HttpSource(), Con
 
     // Deliberately independent of external extension identities and display-name changes.
     override val id = ID
+    private val imageInterceptor = HitomiImageInterceptor()
     private val directClient by lazy {
         networkHelper.client.newBuilder()
+            .followSslRedirects(false)
             .dns(HitomiDohDns.forSource(networkHelper.client.dns))
-            .addInterceptor(HitomiImageInterceptor())
+            .addInterceptor(imageInterceptor)
+            .addNetworkInterceptor(scopeGuardInterceptor)
             .build()
     }
     private val bypassClient by lazy {
@@ -71,7 +79,6 @@ class HitomiSource(private val networkHelper: NetworkHelper) : HttpSource(), Con
     private val bypassApi by lazy { HitomiClient(bypassClient) { headers } }
     private val api get() = if (dpiBypassEnabled) bypassApi else directApi
     private val routingLock = Mutex()
-    private var cachedRouting: Pair<Long, HitomiProtocol.Routing>? = null
 
     override suspend fun getPopularManga(page: Int): MangasPage = listing("popular/week-all.nozomi", page)
     override suspend fun getLatestUpdates(page: Int): MangasPage = listing("index-all.nozomi", page)
@@ -112,8 +119,15 @@ class HitomiSource(private val networkHelper: NetworkHelper) : HttpSource(), Con
     }
 
     private suspend fun mangas(ids: List<Long>): List<SManga> = coroutineScope {
-        // Preserve index order while bounding metadata requests. Network failures stay visible.
-        ids.chunked(4).flatMap { batch -> batch.map { id -> async { toManga(api.gallery(id)) } }.awaitAll() }
+        // Preserve index order while keeping 4 metadata requests in flight without chunk barriers.
+        val semaphore = Semaphore(4)
+        ids.map { id ->
+            async {
+                semaphore.withPermit {
+                    toManga(api.gallery(id))
+                }
+            }
+        }.awaitAll()
     }
 
     override suspend fun getMangaUpdate(
@@ -148,17 +162,24 @@ class HitomiSource(private val networkHelper: NetworkHelper) : HttpSource(), Con
         val gallery = api.gallery(requireNotNull(galleryId(chapter.url)))
         return gallery.getValue("files").jsonArray.mapIndexed { index, item ->
             val file = item.jsonObject
-            val extension = if (file.text("haswebp") == "1" && file.text("hasavif") != "1") "webp" else "avif"
+            val extension = when {
+                file.text("hasavif") == "1" -> "avif"
+                file.text("haswebp") == "1" -> "webp"
+                else -> file.text("name")
+                    .substringAfterLast('.', "")
+                    .lowercase(Locale.ROOT)
+                    .takeIf { it in DIRECT_IMAGE_EXTENSIONS }
+                    ?: "avif"
+            }
             // Stable hash descriptor; CDN routing is resolved when the image is requested.
             Page(index, "${file.text("hash")}.$extension")
         }
     }
 
     override suspend fun getImageUrl(page: Page): String {
-        val route = routingLock.withLock {
-            val now = System.nanoTime()
-            cachedRouting?.takeIf { now - it.first in 0 until 60_000_000_000L }?.second ?: api.routing().also {
-                cachedRouting = now to it
+        val route = imageInterceptor.freshCachedRouting() ?: routingLock.withLock {
+            imageInterceptor.freshCachedRouting() ?: api.routing().also {
+                imageInterceptor.updateCachedRouting(it)
             }
         }
         return route.imageUrl(page.url.substringBeforeLast('.'), page.url.substringAfterLast('.'))
@@ -203,6 +224,15 @@ class HitomiSource(private val networkHelper: NetworkHelper) : HttpSource(), Con
     companion object {
         const val ID = 7064495633411907201L
         internal const val PREF_DPI_BYPASS = "hitomi_dpi_bypass"
+        private val DIRECT_IMAGE_EXTENSIONS = setOf("avif", "webp", "jpg", "jpeg", "png", "gif")
+
+        internal val scopeGuardInterceptor = Interceptor { chain ->
+            val url = chain.request().url
+            if (!url.isHttps || !HitomiDohDns.allows(url.host)) {
+                throw IOException("Hitomi request target is outside allowed HTTPS scope")
+            }
+            chain.proceed(chain.request())
+        }
 
         internal fun galleryId(input: String): Long? {
             input.toLongOrNull()?.takeIf { it > 0 }?.let { return it }

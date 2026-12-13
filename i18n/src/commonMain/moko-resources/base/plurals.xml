@@ -209,4 +209,8 @@
         <item quantity="one">Skipped %d chapter without re-render materials (\"Keep re-render materials\" was off when it was translated)</item>
         <item quantity="other">Skipped %d chapters without re-render materials (\"Keep re-render materials\" was off when they were translated)</item>
     </plurals>
+    <plurals name="rerender_skipped_no_original">
+        <item quantity="one">Skipped %d chapter with no readable saved original</item>
+        <item quantity="other">Skipped %d chapters with no readable saved original</item>
+    </plurals>
 </resources>

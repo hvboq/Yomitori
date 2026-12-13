@@ -32,6 +32,7 @@ import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.WarningBanner
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.data.backup.BackupFileValidator
+import eu.kanade.tachiyomi.data.backup.ExternalBackupUriPolicy
 import eu.kanade.tachiyomi.data.backup.restore.BackupRestoreJob
 import eu.kanade.tachiyomi.data.backup.restore.RestoreOptions
 import eu.kanade.tachiyomi.util.system.DeviceUtil
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mihon.core.viewmodel.StateViewModel
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.LabeledCheckbox
 import tachiyomi.presentation.core.components.LazyColumnWithAction
@@ -53,6 +55,7 @@ import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
 
 class RestoreBackupScreen(
     private val uri: String,
@@ -113,6 +116,7 @@ class RestoreBackupScreen(
                                     onCheckedChange = {
                                         viewModel.toggle(option.setter, it)
                                     },
+                                    enabled = option.enabled(state.options),
                                 )
                             }
                         }
@@ -197,10 +201,17 @@ class RestoreBackupViewModel(
     private val uri: String,
     private val validationDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val validateBackup: (String) -> BackupFileValidator.Results = {
-        BackupFileValidator(context).validate(it.toUri())
+        val parsedUri = it.toUri()
+        if (!ExternalBackupUriPolicy.isAllowedRestoreSourceUri(context, parsedUri)) {
+            throw IOException(context.stringResource(MR.strings.invalid_backup_file_unknown))
+        }
+        BackupFileValidator(context).validate(parsedUri)
     },
     private val restoreBackup: (String, RestoreOptions) -> Unit = { location, options ->
-        BackupRestoreJob.start(context = context, uri = location.toUri(), options = options)
+        val parsedUri = location.toUri()
+        if (ExternalBackupUriPolicy.isAllowedRestoreSourceUri(context, parsedUri)) {
+            BackupRestoreJob.start(context = context, uri = parsedUri, options = options)
+        }
     },
 ) : StateViewModel<RestoreBackupViewModel.State>(State()) {
 

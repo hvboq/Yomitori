@@ -2,12 +2,15 @@ package eu.kanade.tachiyomi.data.translation
 
 import li.joye.yakuyomi.engine.DetectorConfig
 import li.joye.yakuyomi.engine.EngineConfig
+import li.joye.yakuyomi.engine.EngineConfigurationSnapshot
+import li.joye.yakuyomi.engine.EngineRuntimeDiagnosticsApi
 import li.joye.yakuyomi.engine.InpainterConfig
 import li.joye.yakuyomi.engine.LlmProviders
 import li.joye.yakuyomi.engine.OcrConfig
 import li.joye.yakuyomi.engine.RenderConfig
 import li.joye.yakuyomi.engine.TextOrientation
 import li.joye.yakuyomi.engine.TranslatorConfig
+import li.joye.yakuyomi.engine.configurationDiagnostics
 import tachiyomi.domain.translation.service.TranslationPreferences
 
 /**
@@ -50,7 +53,9 @@ object EngineConfigMapping {
         // 語言對（預設日→繁中）。改目標語言就清掉引擎內建的日→繁中 few-shot，免得範例語言跟新目標衝突、把輸出帶偏。
         val target = prefs.targetLangName.get()
         // LLM 取樣溫度（存字串、parse + clamp 到 0.0–1.0；預設 0.3）。
-        val temperature = prefs.temperature.get().toDoubleOrNull()?.coerceIn(0.0, 1.0) ?: 0.3
+        val temperature = prefs.temperature.get().toDoubleOrNull()
+            ?.takeUnless { it.isNaN() }
+            ?.coerceIn(0.0, 1.0) ?: 0.3
         var translatorCfg = TranslatorConfig(
             provider = preset.id,
             model = prefs.model.get().ifBlank { preset.defaultModel },
@@ -65,35 +70,57 @@ object EngineConfigMapping {
         if (target != TranslationPreferences.TRAD_CHINESE_LANG) {
             translatorCfg = translatorCfg.copy(sampleSource = "", sampleTarget = "")
         }
-
-        // OCR 逐行並發度：auto=核數 / 2/4/6/8（concurrent 鎖 true）。真機 8.9s→4.8s。
-        val cores = Runtime.getRuntime().availableProcessors()
-        val ocrConcurrency = when (val v = prefs.ocrConcurrency.get()) {
-            "auto" -> cores
-            else -> (v.toIntOrNull() ?: cores).coerceIn(1, 32)
+        if (translatorCfg.fromLangName == "Japanese" && target == "Korean") {
+            translatorCfg = translatorCfg.copy(
+                sampleSource = "<|1|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていきます。\n" +
+                    "<|2|>今日は寒いです。外出する予定なので、出かける前に上着を忘れずに持っていってください。",
+                sampleTarget = "<|1|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가겠습니다.\n" +
+                    "<|2|>오늘은 춥습니다. 외출할 예정이니, 나가기 전에 외투를 잊지 말고 챙겨 가세요.",
+            )
         }
 
         return EngineConfig(
-            detector = DetectorConfig(
-                segThreshold = parseFloat(prefs.segThreshold.get(), 0f, 1f, 0.12f),
-                // 進階辨識：偵測輸入銳利化（預設關）+ DBNet 辨識尺寸（768–1536，clamp）。
-                detectUnsharp = prefs.detectUnsharp.get(),
-                dbnetInputSize = prefs.dbnetSize.get().coerceIn(768, 1536),
-            ),
-            ocr = OcrConfig(
-                minProb = parseFloat(prefs.minProb.get(), 0f, 1f, 0.5f),
-                // 跳過狀聲詞 SFX：開→給內建門檻 24（1–50 中段，不讓使用者調數字）、關→0。
-                ignoreBubble = if (prefs.ignoreSfx.get()) 24 else 0,
-                // 進階辨識：OCR 裁切外擴（0–12，clamp）+ 內插法（bicubic/bilinear）+ strip 銳化（預設開）。
-                stripPad = prefs.stripPad.get().coerceIn(0, 12),
-                useBicubic = prefs.useBicubic.get() == "bicubic",
-                ocrUnsharp = prefs.ocrUnsharp.get(),
-                concurrent = true,
-                concurrency = ocrConcurrency,
-            ),
+            detector = detectorConfig(prefs),
+            ocr = ocrConfig(prefs),
             translator = translatorCfg,
             inpainter = inpainterConfig(prefs, methodRaw),
             render = renderConfig(prefs),
+        )
+    }
+
+    /** Read only native/render preferences: never touches keys, endpoint, model name, or prompts. */
+    @OptIn(EngineRuntimeDiagnosticsApi::class)
+    internal fun diagnosticConfiguration(
+        prefs: TranslationPreferences,
+        methodRaw: String,
+    ): EngineConfigurationSnapshot =
+        EngineConfigurationSnapshot(
+            detectorConfig(prefs).configurationDiagnostics(),
+            ocrConfig(prefs).configurationDiagnostics(),
+            inpainterConfig(prefs, methodRaw).configurationDiagnostics(),
+            renderConfig(prefs).configurationDiagnostics(),
+        )
+
+    private fun detectorConfig(prefs: TranslationPreferences): DetectorConfig = DetectorConfig(
+        segThreshold = parseFloat(prefs.segThreshold.get(), 0f, 1f, 0.12f),
+        detectUnsharp = prefs.detectUnsharp.get(),
+        dbnetInputSize = prefs.dbnetSize.get().coerceIn(768, 1536),
+    )
+
+    private fun ocrConfig(prefs: TranslationPreferences): OcrConfig {
+        val cores = Runtime.getRuntime().availableProcessors()
+        val ocrConcurrency = when (val value = prefs.ocrConcurrency.get()) {
+            "auto" -> cores
+            else -> (value.toIntOrNull() ?: cores).coerceIn(1, 32)
+        }
+        return OcrConfig(
+            minProb = parseFloat(prefs.minProb.get(), 0f, 1f, 0.3f),
+            ignoreBubble = if (prefs.ignoreSfx.get()) 24 else 0,
+            stripPad = prefs.stripPad.get().coerceIn(0, 12),
+            useBicubic = prefs.useBicubic.get() == "bicubic",
+            ocrUnsharp = prefs.ocrUnsharp.get(),
+            concurrent = true,
+            concurrency = ocrConcurrency,
         )
     }
 
@@ -175,6 +202,7 @@ object EngineConfigMapping {
     )
 
     // 進階數值：存字串、此處 parse + clamp 到值域（超界夾回，不擋存）。
-    private fun parseFloat(s: String, lo: Float, hi: Float, d: Float) = s.toFloatOrNull()?.coerceIn(lo, hi) ?: d
+    private fun parseFloat(s: String, lo: Float, hi: Float, d: Float) =
+        s.toFloatOrNull()?.takeUnless { it.isNaN() }?.coerceIn(lo, hi) ?: d
     private fun parseInt(s: String, lo: Int, hi: Int, d: Int) = s.toIntOrNull()?.coerceIn(lo, hi) ?: d
 }

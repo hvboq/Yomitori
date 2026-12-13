@@ -15,24 +15,32 @@ class HitomiProtocolTest {
     @Test
     fun `range ignored by a mirror is sliced at the requested offset`() {
         val bytes = ByteArray(12) { it.toByte() }
-        HitomiProtocol.range(bytes, 200, null, 4, 7, false).toList() shouldBe bytes.slice(4..7)
+        val middle = HitomiProtocol.range(bytes, 200, null, 4, 7, false)
+        middle.bytes.toList() shouldBe bytes.slice(4..7)
+        middle.mayHaveMore shouldBe true
         shouldThrow<IllegalArgumentException> { HitomiProtocol.range(bytes, 200, null, 8, 15, false) }
-        HitomiProtocol.range(bytes, 200, null, 8, 15, true).toList() shouldBe bytes.slice(8..11)
+        val end = HitomiProtocol.range(bytes, 200, null, 8, 15, true)
+        end.bytes.toList() shouldBe bytes.slice(8..11)
+        end.mayHaveMore shouldBe false
     }
 
     @Test
     fun `partial response must match both offset and declared length`() {
         val bytes = ByteArray(4)
-        HitomiProtocol.range(bytes, 206, "bytes 8-11/12", 8, 15, true).size shouldBe 4
+        HitomiProtocol.range(bytes, 206, "bytes 8-11/12", 8, 15, true).bytes.size shouldBe 4
         shouldThrow<IllegalArgumentException> { HitomiProtocol.range(bytes, 206, "bytes 0-3/12", 8, 11, false) }
         shouldThrow<IllegalArgumentException> { HitomiProtocol.range(bytes, 206, "bytes 8-12/13", 8, 12, false) }
         shouldThrow<IllegalArgumentException> { HitomiProtocol.range(bytes, 206, "bytes 8-11/*", 8, 15, true) }
+        shouldThrow<IllegalArgumentException> {
+            HitomiProtocol.range(bytes, 206, "bytes 8-11/9223372036854775808", 8, 11, true)
+        }
     }
 
     @Test
     fun `end of index requires a valid unsatisfied range`() {
-        HitomiProtocol.range(byteArrayOf(), 416, "bytes */8", 8, 11, true).size shouldBe 0
+        HitomiProtocol.range(byteArrayOf(), 416, "bytes */8", 8, 11, true).bytes.size shouldBe 0
         shouldThrow<IllegalArgumentException> { HitomiProtocol.range(byteArrayOf(), 416, "bytes */100", 8, 11, true) }
+        shouldThrow<IllegalArgumentException> { HitomiProtocol.range(byteArrayOf(), 416, "bytes */-1", 8, 11, true) }
         shouldThrow<IllegalArgumentException> { HitomiProtocol.range(byteArrayOf(), 416, null, 8, 11, true) }
     }
 

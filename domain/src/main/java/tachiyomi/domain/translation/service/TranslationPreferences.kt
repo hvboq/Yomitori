@@ -41,10 +41,13 @@ class TranslationPreferences(
      * 即時翻譯的「包含」分類（書庫分類 id 字串集合）：非空＝只對屬於這些分類的書即時翻；空＝不限包含。
      * 與 [liveTranslateCategoriesExclude] 一起構成 tri-state 過濾（鏡射 DownloadPreferences.downloadNewChapterCategories）。
      */
-    val liveTranslateCategories = preferenceStore.getStringSet("translation_live_categories", emptySet())
+    val liveTranslateCategories = preferenceStore.getStringSet(LIVE_TRANSLATE_CATEGORIES_PREF_KEY, emptySet())
 
     /** 即時翻譯的「排除」分類：屬於這些分類的書一律不即時翻（優先於包含）。 */
-    val liveTranslateCategoriesExclude = preferenceStore.getStringSet("translation_live_categories_exclude", emptySet())
+    val liveTranslateCategoriesExclude = preferenceStore.getStringSet(
+        LIVE_TRANSLATE_CATEGORIES_EXCLUDE_PREF_KEY,
+        emptySet(),
+    )
 
     /**
      * 不自動翻譯的來源（source id 字串集合）：屬於這些來源的書，下載時翻譯與即時翻譯一律跳過（全域硬排除）。
@@ -79,14 +82,17 @@ class TranslationPreferences(
     val apiBase = preferenceStore.getString("translation_api_base", "")
 
     /** 每個 provider 一格的金鑰快取（§2.1：切換 provider 保留各家 key）。 */
-    private val apiKeyCache = HashMap<String, Preference<String>>()
+    private val apiKeyCache = HashMap<String, EncryptedStringPreference>()
 
     /**
      * 取某 provider 的金鑰偏好（每家一格，加密落地）。
      * `deepseek` 沿用既有 slot（`translation_api_key_enc`，含舊明文遷移、保留現有 key）；其餘為 `translation_api_key_enc__<id>`。
      */
     @Synchronized
-    fun apiKeyFor(providerId: String): Preference<String> = apiKeyCache.getOrPut(providerId) {
+    fun apiKeyFor(providerId: String): Preference<String> = encryptedApiKeyFor(providerId)
+
+    @Synchronized
+    private fun encryptedApiKeyFor(providerId: String): EncryptedStringPreference = apiKeyCache.getOrPut(providerId) {
         if (providerId == "deepseek") {
             apiKey
         } else {
@@ -97,6 +103,12 @@ class TranslationPreferences(
             )
         }
     }
+
+    /**
+     * Attempts to encrypt and save the API key for [providerId].
+     * Returns false without modifying existing ciphertext or legacy plaintext when encryption fails.
+     */
+    fun setApiKey(providerId: String, value: String): Boolean = encryptedApiKeyFor(providerId).trySet(value)
 
     /** 目前 provider 的金鑰（明文；引擎建構用）。 */
     fun activeApiKey(): String = apiKeyFor(provider.get()).get()
@@ -170,8 +182,8 @@ class TranslationPreferences(
     // ── 夜讀（設定 › 夜讀 頁）：以下只管**自動**路徑（下載完／翻完後），手動月亮鈕與 reader 長壓不查。 ──
 
     /** 自動產生夜讀版的分類過濾（tri-state，語義同即時翻譯分類：包含非空→書至少屬其一；命中排除→不做）。 */
-    val nightReadCategories = preferenceStore.getStringSet("nightread_categories", emptySet())
-    val nightReadCategoriesExclude = preferenceStore.getStringSet("nightread_categories_exclude", emptySet())
+    val nightReadCategories = preferenceStore.getStringSet(NIGHT_READ_CATEGORIES_PREF_KEY, emptySet())
+    val nightReadCategoriesExclude = preferenceStore.getStringSet(NIGHT_READ_CATEGORIES_EXCLUDE_PREF_KEY, emptySet())
 
     /** 不自動做夜讀的來源（source id 字串集合，同翻譯的 per-source 排除）。 */
     val nightReadSourcesExclude = preferenceStore.getStringSet("nightread_sources_exclude", emptySet())
@@ -242,7 +254,7 @@ class TranslationPreferences(
 
     // —— 進階數值（存字串、消費端 PageTranslator parse + clamp 到值域）——
     val segThreshold = preferenceStore.getString("translation_seg_threshold", "0.12") // 0.0–1.0
-    val minProb = preferenceStore.getString("translation_min_prob", "0.5") // 0.0–1.0
+    val minProb = preferenceStore.getString("translation_min_prob", "0.3") // 0.0–1.0
     val bboxPad = preferenceStore.getString("translation_bbox_pad", "16") // 0–64
     val artStrokeRatio = preferenceStore.getString("translation_art_stroke", "0.16") // 0.0–0.5
     val fontSizeMax = preferenceStore.getString("translation_font_size_max", "60") // 20–120
@@ -262,19 +274,19 @@ class TranslationPreferences(
     /** 偵測輸入銳利化（marginal + OOD，預設關）；對應引擎 DetectorConfig.detectUnsharp。 */
     val detectUnsharp = preferenceStore.getBoolean("translation_detect_unsharp", false)
 
-    /** 偵測辨識尺寸 px（甜蜜點 1024）；對應引擎 DetectorConfig.dbnetInputSize。768–1536（步進 128）。 */
-    val dbnetSize = preferenceStore.getInt("translation_dbnet_size", 1024)
+    /** 偵測辨識尺寸 px（Aidoku V2 PP-OCRv6-Manga-Det 甜蜜點 1120）；對應引擎 DetectorConfig.dbnetInputSize。768–1536（步進 32）。 */
+    val dbnetSize = preferenceStore.getInt("translation_dbnet_size", 1120)
 
     /** OCR 裁切前銳化 strip（抵銷 warp 縮放模糊、救小假名漏讀）；對應引擎 OcrConfig.ocrUnsharp。★預設開（與 detectUnsharp 相反）。 */
     val ocrUnsharp = preferenceStore.getBoolean("translation_ocr_unsharp", true)
 
     // —— 進階去字（解析度 / 遮罩）——
 
-    /** 整頁 AOT 去字解析度（512/768/1024，甜蜜點 768）；對應引擎 InpainterConfig.tileSize。存 Int，只三檔有意義。 */
-    val tileSize = preferenceStore.getInt("translation_tile_size", 768)
+    /** 整頁 AOT 去字解析度（512/768/1024，Aidoku V2 AOT-1024 預設 1024）；對應引擎 InpainterConfig.tileSize。存 Int，只三檔有意義。 */
+    val tileSize = preferenceStore.getInt("translation_tile_size", 1024)
 
-    /** 去字遮罩膨脹（值/2＝半徑 px，實測 24）；對應引擎 InpainterConfig.maskDilate（Float）。存 Int，8–40。調小會殘白塊。 */
-    val maskDilate = preferenceStore.getInt("translation_mask_dilate", 24)
+    /** 去字遮罩膨脹（值/2＝半徑 px，Aidoku V2 S6 緊湊字形遮罩預設 12＝半徑 6px）；對應引擎 InpainterConfig.maskDilate（Float）。存 Int，8–40。 */
+    val maskDilate = preferenceStore.getInt("translation_mask_dilate", 12)
 
     /** 縱中橫：直排時把連續短 ASCII 串水平並排一格（預設開）；對應引擎 RenderConfig.tateChuYoko。 */
     val tateChuYoko = preferenceStore.getBoolean("translation_tate_chu_yoko", true)
@@ -304,6 +316,17 @@ class TranslationPreferences(
         const val DEFAULT_LIVE_INPAINT_METHOD = "auto_whole"
         const val DEFAULT_OCR_CONCURRENCY = "auto" // auto=硬體核數（多數手機8核）；真機 8.9s→4.8s 快46%
         const val DEFAULT_COLOR_MODE = "auto" // auto=依背景亮度判黑/白字
+
+        private const val LIVE_TRANSLATE_CATEGORIES_PREF_KEY = "translation_live_categories"
+        private const val LIVE_TRANSLATE_CATEGORIES_EXCLUDE_PREF_KEY = "translation_live_categories_exclude"
+        private const val NIGHT_READ_CATEGORIES_PREF_KEY = "nightread_categories"
+        private const val NIGHT_READ_CATEGORIES_EXCLUDE_PREF_KEY = "nightread_categories_exclude"
+        val categoryPreferenceKeys = setOf(
+            LIVE_TRANSLATE_CATEGORIES_PREF_KEY,
+            LIVE_TRANSLATE_CATEGORIES_EXCLUDE_PREF_KEY,
+            NIGHT_READ_CATEGORIES_PREF_KEY,
+            NIGHT_READ_CATEGORIES_EXCLUDE_PREF_KEY,
+        )
     }
 }
 

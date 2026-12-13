@@ -227,7 +227,7 @@ class PartialReaderIntegrationTest {
                     // its protected source. Skipped is neutral, while its existing completed
                     // storage journal remains authoritative for the finished reanalysis.
                     val skippedReload = page.reloadFlow.value
-                    expectToast(activity.stringResource(MR.strings.reader_translate_page_skipped), engine) {
+                    expectToast(activity.stringResource(MR.strings.reader_processing_record_no_text), engine) {
                         pageAction(scenario, page, MR.strings.reader_translate_this_page)
                     }
                     waitFor("local skipped reanalysis restored the same reader") {
@@ -413,6 +413,10 @@ class PartialReaderIntegrationTest {
             context.stringResource(MR.strings.reader_translate_page_partial),
             context.stringResource(MR.strings.reader_translate_page_done),
             context.stringResource(MR.strings.reader_translate_page_skipped),
+            context.stringResource(MR.strings.reader_processing_record_no_text),
+            context.stringResource(MR.strings.reader_processing_record_ocr_kept),
+            context.stringResource(MR.strings.reader_processing_record_response_kept),
+            context.stringResource(MR.strings.reader_processing_record_mixed_kept),
             context.stringResource(MR.strings.reader_translate_page_failed),
         )
         val event = try {

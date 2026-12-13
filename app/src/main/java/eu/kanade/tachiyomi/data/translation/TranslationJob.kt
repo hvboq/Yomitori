@@ -25,9 +25,12 @@ import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.util.system.getBitmapOrNull
 import eu.kanade.tachiyomi.util.system.notificationBuilder
 import eu.kanade.tachiyomi.util.system.setForegroundSafely
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.takeWhile
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.domain.manga.model.Manga
@@ -52,6 +55,9 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
 
     private val translationManager: TranslationManager = Injekt.get()
     private val translationPreferences: TranslationPreferences = Injekt.get()
+    private val coverLock = Any()
+    private var lastCoverKey: Triple<Long, String?, Long>? = null
+    private var lastCoverBitmap: Bitmap? = null
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         return ForegroundInfo(
@@ -72,19 +78,34 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
         if (!hasActiveWorkNow()) {
             return Result.success()
         }
-        setForegroundSafely()
+        try {
+            setForegroundSafely()
 
-        // 保活直到佇列無活躍工作或暫停；每次佇列變動就用 setForeground 刷新通知（讀 live queueState）。
-        combine(
-            translationManager.queueState,
-            translationManager.isTranslatePaused,
-            translationManager.isNightPaused,
-            translationManager.pausedMangas,
-        ) { items, translatePaused, nightPaused, pausedMangas ->
-            hasActiveWork(items, translatePaused, nightPaused, pausedMangas)
+            // 保活直到佇列無活躍工作或暫停；每次佇列變動就用 setForeground 刷新通知（讀 live queueState）。
+            val toggles = combine(
+                translationPreferences.translationMasterEnabled.changes()
+                    .onStart { emit(translationPreferences.translationMasterEnabled.get()) }
+                    .distinctUntilChanged(),
+                translationPreferences.nightReadEnabled.changes()
+                    .onStart { emit(translationPreferences.nightReadEnabled.get()) }
+                    .distinctUntilChanged(),
+            ) { masterEnabled, nightEnabled ->
+                masterEnabled to nightEnabled
+            }
+            combine(
+                translationManager.queueState,
+                translationManager.isTranslatePaused,
+                translationManager.isNightPaused,
+                translationManager.pausedMangas,
+                toggles,
+            ) { items, translatePaused, nightPaused, pausedMangas, (masterEnabled, nightEnabled) ->
+                hasActiveWork(items, translatePaused, nightPaused, pausedMangas, masterEnabled, nightEnabled)
+            }
+                .takeWhile { active -> !isStopped && active }
+                .collect { setForegroundSafely() }
+        } finally {
+            clearCachedCover()
         }
-            .takeWhile { active -> !isStopped && active }
-            .collect { setForegroundSafely() }
 
         // 被系統中途停掉（isStopped）但仍有活 → retry：讓 WorkManager 重排、重建前景服務，避免「worker 退場但
         // 翻譯仍在 TranslationManager.scope 背景跑、失去保活而被凍」。正常結束（佇列空 / 暫停 / 總開關關 →
@@ -101,6 +122,8 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
         translationManager.isTranslatePaused.value,
         translationManager.isNightPaused.value,
         translationManager.pausedMangas.value,
+        translationPreferences.translationMasterEnabled.get(),
+        translationPreferences.nightReadEnabled.get(),
     )
 
     private fun hasActiveWork(
@@ -108,14 +131,16 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
         translatePaused: Boolean,
         nightPaused: Boolean,
         pausedMangas: Set<QueuePoolKey>,
+        masterEnabled: Boolean,
+        nightEnabled: Boolean,
     ): Boolean {
         // 硬總開關（各自）：翻譯／重繪項看翻譯總開關、夜讀項看夜讀總開關——關著的那類佇列不會 drain → 不算「有活」，
         // 避免前景服務 +「翻譯中」通知無限常駐。只剩夜讀項（夜讀開著）一樣算有活：夜讀那條也靠這個前景服務保活。
         // 使用者暫停也是各 pool 自己的：翻譯 pool 暫停、夜讀 pool 還在跑 → 仍有活（反之亦然）。
         // 「整本暫停」的本 drain 不會挑（對齊 TranslationManager.hasRunnableWork）：佇列只剩被整本暫停的章＝沒活，
         // 否則前景服務＋通知會空掛到使用者手動繼續。
-        val translateRunnable = translationPreferences.translationMasterEnabled.get() && !translatePaused
-        val nightRunnable = translationPreferences.nightReadEnabled.get() && !nightPaused
+        val translateRunnable = masterEnabled && !translatePaused
+        val nightRunnable = nightEnabled && !nightPaused
         if (!translateRunnable && !nightRunnable) return false
         return items.any {
             (it.status == TranslationItem.Status.QUEUE || it.status == TranslationItem.Status.TRANSLATING) &&
@@ -128,7 +153,12 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
         // 兩條消費者可能同時各跑一項：通知只放得下一項 → 翻譯／重繪優先（使用者在等的通常是它），只跑夜讀時才顯示夜讀。
         val running = items.filter { it.status == TranslationItem.Status.TRANSLATING }
         val active = running.firstOrNull { it.kind != TranslationItem.Kind.NIGHT } ?: running.firstOrNull()
-        val cover = active?.let { getMangaIcon(it.manga) }
+        val cover = if (active != null) {
+            getCachedMangaIcon(active.manga)
+        } else {
+            clearCachedCover()
+            null
+        }
         // 正在跑的是夜讀項 → 標題「夜讀版」（它不是翻譯，別寫「翻譯中」）；翻譯/重繪 → 「翻譯中」；
         // 沒有進行中的項（只剩排隊項，可能全是夜讀）→ 中性的「佇列」。圖示共用。
         val title = when {
@@ -154,11 +184,34 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
         }.build()
     }
 
+    private suspend fun getCachedMangaIcon(manga: Manga): Bitmap? {
+        val key = Triple(manga.id, manga.thumbnailUrl, manga.coverLastModified)
+        synchronized(coverLock) {
+            if (lastCoverKey == key) {
+                val bitmap = lastCoverBitmap
+                if (bitmap == null || !bitmap.isRecycled) return bitmap
+            }
+        }
+        val loaded = getMangaIcon(manga)
+        synchronized(coverLock) {
+            lastCoverKey = key
+            lastCoverBitmap = loaded
+        }
+        return loaded
+    }
+
+    private fun clearCachedCover() {
+        synchronized(coverLock) {
+            lastCoverKey = null
+            lastCoverBitmap = null
+        }
+    }
+
     /**
      * 載入該本封面（Coil；快取命中很快）：不加 CircleCrop → 保留完整封面比例；尺寸放大到 [COVER_SIZE]
      * 讓 BigPictureStyle 展開時夠清晰。失敗回 null、不擋通知。
      */
-    private suspend fun getMangaIcon(manga: Manga): Bitmap? = runCatching {
+    private suspend fun getMangaIcon(manga: Manga): Bitmap? = try {
         val request = ImageRequest.Builder(applicationContext)
             .data(manga)
             .size(COVER_SIZE)
@@ -169,7 +222,13 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
         applicationContext.imageLoader.execute(request).image
             ?.asDrawable(applicationContext.resources)
             ?.getBitmapOrNull()
-    }.getOrNull()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
 
     companion object {
         private const val TAG = "Translator"

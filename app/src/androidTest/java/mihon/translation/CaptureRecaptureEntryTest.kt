@@ -16,9 +16,12 @@ import eu.kanade.tachiyomi.ui.capture.CaptureSaveResult
 import eu.kanade.tachiyomi.ui.capture.CaptureSiteSetting
 import eu.kanade.tachiyomi.ui.capture.CaptureViewModel
 import eu.kanade.tachiyomi.ui.capture.autoTrimBounds
+import eu.kanade.tachiyomi.ui.capture.readMeta
+import eu.kanade.tachiyomi.ui.reader.loader.DirectoryPageLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +41,162 @@ import java.util.UUID
 class CaptureRecaptureEntryTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
+
+    @Test(timeout = 30_000)
+    fun insertBeforeTranslatedPageKeepsReaderOrderAndRestoresEachPagesOwnSource() = runBlocking {
+        withFixture { f ->
+            val oldSource = encoded(Color.BLACK)
+            val oldDisplay = encoded(Color.BLUE)
+            File(f.chapterDirectory, PAGE).writeBytes(oldDisplay)
+            val materials = File(f.chapterDirectory, ".yakuyomi").apply { check(mkdir()) }
+            File(materials, "001.orig.png").writeBytes(oldSource)
+            File(f.chapterDirectory, CompletionManifestCodec.PRIMARY)
+                .writeBytes(CompletionManifestCodec.encode(setOf(PAGE)))
+            val capture = solidBitmap(Color.GREEN)
+            val expected = encode(capture)
+            try {
+                assertTrue(f.model.saveInsert(capture, CAPTURE_URL, BOOK, CHAPTER, 1) is CaptureSaveResult.Saved)
+            } finally {
+                if (!capture.isRecycled) capture.recycle()
+            }
+            val translator = PageTranslator(context)
+            val reader = DirectoryPageLoader(f.chapter)
+            try {
+                val pages = reader.getPages()
+                assertEquals(2, pages.size)
+                val files = pages.map { File(requireNotNull(it.uri?.path)) }
+                assertArrayEquals("Inserted image opens first", expected, files.first().readBytes())
+                assertArrayEquals("Old display opens second", oldDisplay, files.last().readBytes())
+                val newComplete = translator.isPageTranslated(f.chapter, files.first().name)
+                val oldComplete = translator.isPageTranslated(f.chapter, files.last().name)
+                val count = translator.reRenderChapter(f.chapter, PageTranslator.ORIGINAL_METHOD)
+                val first = files.first().readBytes()
+                val second = files.last().readBytes()
+                emitOnlineReaderFlow(
+                    "captureReaderInsertIdentity",
+                    JSONObject().put("newComplete", newComplete).put("oldComplete", oldComplete)
+                        .put("restored", count).put("newBytesPreserved", first.contentEquals(expected))
+                        .put("oldSourceRestored", second.contentEquals(oldSource)),
+                )
+                assertFalse(newComplete)
+                assertTrue(oldComplete)
+                assertEquals(1, count)
+                assertArrayEquals(expected, first)
+                assertArrayEquals(oldSource, second)
+            } finally {
+                reader.recycle()
+            }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun recapturingAnInsertedPageUsesItsFilenameAndCurrentReaderPosition() = runBlocking {
+        withFixture { f ->
+            val old = File(f.chapterDirectory, PAGE).apply { writeBytes(encoded(Color.BLUE)) }
+            val original = old.readBytes()
+            val bitmap = solidBitmap(Color.GREEN)
+            try {
+                val inserted = f.model.saveInsert(bitmap, CAPTURE_URL, BOOK, CHAPTER, 1) as CaptureSaveResult.Saved
+                val target = File(requireNotNull(Uri.parse(inserted.path).path))
+                val again = f.model.saveInsert(bitmap, CAPTURE_URL, BOOK, CHAPTER, 1) as CaptureSaveResult.Saved
+                val first = File(requireNotNull(Uri.parse(again.path).path))
+                bitmap.eraseColor(Color.RED)
+                val updatedUrl = "$CAPTURE_URL/updated"
+                val result = f.model.saveReCapture(
+                    bitmap,
+                    updatedUrl,
+                    BOOK,
+                    CHAPTER,
+                    target.name,
+                ) as CaptureSaveResult.Saved
+                assertEquals(2, result.page)
+                assertEquals(inserted.path, result.path)
+                assertArrayEquals(encode(bitmap), target.readBytes())
+                assertArrayEquals(original, old.readBytes())
+                assertEquals(
+                    mapOf(first.nameWithoutExtension to CAPTURE_URL, target.nameWithoutExtension to updatedUrl),
+                    readMeta(f.chapter),
+                )
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun insertingAfterTheLastPageCannotClaimAContinuousSessionSlotOrFollowARemovedAnchor() = runBlocking {
+        withFixture { f ->
+            val last = File(f.chapterDirectory, PAGE).apply { writeBytes(encoded(Color.BLUE)) }
+            val bitmap = solidBitmap(Color.GREEN)
+            try {
+                val result = f.model.saveInsert(
+                    bitmap,
+                    CAPTURE_URL,
+                    BOOK,
+                    CHAPTER,
+                    2,
+                    PAGE,
+                    false,
+                ) as CaptureSaveResult.Saved
+                val inserted = File(requireNotNull(Uri.parse(result.path).path))
+                assertEquals(2, result.page)
+                assertFalse(
+                    "Only continuous capture owns the numeric slots used by discard",
+                    inserted.name == "002.png",
+                )
+                assertArrayEquals(encode(bitmap), inserted.readBytes())
+                check(last.delete())
+                val before = snapshot(f.chapterDirectory)
+                assertTrue(
+                    f.model.saveInsert(bitmap, CAPTURE_URL, BOOK, CHAPTER, 2, PAGE, false) is CaptureSaveResult.Failed,
+                )
+                assertSnapshotEquals(before, snapshot(f.chapterDirectory))
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun appendingAfterLegacyDeletionCannotReuseAnotherPagesOriginalOrCompletion() = runBlocking {
+        withFixture { f ->
+            val dir = f.chapterDirectory
+            val previous = File(dir, "001.png").apply { writeBytes(encoded(Color.BLUE)) }
+            val old = encoded(Color.BLACK)
+            val materials = File(dir, ".yakuyomi").apply { check(mkdir()) }
+            File(materials, "002.orig.png").writeBytes(old)
+            File(dir, CompletionManifestCodec.PRIMARY).writeBytes(CompletionManifestCodec.encode(setOf("003.png")))
+            f.model.bookName = BOOK
+            f.model.selectChapter(CHAPTER, existing = false)
+            val capture = solidBitmap(Color.GREEN)
+            val saved = try {
+                requireNotNull(f.model.saveCapture(capture, CAPTURE_URL) as? CaptureSaveResult.Saved)
+            } finally {
+                if (!capture.isRecycled) capture.recycle()
+            }
+            val file = File(dir, "%03d.png".format(saved.page))
+            val fresh = file.readBytes()
+            val translator = PageTranslator(context)
+            val completed = translator.isPageTranslated(f.chapter, file.name)
+            translator.reRenderChapter(f.chapter, PageTranslator.ORIGINAL_METHOD)
+            val kept = file.readBytes().contentEquals(fresh)
+            emitOnlineReaderFlow(
+                "captureAppendIdentity",
+                JSONObject().put(
+                    "page",
+                    saved.page,
+                ).put("freshBytesPreserved", kept).put("inheritedCompletion", completed),
+            )
+            assertTrue("Fresh capture must survive an original restore", kept)
+            assertFalse("Fresh capture must not inherit completion", completed)
+            assertFalse(
+                "An orphaned manifest entry has no translated page",
+                translator.isPageTranslated(f.chapter, "003.png"),
+            )
+            assertArrayEquals(old, File(materials, "002.orig.png").readBytes())
+            assertArrayEquals(encoded(Color.BLUE), previous.readBytes())
+        }
+    }
 
     @Test(timeout = 30_000)
     fun recapturingCompletedPageRegistersNewSourceAndRetainsOldSourceAndDisplay(): Unit = runBlocking {

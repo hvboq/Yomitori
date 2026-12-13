@@ -30,7 +30,16 @@ class DownloaderEndToEndTest {
         )
     }
 
-    private suspend fun runCase(method: String, archive: Boolean) {
+    @Test(timeout = 60_000)
+    fun validStagingPrefixResumesOnlyMissingPagesThroughPublicQueue(): Unit = runBlocking {
+        runCase(
+            "validStagingPrefixResumesOnlyMissingPagesThroughPublicQueue",
+            archive = false,
+            resumeStagingPrefix = true,
+        )
+    }
+
+    private suspend fun runCase(method: String, archive: Boolean, resumeStagingPrefix: Boolean = false) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         check(instrumentation.targetContext.packageName == "app.yomitori.yakuyomi.audit") {
             "The isolated audit installation is required"
@@ -39,7 +48,11 @@ class DownloaderEndToEndTest {
             "Select this bounded downloader regression explicitly with downloaderEndToEnd=true"
         }
         NativeDiagnosticIdleGuard.requireIdle(instrumentation.targetContext)
-        val fixture = DownloaderEndToEndFixture(instrumentation.targetContext, archive)
+        val fixture = DownloaderEndToEndFixture(
+            instrumentation.targetContext,
+            archive,
+            resumeStagingPrefix = resumeStagingPrefix,
+        )
         var failure: Throwable? = null
         try {
             fixture.prepare()

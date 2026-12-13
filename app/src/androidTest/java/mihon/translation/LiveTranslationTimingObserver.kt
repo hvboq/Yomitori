@@ -1,11 +1,13 @@
 package mihon.translation
 
 import android.os.SystemClock
+import li.joye.yakuyomi.engine.TranslationPostBody
 import okhttp3.Call
 import okhttp3.Connection
 import okhttp3.EventListener
 import okhttp3.Handshake
 import okhttp3.Protocol
+import okhttp3.RequestBody
 import okhttp3.Response
 import okio.Buffer
 import org.json.JSONArray
@@ -13,6 +15,18 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
+
+internal fun RequestBody.translationBytesForObservation(): ByteArray {
+    check(!isDuplex())
+    // Historical audit APKs used a repeatable in-memory JSON body.
+    if (!isOneShot()) {
+        return Buffer().use { buffer ->
+            writeTo(buffer)
+            buffer.readByteArray()
+        }
+    }
+    return (this as TranslationPostBody).bytes.toByteArray()
+}
 
 /** Bounded, non-throwing observation of the factory client's unchanged requests and transport. */
 internal class LiveTranslationTimingObserver(private val pendingText: String) : EventListener.Factory {
@@ -46,25 +60,18 @@ internal class LiveTranslationTimingObserver(private val pendingText: String) : 
                 try {
                     val request = call.request()
                     val body = checkNotNull(request.body)
-                    check(request.method == "POST" && !body.isOneShot() && !body.isDuplex())
-                    check(body.contentLength() in 1..131_072)
-                    val buffer = Buffer()
-                    try {
-                        body.writeTo(buffer)
-                        val payload = JSONObject(buffer.readUtf8())
-                        val messages = payload.getJSONArray("messages")
-                        val user = messages.getJSONObject(messages.length() - 1)
-                        val regions = JSONArray(user.getString("content"))
-                        val matches = user.getString("role") == "user" && regions.length() == 1 &&
-                            regions.getJSONObject(0).getInt("id") == 1 &&
-                            regions.getJSONObject(0).getString("text") == pendingText &&
-                            (0 until messages.length()).all { messages.getJSONObject(it).get("content") is String }
-                        synchronized(this@LiveTranslationTimingObserver) {
-                            payloadChecks++
-                            payloadMatches = payloadMatches && matches
-                        }
-                    } finally {
-                        buffer.clear()
+                    check(request.method == "POST" && body.contentLength() in 1..131_072)
+                    val payload = JSONObject(body.translationBytesForObservation().toString(Charsets.UTF_8))
+                    val messages = payload.getJSONArray("messages")
+                    val user = messages.getJSONObject(messages.length() - 1)
+                    val regions = JSONArray(user.getString("content"))
+                    val matches = user.getString("role") == "user" && regions.length() == 1 &&
+                        regions.getJSONObject(0).getInt("id") == 1 &&
+                        regions.getJSONObject(0).getString("text") == pendingText &&
+                        (0 until messages.length()).all { messages.getJSONObject(it).get("content") is String }
+                    synchronized(this@LiveTranslationTimingObserver) {
+                        payloadChecks++
+                        payloadMatches = payloadMatches && matches
                     }
                 } catch (_: Exception) {
                     synchronized(this@LiveTranslationTimingObserver) { failures++ }

@@ -6,12 +6,25 @@ import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.database.models.toDomainChapter
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
+import eu.kanade.tachiyomi.data.translation.PageTranslator
+import eu.kanade.tachiyomi.data.translation.TranslationCache
+import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.toGlossaryKey
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import eu.kanade.tachiyomi.util.storage.findChildFileByUri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import mihon.core.archive.archiveReader
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.translation.service.TranslationPreferences
 import uy.kohesive.injekt.injectLazy
 
 /**
@@ -26,22 +39,126 @@ internal class DownloadPageLoader(
 ) : PageLoader(), NightPageSource {
 
     private val context: Application by injectLazy()
+    private val translationCache: TranslationCache by injectLazy()
+    private val translationManager: TranslationManager by injectLazy()
+    private val translationPreferences: TranslationPreferences by injectLazy()
+    private val pageTranslator by lazy { PageTranslator(context) }
+
+    @Volatile
+    private var loadedPages: List<ReaderPage> = emptyList()
+    private var storedController: StoredPageTranslationController? = null
+
+    /** Archives have no independent writable page URI. HTTP loose pages own selection work only. */
+    val selectedTranslationController: SelectedPageTranslationController?
+        get() = synchronized(this) {
+            if (source !is HttpSource || night?.chapterDir == null || isRecycled) {
+                return@synchronized null
+            }
+            storedController ?: StoredPageTranslationController(
+                owner = this,
+                owns = { page ->
+                    val target = page.sourcePage
+                    target.chapter === chapter && chapter.pageLoader === this &&
+                        loadedPages.any { it.sourcePage === target || it === target }
+                },
+                identity = { it.sourcePage.uri?.toString() },
+                resolve = ::resolveStoredPage,
+                completed = { stored ->
+                    pageTranslator.isPageTranslated(stored.chapterDir, checkNotNull(stored.pageFile.name))
+                },
+                pending = { page ->
+                    // Untouched chapters need no page inventory or translator construction.
+                    if (night?.chapterDir?.findFile(".yakuyomi")?.isDirectory == true) {
+                        resolveStoredPage(page)?.let { stored ->
+                            PageTranslator.hasPendingOcr(context, stored.chapterDir, stored.pageFile)
+                        } == true
+                    } else {
+                        false
+                    }
+                },
+                pendingEnabled = { translationPreferences.translationMasterEnabled.get() },
+                translate = { stored, manual ->
+                    val directory = stored.chapterDir
+                    val hadNight = translationManager.chapterHasNightBeforePage(directory)
+                    val outcome = pageTranslator.translateSinglePageDetailed(
+                        directory,
+                        manga.toGlossaryKey(),
+                        checkNotNull(stored.pageFile.name),
+                        if (manual) {
+                            translationPreferences.inpaintMethod.get()
+                        } else {
+                            translationManager.liveInpaintMethod()
+                        },
+                    )
+                    if (outcome.result == PageTranslator.SinglePageResult.TRANSLATED ||
+                        outcome.result == PageTranslator.SinglePageResult.PARTIAL ||
+                        (outcome.result == PageTranslator.SinglePageResult.SKIPPED && outcome.displayChanged)
+                    ) {
+                        translationCache.invalidate(manga.id)
+                        chapter.chapter.toDomainChapter()?.let {
+                            translationManager.queueNightAfterPage(manga, it, hadNight)
+                        }
+                    }
+                    outcome
+                },
+                refresh = { page, outcome ->
+                    withContext(Dispatchers.Main.immediate) {
+                        val target = page.sourcePage
+                        if (!isRecycled && chapter.pageLoader === this@DownloadPageLoader &&
+                            loadedPages.any { it.sourcePage === target || it === target }
+                        ) {
+                            val clearPreview = outcome?.result == PageTranslator.SinglePageResult.TRANSLATED ||
+                                outcome?.result == PageTranslator.SinglePageResult.PARTIAL ||
+                                (outcome?.result == PageTranslator.SinglePageResult.SKIPPED && outcome.displayChanged)
+                            val previewWasShowing = target.isOriginalPreview
+                            if (clearPreview) target.clearOriginalPreview()
+                            target.status = Page.State.Ready
+                            if (!clearPreview || !previewWasShowing) target.reload()
+                            if (page !== target) {
+                                page.status = Page.State.Ready
+                            }
+                        }
+                    }
+                },
+            ).also { storedController = it }
+        }
+
+    val isArchive: Boolean get() = synchronized(this) { archivePageLoader != null }
+
+    internal val looseChapterDir: UniFile?
+        get() = synchronized(this) { night?.chapterDir }
+
+    internal fun archiveCompletedPageIndices(): Set<Int>? {
+        val archive = synchronized(this) { archivePageLoader } ?: return null
+        return archive.completedPageIndices()
+    }
+
+    private fun resolveStoredPage(page: ReaderPage): OnlineTranslatedPageLoader.StoredPage? {
+        val target = page.sourcePage
+        val directory = night?.chapterDir ?: return null
+        val uri = target.uri ?: return null
+        val file = directory.findChildFileByUri(uri) ?: return null
+        return OnlineTranslatedPageLoader.StoredPage(directory, file)
+    }
 
     /**
      * 夜讀顯示端（檔位查找、檔名快取、每頁送出的檔名）：stream lambda 每次解碼都經它決定送夜讀檔還是原圖 →
      * 切換開關或檔位後 reload 立即生效。
      */
-    private val night = NightPageStreams()
+    @Volatile
+    private var night: NightPageStreams? = NightPageStreams()
 
+    private val pageListMutex = Mutex()
     private var archivePageLoader: ArchivePageLoader? = null
 
     /** 壓縮檔章（CBZ…）不支援夜讀：夜讀檔要逐檔落在 `<章>/.yakuyomi/`，壓縮檔內取不到。 */
     override val nightStreams: NightPageStreams?
-        get() = night.takeIf { archivePageLoader == null }
+        get() = synchronized(this) { night }
 
     override var isLocal: Boolean = true
 
-    override suspend fun getPages(): List<ReaderPage> {
+    override suspend fun getPages(): List<ReaderPage> = pageListMutex.withLock {
+        synchronized(this) { check(!isRecycled) }
         val dbChapter = chapter.chapter
         val chapterPath = downloadProvider.findReadableDownloadedChapterDir(
             dbChapter.name,
@@ -50,22 +167,48 @@ internal class DownloadPageLoader(
             manga.title,
             source,
         )
-        return if (chapterPath?.isFile == true) {
-            getPagesFromArchive(chapterPath)
-        } else {
-            night.chapterDir = chapterPath?.takeIf { it.isDirectory }
-            getPagesFromDirectory()
+        val file = chapterPath?.takeIf { it.isFile }
+        currentCoroutineContext().ensureActive()
+        synchronized(this) { check(!isRecycled) }
+        val candidate = file?.let { ArchivePageLoader(it.archiveReader(context)) }
+        var installed = false
+        try {
+            val nextNight = if (candidate == null) {
+                NightPageStreams().apply { chapterDir = chapterPath?.takeIf { it.isDirectory } }
+            } else {
+                null
+            }
+            val pages = candidate?.getPages() ?: getPagesFromDirectory(checkNotNull(nextNight))
+            currentCoroutineContext().ensureActive()
+            val previous = synchronized(this) {
+                check(!isRecycled)
+                // Revoke the old selection but let its writes drain on the same controller as the new pages.
+                storedController?.stop()
+                loadedPages = pages
+                night = nextNight
+                val old = archivePageLoader
+                archivePageLoader = candidate
+                installed = true
+                old
+            }
+            previous?.recycle()
+            pages
+        } finally {
+            if (!installed) candidate?.recycle()
         }
     }
 
     override fun recycle() {
-        super.recycle()
-        archivePageLoader?.recycle()
-    }
-
-    private suspend fun getPagesFromArchive(file: UniFile): List<ReaderPage> {
-        val loader = ArchivePageLoader(file.archiveReader(context)).also { archivePageLoader = it }
-        return loader.getPages()
+        val previous = synchronized(this) {
+            if (isRecycled) return
+            super.recycle()
+            storedController?.recycle()
+            storedController = null
+            loadedPages = emptyList()
+            night = null
+            archivePageLoader.also { archivePageLoader = null }
+        }
+        previous?.recycle()
     }
 
     /**
@@ -73,7 +216,7 @@ internal class DownloadPageLoader(
      * `UniFile.fromUri` 建出的物件 **parentFile 為 null**（只有 file:// 的 RawFile 拿得到 parent），所以不能只靠
      * parentFile；退化才試它。頁檔名要時才算（SAF 上取名字是一次查詢）、算一次就快取；開關關著時連名字都不取。
      */
-    private fun getPagesFromDirectory(): List<ReaderPage> {
+    private fun getPagesFromDirectory(night: NightPageStreams): List<ReaderPage> {
         val pages = downloadManager.buildPageList(source, manga, chapter.chapter.toDomainChapter()!!)
         return pages.map { page ->
             val uri = page.uri ?: Uri.EMPTY
@@ -92,7 +235,7 @@ internal class DownloadPageLoader(
     }
 
     override suspend fun loadPage(page: ReaderPage) {
-        archivePageLoader?.loadPage(page)
+        synchronized(this) { archivePageLoader }?.loadPage(page)
     }
 
     /**
@@ -113,6 +256,13 @@ internal class DownloadPageLoader(
      * 設 Ready 同樣是真轉換、會重 decode；最壞情況（本已 Ready）才不重畫，不致出錯。
      */
     override fun retryPage(page: ReaderPage) {
-        page.status = Page.State.Ready
+        if (isRecycled) return
+        val target = page.sourcePage
+        target.status = Page.State.Ready
+        target.reload()
+        if (page !== target) {
+            page.status = Page.State.Ready
+            page.reload()
+        }
     }
 }

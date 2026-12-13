@@ -33,6 +33,8 @@ data class TranslationItem(
     val paused: Boolean = false,
     /** Safe cause for an ERROR snapshot; no raw exception or server-reflected text. */
     val failureCode: TranslationFailureCode? = null,
+    /** Validated HTTP status code (100..599) when failure came from HTTP status; never a body/URL. */
+    val failureHttpCode: Int? = null,
 ) {
     enum class Status {
         QUEUE, // 排隊中
@@ -52,6 +54,9 @@ data class TranslationItem(
 
     /** 這一項所屬的「整本 × pool」鍵（佇列頁的分組、整本暫停都以此為單位）。 */
     val poolKey: QueuePoolKey get() = QueuePoolKey(manga.id, kind.night)
+
+    internal fun isQueuePaused(poolPaused: Boolean, pausedMangas: Set<QueuePoolKey>): Boolean =
+        status == Status.QUEUE && (paused || poolPaused || poolKey in pausedMangas)
 }
 
 /**

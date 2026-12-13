@@ -80,6 +80,11 @@ class NewUpdateScreenModel(
 
     fun installUpdate() {
         val apkFile = AppUpdateDownloadJob.updateApk(context)
+        if (!AppUpdateDownloadJob.validateUpdateApk(context, apkFile)) {
+            apkFile.delete()
+            mutableState.update { it.copy(downloadProgress = 0, stage = Stage.Failed) }
+            return
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(apkFile.getUriCompat(context), ExtensionInstaller.APK_MIME)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION

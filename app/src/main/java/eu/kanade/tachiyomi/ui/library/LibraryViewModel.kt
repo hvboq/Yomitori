@@ -19,8 +19,8 @@ import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.translation.TranslationCache
+import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.util.chapter.getNextUnread
 import eu.kanade.tachiyomi.util.removeCovers
 import kotlinx.coroutines.flow.Flow
@@ -45,6 +45,7 @@ import mihon.domain.library.model.search.QueryNode
 import mihon.feature.library.matches
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
+import tachiyomi.core.common.storage.deleteWithoutFollowingLinks
 import tachiyomi.core.common.util.lang.compareToWithCollator
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
@@ -71,6 +72,7 @@ import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.domain.track.interactor.GetTracksPerManga
 import tachiyomi.domain.track.model.Track
+import tachiyomi.source.local.io.LocalSourceFileSystem
 import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -97,9 +99,12 @@ class LibraryViewModel(
     private val downloadManager: DownloadManager = Injekt.get(),
     private val downloadCache: DownloadCache = Injekt.get(),
     private val translationCache: TranslationCache = Injekt.get(),
-    private val storageManager: StorageManager = Injekt.get(),
+    storageManager: StorageManager = Injekt.get(),
     private val trackerManager: TrackerManager = Injekt.get(),
+    private val translationManager: TranslationManager = Injekt.get(),
 ) : StateViewModel<LibraryViewModel.State>(State()) {
+
+    private val localFiles = LocalSourceFileSystem(storageManager)
 
     // Yakuyomi：書庫載入時間點（診斷紀錄開著才有；關著是 null，下面的 ?. 都跳過）。要寫在 init 之前：
     // init 開的協程會呼叫 getFavoritesFlow()，那時這個欄位必須已經有值。
@@ -633,20 +638,17 @@ class LibraryViewModel(
 
             if (deleteChapters) {
                 mangas.forEach { manga ->
-                    val source = sourceManager.get(manga.source)
-                    if (source is HttpSource) {
-                        downloadManager.deleteManga(manga, source)
-                    } else if (manga.isLocal() && manga.url.isNotBlank()) {
-                        // Yakuyomi：擷取存 local 的漫畫 → 刪 <local>/<manga.url> 整夾。
-                        // manga.url 對 local 來源＝該漫畫資料夾名（見 LocalSource.getSearchManga）。
-                        // UniFile.delete() 對目錄為遞迴刪除；null-safe + 非空 url 防誤刪 local 根。
-                        val mangaDir = storageManager.getLocalSourceDirectory()
-                            ?.findFile(manga.url)
-                            ?.takeIf { it.isDirectory }
-                        if (mangaDir != null) {
-                            mangaDir.delete()
+                    if (manga.isLocal()) {
+                        if (manga.url.isNotBlank()) {
+                            translationManager.cancelActiveMangaForDeletion(manga.id)
+                            localFiles.getMangaDirectory(manga.url)?.deleteWithoutFollowingLinks()
+                            translationManager.forgetMangaOutputs(manga.id)
                             translationCache.invalidate(manga.id)
+                            translationManager.nightStorage.forgetManga(manga)
                         }
+                    } else {
+                        val source = sourceManager.getOrStub(manga.source)
+                        downloadManager.deleteManga(manga, source)
                     }
                 }
             }

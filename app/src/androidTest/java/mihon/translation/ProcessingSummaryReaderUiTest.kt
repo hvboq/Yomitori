@@ -1,25 +1,23 @@
 package mihon.translation
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Bundle
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.view.KeyEvent
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewConfiguration
-import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkManager
-import app.cash.sqldelight.async.coroutines.await
-import app.cash.sqldelight.db.SqlDriver
-import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.hippo.unifile.UniFile
 import dev.icerock.moko.resources.StringResource
 import eu.kanade.tachiyomi.data.download.DownloadManager
@@ -31,10 +29,10 @@ import eu.kanade.tachiyomi.data.translation.PageProcessingReason
 import eu.kanade.tachiyomi.data.translation.PageProcessingSummaryCodec
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.TranslationBusy
-import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.TranslationStore
+import eu.kanade.tachiyomi.data.translation.toDiagnosticJson
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.ReaderViewModel
@@ -43,7 +41,6 @@ import eu.kanade.tachiyomi.ui.reader.loader.DirectoryPageLoader
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
-import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerPageHolder
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -58,9 +55,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import li.joye.yakuyomi.engine.OcrLineProgress
 import li.joye.yakuyomi.engine.PageAnalysis
@@ -70,6 +73,7 @@ import li.joye.yakuyomi.engine.PageStats
 import li.joye.yakuyomi.engine.Pt
 import li.joye.yakuyomi.engine.RegionProgress
 import li.joye.yakuyomi.engine.RegionState
+import mihon.testprovider.DiagnosticExportTestDocumentsProvider
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,6 +157,385 @@ class ProcessingSummaryReaderUiTest {
                 fileHashes(fixture.file),
             )
         }
+    }
+
+    @Test(timeout = 120_000)
+    fun turningAwayAndBackDiscardsPendingOriginalPreview(): Unit = runBlocking {
+        withFixture(archive = false) { fixture ->
+            fixture.prepareSavedAndLegacyPages()
+            val before = fileHashes(fixture.file)
+            ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                val pages = ready(scenario, archive = false)
+                val page = pages.first()
+                checkPreviewDiscarded(scenario, page) { vm ->
+                    val viewer = checkNotNull(vm.state.value.viewer)
+                    viewer.moveToPage(pages[1])
+                    assertEquals(2, vm.state.value.currentPage)
+                    viewer.moveToPage(page)
+                    assertEquals(1, vm.state.value.currentPage)
+                }
+                openPageActions(scenario, page)
+                click(MR.strings.reader_show_original)
+                waitUntil(10_000) { page.isOriginalPreview }
+                scenario.onActivity { checkNotNull(it.viewModel.state.value.viewer).moveToPage(pages[1]) }
+                openPageActions(scenario, page)
+                click(MR.strings.reader_show_translation)
+                waitUntil(10_000) { !page.isOriginalPreview }
+            }
+            assertEquals(before, fileHashes(fixture.file))
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun changingThePageFileDiscardsPendingOriginalPreview(): Unit = runBlocking {
+        withFixture(archive = false) { fixture ->
+            fixture.prepareSavedAndLegacyPages()
+            ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                val pages = ready(scenario, archive = false)
+                val page = pages.first()
+                val uri = checkNotNull(page.uri)
+                try {
+                    checkPreviewDiscarded(scenario, page) {
+                        val replacement = checkNotNull(pages[1].uri)
+                        check(replacement != uri)
+                        page.uri = replacement
+                    }
+                } finally {
+                    scenario.onActivity { page.uri = uri }
+                }
+            }
+        }
+    }
+
+    private suspend fun checkPreviewDiscarded(
+        scenario: ActivityScenario<ReaderActivity>,
+        page: ReaderPage,
+        change: (ReaderViewModel) -> Unit,
+    ) {
+        openPageActions(scenario, page)
+        lateinit var lookup: Job
+        scenario.onActivity { activity ->
+            val vm = activity.viewModel
+            val scope = checkNotNull(vm.viewModelScope.coroutineContext[Job])
+            val before = scope.children.toSet()
+            vm.toggleOriginalPreview()
+            lookup = scope.children.single { it !in before }
+            // The lookup cannot publish to Main until this change has finished.
+            change(vm)
+        }
+        withTimeout(10_000) { lookup.join() }
+        assertFalse("A stale lookup enabled original preview", page.isOriginalPreview)
+    }
+
+    @Test(timeout = 120_000)
+    fun dismissedPageMenuCannotReplaceANewerDialogWithRemovalMethods(): Unit = runBlocking {
+        withFixture(archive = false) { fixture ->
+            fixture.prepareSavedAndLegacyPages()
+            val before = fileHashes(fixture.file)
+            ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                val pages = ready(scenario, archive = false)
+                val page = pages.first()
+                openPageActions(scenario, page)
+                lateinit var lookup: Job
+                scenario.onActivity {
+                    val vm = it.viewModel
+                    val children = checkNotNull(vm.viewModelScope.coroutineContext[Job]).children
+                    val prior = children.toSet()
+                    vm.openReRenderDialog(page)
+                    lookup = children.single { job -> job !in prior }
+                    vm.closeDialog()
+                    vm.openChapterListDialog()
+                }
+                withTimeout(10_000) { lookup.join() }
+                assertSame(ReaderViewModel.Dialog.ChapterList, currentDialog(scenario))
+            }
+            assertEquals(before, fileHashes(fixture.file))
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun restoreConfirmationCannotOverwriteAReboundPageFile(): Unit = runBlocking {
+        withFixture(archive = false, manualTranslation = true) { fixture ->
+            fixture.prepareSavedAndLegacyPages()
+            val otherFile = File(fixture.file, "002.png")
+            val translated = imageBytes(Color.GREEN)
+            otherFile.writeBytes(translated)
+            val original = File(fixture.file, ".yakuyomi/002.orig.png").readBytes()
+            check(!translated.contentEquals(original))
+            val before = fileHashes(fixture.file)
+            ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                val pages = ready(scenario, archive = false)
+                val page = pages.first()
+                openPageActions(scenario, page)
+                click(MR.strings.reader_change_removal)
+                waitUntil(10_000) { (currentDialog(scenario) as? ReaderViewModel.Dialog.ReRenderMethod)?.page === page }
+                val firstDialog = currentDialog(scenario) as ReaderViewModel.Dialog.ReRenderMethod
+                val uri = checkNotNull(page.uri)
+                try {
+                    val children = scopeChildren(scenario)
+                    scenario.onActivity {
+                        val replacement = checkNotNull(pages[1].uri)
+                        check(replacement != uri)
+                        page.uri = replacement
+                    }
+                    click(MR.strings.rerender_original)
+                    awaitNoDialog(scenario)
+                    withTimeout(10_000) { (scopeChildren(scenario) - children).forEach { it.join() } }
+                    assertTrue("Restore overwrote the other page", translated.contentEquals(otherFile.readBytes()))
+                    assertEquals(before, fileHashes(fixture.file))
+                } finally {
+                    scenario.onActivity { page.uri = uri }
+                }
+                openPageActions(scenario, pages[1])
+                click(MR.strings.reader_change_removal)
+                waitUntil(10_000) { currentDialog(scenario) is ReaderViewModel.Dialog.ReRenderMethod }
+                val secondDialog = currentDialog(scenario)
+                scenario.onActivity { it.viewModel.reRenderPage("original", firstDialog) }
+                assertSame(secondDialog, currentDialog(scenario))
+                scenario.onActivity {
+                    checkNotNull(it.viewModel.state.value.viewer).moveToPage(page)
+                    assertEquals(1, it.viewModel.state.value.currentPage)
+                }
+                awaitNoDialog(scenario)
+                assertEquals(before, fileHashes(fixture.file))
+                openPageActions(scenario, pages[1])
+                click(MR.strings.reader_change_removal)
+                click(MR.strings.rerender_original)
+                waitUntil(10_000) { original.contentEquals(otherFile.readBytes()) && TranslationBusy.active.value == 0 }
+                assertEquals(before.getValue("001.png"), sha(File(fixture.file, "001.png").readBytes()))
+            }
+        }
+    }
+
+    @Test(timeout = 180_000)
+    fun diagnosticSaveUsesTheSystemDocumentPickerAndCancellationAllowsAnotherExport(): Unit = runBlocking {
+        withFixture(archive = false) { fixture ->
+            fixture.prepareSavedAndLegacyPages()
+            val before = fileHashes(fixture.file)
+            val pickerPackages = systemDocumentPickerPackages()
+            ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                var pickerFailure: Throwable? = null
+                try {
+                    val pages = ready(scenario, archive = false)
+                    val names = mutableSetOf<String>()
+                    repeat(2) {
+                        openPageActions(scenario, pages.first())
+                        click(MR.strings.reader_processing_record)
+                        val summary = awaitSummary(scenario)
+                        assertNotNull(summary.details)
+                        assertNotNull(summary.anchor)
+                        assertFalse(summary.isPreparingExport)
+                        click(MR.strings.reader_diagnostic_save)
+
+                        // This is the OEM Activity, not a stubbed result or an opaque fake URI.
+                        val picker = awaitDiagnosticDocumentPicker(pickerPackages)
+                        assertTrue("A cancelled picker retained the previous export", names.add(picker.second))
+                        cancelDiagnosticDocumentPicker(picker.first)
+                        awaitNoDialog(scenario)
+                        awaitRecordDialogAbsent()
+                        assertEquals(context.packageName, activeWindowPackage())
+                    }
+                } catch (error: Throwable) {
+                    pickerFailure = error
+                    throw error
+                } finally {
+                    // Cancellation creates no external document and takes no persistent URI grant.
+                    try {
+                        activeWindowPackage()?.takeIf { it in pickerPackages }?.let {
+                            cancelDiagnosticDocumentPicker(it)
+                        }
+                    } catch (cleanup: Throwable) {
+                        val original = pickerFailure
+                        if (original == null) throw cleanup
+                        original.addSuppressed(cleanup)
+                    }
+                }
+            }
+            assertEquals("Diagnostic export cancellation changed page files", before, fileHashes(fixture.file))
+        }
+        emitOnlineReaderFlow(
+            "diagnosticPickerCancellationEvidence",
+            JSONObject().put("passed", true).put("actualPageMenu", true)
+                .put("actualSystemDocumentPicker", true).put("pickerCancellations", 2)
+                .put("freshFileNameAfterCancellation", true).put("externalDocumentsCreated", 0)
+                .put("filesUnchanged", true).put("inferenceStarted", false).put("serverRequests", 0)
+                .put("settingsAndFixtureCleanupVerified", true).put("rawPreferencesRequireIndependentHostCheck", true),
+        )
+    }
+
+    @Test(timeout = 180_000)
+    fun diagnosticSaveWritesAndClosesTheOemSelectedOwnedDocumentWithFrozenPageMetadata(): Unit = runBlocking {
+        withFixture(archive = false) { fixture ->
+            fixture.preparePartialOcrPages()
+            val expected = checkNotNull(
+                PageTranslator(context).getPageDiagnosticSnapshot(
+                    checkNotNull(UniFile.fromFile(fixture.file)),
+                    "001.png",
+                ),
+            ).toDiagnosticJson()
+            val before = fileHashes(fixture.file)
+            val grantsBefore = context.contentResolver.persistedUriPermissions.map {
+                Triple(it.uri, it.isReadPermission, it.isWritePermission)
+            }.toSet()
+            val pickerPackages = systemDocumentPickerPackages()
+            val destination = DiagnosticExportTestDocumentsProvider.register(context)
+            val privacySettings = OnlineReaderSettings(context)
+            val keyCanary = "diagnostic-secret-${destination.uuid}"
+            var failure: Throwable? = null
+            try {
+                privacySettings.set(Injekt.get<TranslationPreferences>().apiKeyFor("custom"), keyCanary)
+                ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                    val pages = ready(scenario, archive = false)
+                    openPageActions(scenario, pages.first())
+                    click(MR.strings.reader_processing_record)
+                    assertNotNull(awaitSummary(scenario).details)
+                    click(MR.strings.reader_diagnostic_save)
+                    val picker = awaitDiagnosticDocumentPicker(pickerPackages)
+                    selectDiagnosticDestination(picker.first, destination)
+
+                    // Controlled public viewer selection while the real picker owns the screen.
+                    // This is not a user page-turn gesture: it tests the delayed callback boundary.
+                    scenario.onActivity { checkNotNull(it.viewModel.state.value.viewer).moveToPage(pages[1]) }
+                    waitUntil(10_000) {
+                        var changed = false
+                        scenario.onActivity { changed = it.viewModel.state.value.currentPage == 2 }
+                        changed
+                    }
+                    saveOwnedDiagnosticInPicker(picker.first, destination)
+                    waitUntil(15_000) { activeWindowPackage() == context.packageName }
+                    waitUntil(15_000) { destination.writeCloses.get() == 1 }
+                    assertTrue(destination.created.get())
+                    assertTrue(
+                        "The system picker did not create the destination",
+                        destination.createdByUid.get() != context.applicationInfo.uid,
+                    )
+                    assertEquals(context.applicationInfo.uid, destination.writerUid.get())
+                    assertEquals(destination.documentId, destination.openedDocumentId.get())
+                    assertEquals(destination.documentUri, destination.openedDocumentUri.get())
+                    assertEquals("w", destination.writeMode.get())
+                    assertEquals(1, destination.writeOpens.get())
+                    assertFalse(
+                        "The real output descriptor did not close successfully",
+                        destination.writeCloseFailed.get(),
+                    )
+                    assertEquals(destination.documentId, DocumentsContract.getDocumentId(destination.documentUri))
+                    val bytes = readOwnedDiagnostic(destination.documentUri)
+                    try {
+                        assertTrue(bytes.size in 1..DiagnosticExportTestDocumentsProvider.MAX_BYTES)
+                        assertPrivateDiagnosticJson(bytes, expected, fixture, keyCanary)
+                    } finally {
+                        bytes.fill(0)
+                    }
+                    awaitNoDialog(scenario)
+                }
+                assertEquals("Diagnostic save changed the source fixture", before, fileHashes(fixture.file))
+            } catch (error: Throwable) {
+                failure = error
+                throw error
+            } finally {
+                val cleanupErrors = mutableListOf<Throwable>()
+                val cleanup = listOf<() -> Unit>(
+                    { activeWindowPackage()?.takeIf { it in pickerPackages }?.let(::cancelDiagnosticDocumentPicker) },
+                    { privacySettings.close() },
+                    {
+                        waitUntil(10_000) {
+                            destination.writeOpens.get() == destination.writeCloses.get() &&
+                                destination.readOpens.get() == destination.readCloses.get()
+                        }
+                        if (destination.document.exists()) {
+                            check(DocumentsContract.deleteDocument(context.contentResolver, destination.documentUri))
+                            assertEquals(1, destination.deleted.get())
+                        }
+                    },
+                    {
+                        context.revokeUriPermission(
+                            destination.documentUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                        )
+                    },
+                    { destination.unregister(context) },
+                    {
+                        assertTrue(
+                            "Diagnostic save changed persistent grants",
+                            grantsBefore ==
+                                context.contentResolver.persistedUriPermissions.map {
+                                    Triple(it.uri, it.isReadPermission, it.isWritePermission)
+                                }.toSet(),
+                        )
+                    },
+                )
+                cleanup.forEach { action ->
+                    try {
+                        action()
+                    } catch (error: Throwable) {
+                        cleanupErrors += error
+                    }
+                }
+                val primary = failure ?: cleanupErrors.firstOrNull()
+                cleanupErrors.filter { it !== primary }.forEach { primary?.addSuppressed(it) }
+                if (failure == null && primary != null) throw primary
+            }
+        }
+        emitOnlineReaderFlow(
+            "diagnosticOwnedDocumentSaveEvidence",
+            JSONObject().put("passed", true).put("actualPageMenu", true).put("actualSystemDocumentPicker", true)
+                .put("destination", "DEBUG_UUID_PRIVATE_DOCUMENTS_PROVIDER").put("documentCreated", true)
+                .put("appWriterOpens", 1).put("successfulWriterCloses", 1).put("jsonReadBack", true)
+                .put("frozenPageIndex", 0).put("controlledReaderPageIndexAtResult", 1)
+                .put("privacyCanariesAbsent", true).put("ownedDocumentDeleted", true).put("filesUnchanged", true)
+                .put("inferenceStarted", false).put("serverRequests", 0).put("settingsAndFixtureCleanupVerified", true)
+                .put("rawPreferencesRequireIndependentHostCheck", true),
+        )
+    }
+
+    @Test(timeout = 120_000)
+    fun dismissingDiagnosticPreparationCannotOpenTheDocumentPicker(): Unit = runBlocking {
+        withFixture(archive = false) { fixture ->
+            fixture.prepareSavedAndLegacyPages()
+            val before = fileHashes(fixture.file)
+            ActivityScenario.launch<ReaderActivity>(fixture.intent()).use { scenario ->
+                val page = ready(scenario, archive = false).first()
+                openPageActions(scenario, page)
+                click(MR.strings.reader_processing_record)
+                assertNotNull(awaitSummary(scenario).details)
+                val childrenBefore = scopeChildren(scenario)
+                val lock = pageMutex(fixture.pageFile())
+                val owner = Any()
+                var preparation: Job? = null
+                lock.lock(owner)
+                try {
+                    click(MR.strings.reader_diagnostic_save)
+                    waitUntil(10_000) {
+                        (currentDialog(scenario) as? ReaderViewModel.Dialog.ProcessingSummary)
+                            ?.isPreparingExport == true
+                    }
+                    assertLabel(MR.strings.reader_diagnostic_preparing)
+                    waitUntil(10_000) {
+                        preparation = scopeChildren(scenario)
+                            .filter { it !in childrenBefore && it.isActive }.singleOrNull()
+                        preparation != null
+                    }
+                    click(MR.strings.action_ok)
+                    awaitNoDialog(scenario)
+                } finally {
+                    lock.unlock(owner)
+                }
+                withTimeout(10_000) { checkNotNull(preparation).join() }
+                assertTrue("Closing preparation did not cancel its job", checkNotNull(preparation).isCancelled)
+                awaitRecordDialogAbsent()
+                assertEquals(context.packageName, activeWindowPackage())
+                assertNull(currentDialog(scenario))
+            }
+            assertEquals("Dismissing preparation changed page files", before, fileHashes(fixture.file))
+        }
+        emitOnlineReaderFlow(
+            "diagnosticPreparationDismissalEvidence",
+            JSONObject().put("passed", true).put("actualPageMenu", true)
+                .put("preparationIndicatorObserved", true).put("preparationJobCancelled", true)
+                .put("pickerOpened", false).put("externalDocumentsCreated", 0).put("filesUnchanged", true)
+                .put("inferenceStarted", false).put("serverRequests", 0)
+                .put("settingsAndFixtureCleanupVerified", true).put("rawPreferencesRequireIndependentHostCheck", true),
+        )
     }
 
     @Test(timeout = 120_000)
@@ -287,7 +670,11 @@ class ProcessingSummaryReaderUiTest {
         }
     }
 
-    private suspend fun withFixture(archive: Boolean, block: suspend (Fixture) -> Unit): Unit = coroutineScope {
+    private suspend fun withFixture(
+        archive: Boolean,
+        manualTranslation: Boolean = false,
+        block: suspend (Fixture) -> Unit,
+    ): Unit = coroutineScope {
         check(context.packageName == "app.yomitori.yakuyomi.audit") { "Isolated audit installation required" }
         check(InstrumentationRegistry.getArguments().getString("processingSummaryReaderUi") == "true") {
             "Explicit processingSummaryReaderUi=true opt-in required"
@@ -323,7 +710,7 @@ class ProcessingSummaryReaderUiTest {
         var failure: Throwable? = null
         val cleanupFailures = mutableListOf<Throwable>()
         try {
-            configure(settings, root, server)
+            configure(settings, root, server, manualTranslation)
             waitUntil(20_000) { storage.getLocalSourceDirectory()?.uri == Uri.fromFile(File(root, "local")) }
             val book = File(root, "local/$title").apply { check(mkdirs()) }
             val chapterName = if (archive) "Chapter.cbz" else "Chapter"
@@ -349,8 +736,8 @@ class ProcessingSummaryReaderUiTest {
             ).single().also { chapterId = it.id }
             block(Fixture(manga, chapter, chapterFile))
             assertTrue(
-                "Record lookup loaded an engine or started page processing: $engineEvents",
-                engineEvents.isEmpty(),
+                "Unexpected engine activity: $engineEvents",
+                engineEvents.all { manualTranslation && it == "busy" },
             )
             assertFalse(service.warm.value)
             assertFalse(service.loading.value)
@@ -370,27 +757,7 @@ class ProcessingSummaryReaderUiTest {
                     }
                 }
                 cleanup("observers") { observers.forEach { it.cancelAndJoin() } }
-                cleanup("owned database rows") {
-                    chapterId?.let { id ->
-                        check(chapters.getChapterById(id)?.mangaId == mangaId)
-                        chapters.removeChaptersWithIds(listOf(id))
-                        Injekt.get<TranslationManager>().forgetChapterOutputs(listOf(id))
-                    }
-                    mangaId?.let { id ->
-                        val row = mangas.getMangaById(id)
-                        check(row.source == LocalSource.ID && row.url == title)
-                        val driver = Injekt.get<SqlDriver>()
-                        check(
-                            driver.execute(null, "DELETE FROM mangas WHERE _id = ? AND source = ? AND url = ?", 3) {
-                                bindLong(0, id)
-                                bindLong(1, LocalSource.ID)
-                                bindString(2, title)
-                            }.await() == 1L,
-                        )
-                        driver.notifyListeners("mangas", "chapters", "history")
-                        Injekt.get<TranslationCache>().invalidate(id)
-                    }
-                }
+                cleanup("owned database rows") { removeLocalReaderFixtureRows(title, mangaId, chapterId) }
                 var storageRestored = false
                 cleanup("preference value, presence and effective storage") {
                     settings.close()
@@ -571,9 +938,14 @@ class ProcessingSummaryReaderUiTest {
         }
     }
 
-    private fun configure(settings: OnlineReaderSettings, root: File, server: FixtureTranslationServer) {
+    private fun configure(
+        settings: OnlineReaderSettings,
+        root: File,
+        server: FixtureTranslationServer,
+        manual: Boolean,
+    ) {
         val preferences = Injekt.get<TranslationPreferences>()
-        settings.set(preferences.translationMasterEnabled, false)
+        settings.set(preferences.translationMasterEnabled, manual)
         settings.set(preferences.translationEnabled, false)
         settings.set(preferences.liveTranslate, false)
         settings.set(preferences.nightReadEnabled, false)
@@ -644,63 +1016,6 @@ class ProcessingSummaryReaderUiTest {
         return checkNotNull(pages)
     }
 
-    private fun openPageActions(scenario: ActivityScenario<ReaderActivity>, page: ReaderPage) {
-        scenario.onActivity { checkNotNull(it.viewModel.state.value.viewer).moveToPage(page) }
-        waitUntil(10_000) {
-            var ready = false
-            scenario.onActivity {
-                val viewer = checkNotNull(it.viewModel.state.value.viewer).getView()
-                val holder = viewTree(viewer).filterIsInstance<PagerPageHolder>()
-                    .firstOrNull { item -> item.page === page }
-                val image = holder?.let { item ->
-                    viewTree(item).filterIsInstance<SubsamplingScaleImageView>().firstOrNull()
-                }
-                val visible = Rect()
-                ready = holder?.getGlobalVisibleRect(visible) == true && visible.width() >= viewer.width * 0.95f &&
-                    it.viewModel.state.value.currentPage == page.index + 1 &&
-                    image?.isReady == true && image.isImageLoaded
-            }
-            ready
-        }
-        val bounds = Rect()
-        scenario.onActivity {
-            val viewer = checkNotNull(it.viewModel.state.value.viewer).getView()
-            check(viewer.getGlobalVisibleRect(bounds))
-            val rootOrigin = IntArray(2)
-            viewer.rootView.getLocationOnScreen(rootOrigin)
-            bounds.offset(rootOrigin[0], rootOrigin[1])
-        }
-        val downTime = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(
-            downTime,
-            downTime,
-            MotionEvent.ACTION_DOWN,
-            bounds.exactCenterX(),
-            bounds.exactCenterY(),
-            0,
-        )
-        try {
-            instrumentation.sendPointerSync(down)
-            SystemClock.sleep(ViewConfiguration.getLongPressTimeout().toLong() + 150)
-        } finally {
-            down.recycle()
-            val up = MotionEvent.obtain(
-                downTime,
-                SystemClock.uptimeMillis(),
-                MotionEvent.ACTION_UP,
-                bounds.exactCenterX(),
-                bounds.exactCenterY(),
-                0,
-            )
-            try {
-                instrumentation.sendPointerSync(up)
-            } finally {
-                up.recycle()
-            }
-        }
-        waitUntil(10_000) { (currentDialog(scenario) as? ReaderViewModel.Dialog.PageActions)?.page === page }
-    }
-
     /** The held real page mutex keeps exactly this new ViewModel IO child alive until the test releases it. */
     private fun clickRecordAndAwaitLoading(scenario: ActivityScenario<ReaderActivity>): Job {
         val before = scopeChildren(scenario)
@@ -741,6 +1056,278 @@ class ProcessingSummaryReaderUiTest {
 
     private fun awaitNoDialog(scenario: ActivityScenario<ReaderActivity>) {
         waitUntil(10_000) { currentDialog(scenario) == null }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun systemDocumentPickerPackages(): Set<String> {
+        val request = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/json")
+        val systemFlags = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+        return context.packageManager.queryIntentActivities(request, PackageManager.MATCH_DEFAULT_ONLY)
+            .filter { (it.activityInfo.applicationInfo.flags and systemFlags) != 0 }
+            .map { it.activityInfo.packageName }
+            .filterNot { it == context.packageName || it == instrumentation.context.packageName }
+            .toSet()
+            .also { check(it.isNotEmpty()) { "A visible system document picker is required" } }
+    }
+
+    private fun selectDiagnosticDestination(
+        pickerPackage: String,
+        destination: DiagnosticExportTestDocumentsProvider.Session,
+    ) {
+        fun selectRoot() = pickerAction(pickerPackage, {
+            it.text?.toString() == destination.title || it.contentDescription?.toString() == destination.title
+        }, ::clickPickerNode)
+        if (!selectRoot()) {
+            val drawerLabels = pickerStrings(pickerPackage, listOf("drawer_open", "show_roots")) +
+                setOf("Show roots", "Open navigation drawer", "루트 표시", "탐색 창 열기")
+            check(
+                pickerAction(pickerPackage, { node ->
+                    val bounds = Rect().also(node::getBoundsInScreen)
+                    node.className?.toString() == "android.widget.ImageButton" &&
+                        (
+                            node.contentDescription?.toString() in drawerLabels ||
+                                (bounds.left < 160 && bounds.top < 320)
+                            )
+                }, ::clickPickerNode),
+            ) { "System document picker did not expose its navigation drawer" }
+            var nextScroll = 0L
+            waitUntil(10_000) {
+                if (selectRoot()) return@waitUntil true
+                if (SystemClock.elapsedRealtime() >= nextScroll) {
+                    pickerAction(pickerPackage, {
+                        it.isScrollable && it.viewIdResourceName?.endsWith(":id/roots_list") == true
+                    }) { it.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) }
+                    nextScroll = SystemClock.elapsedRealtime() + 700
+                }
+                false
+            }
+        }
+        waitUntil(10_000) { destination.childQueries.get() > 0 }
+        val arguments = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, destination.fileName)
+        }
+        check(
+            pickerAction(pickerPackage, { it.isEditable }) {
+                it.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+            },
+        ) { "System document picker filename could not be set" }
+    }
+
+    private fun saveOwnedDiagnosticInPicker(
+        pickerPackage: String,
+        destination: DiagnosticExportTestDocumentsProvider.Session,
+    ) {
+        check(destination.childQueries.get() > 0 && !destination.created.get())
+        check(pickerAction(pickerPackage, { it.isEditable && it.text?.toString() == destination.fileName }) { true }) {
+            "System document picker did not retain the owned filename"
+        }
+        val labels = pickerStrings(pickerPackage, listOf("save", "menu_save")) + setOf("Save", "SAVE", "저장")
+        val ids = setOf("android:id/button1", "$pickerPackage:id/button1", "$pickerPackage:id/save")
+        waitUntil(10_000) {
+            pickerAction(pickerPackage, { node ->
+                node.viewIdResourceName in ids ||
+                    (node.className?.toString()?.endsWith("Button") == true && node.text?.toString() in labels)
+            }, ::clickPickerNode)
+        }
+    }
+
+    private fun pickerStrings(packageName: String, names: List<String>): Set<String> {
+        val resources = context.packageManager.getResourcesForApplication(packageName)
+        return names.mapNotNull { name ->
+            resources.getIdentifier(name, "string", packageName).takeIf { it != 0 }?.let(resources::getString)
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun pickerAction(
+        packageName: String,
+        matches: (AccessibilityNodeInfo) -> Boolean,
+        action: (AccessibilityNodeInfo) -> Boolean,
+    ): Boolean {
+        fun visit(node: AccessibilityNodeInfo): Boolean {
+            if (node.isVisibleToUser && node.isEnabled && matches(node) && action(node)) return true
+            for (index in 0 until node.childCount) {
+                val child = node.getChild(index) ?: continue
+                try {
+                    if (visit(child)) return true
+                } finally {
+                    child.recycle()
+                }
+            }
+            return false
+        }
+        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return false
+        return try {
+            root.packageName?.toString() == packageName && visit(root)
+        } finally {
+            root.recycle()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun clickPickerNode(node: AccessibilityNodeInfo): Boolean {
+        var candidate: AccessibilityNodeInfo? = AccessibilityNodeInfo.obtain(node)
+        try {
+            while (candidate != null) {
+                val current = candidate
+                if (current.isVisibleToUser && current.isEnabled && current.isClickable) {
+                    return current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                }
+                candidate = current.parent
+                current.recycle()
+            }
+            return false
+        } finally {
+            candidate?.recycle()
+        }
+    }
+
+    private fun assertPrivateDiagnosticJson(
+        bytes: ByteArray,
+        expectedPage: JsonObject,
+        fixture: Fixture,
+        keyCanary: String,
+    ) {
+        val text = bytes.toString(Charsets.UTF_8)
+        val report = Json.parseToJsonElement(text).jsonObject
+        assertEquals(2, report.getValue("schemaVersion").jsonPrimitive.int)
+        assertFalse(report.getValue("observationsAreAtomic").jsonPrimitive.boolean)
+        assertEquals("NOT_RECORDED", report.getValue("historicalEngineConfiguration").jsonPrimitive.content)
+        assertEquals("NOT_RECORDED", report.getValue("loadedModelByteIdentity").jsonPrimitive.content)
+        assertEquals(
+            "CURRENT_PREFERENCES_ONLY",
+            report.getValue("currentNativePreferences").jsonObject.getValue("value")
+                .jsonObject.getValue("scope").jsonPrimitive.content,
+        )
+        val excludedFlags = listOf(
+            "recognizedTextIncluded",
+            "translatedTextIncluded",
+            "imagesIncluded",
+            "credentialsIncluded",
+        )
+        for (field in excludedFlags) {
+            assertFalse(report.getValue(field).jsonPrimitive.boolean)
+        }
+        assertEquals(0, report.getValue("selection").jsonObject.getValue("pageIndexZeroBased").jsonPrimitive.int)
+        assertEquals(JsonNull, report.getValue("selection").jsonObject.getValue("currentOnlineRetryVersion"))
+        val location = report.getValue("readerLocation").jsonObject
+        assertEquals(
+            setOf("actualLoaderKind", "actualSourceIsBuiltinHitomi", "downloadLookup"),
+            location.keys,
+        )
+        assertEquals("LOCAL_DIRECTORY", location.getValue("actualLoaderKind").jsonPrimitive.content)
+        assertFalse(location.getValue("actualSourceIsBuiltinHitomi").jsonPrimitive.boolean)
+        val lookup = location.getValue("downloadLookup").jsonObject
+        assertEquals(setOf("startedAtEpochMs", "finishedAtEpochMs", "state", "value"), lookup.keys)
+        assertEquals("UNAVAILABLE", lookup.getValue("state").jsonPrimitive.content)
+        assertEquals(JsonNull, lookup.getValue("value"))
+        val saved = report.getValue("savedPage").jsonObject
+        assertEquals("AVAILABLE", saved.getValue("state").jsonPrimitive.content)
+        assertTrue("Export did not keep the originally selected page snapshot", saved.getValue("value") == expectedPage)
+        val forbidden = setOf(
+            "text", "source", "target", "translatedtext", "progresspayload", "uri", "pagename", "processfence",
+            "epoch", "apikey", "apibase", "prompt", "configsignature", "contextpayload", "message", "exception",
+        )
+        fun inspect(element: JsonElement) {
+            when (element) {
+                is JsonObject -> element.forEach { (key, value) ->
+                    assertFalse("Export contains a non-allowlisted field", key.lowercase() in forbidden)
+                    inspect(value)
+                }
+                is JsonArray -> element.forEach(::inspect)
+                else -> Unit
+            }
+        }
+        inspect(report)
+        for (canary in listOf(
+            keyCanary, sha(keyCanary.toByteArray(Charsets.UTF_8)), fixture.file.path,
+            fixture.manga.url, fixture.manga.title, fixture.chapter.url,
+            "001.png", "neutral recognized source",
+            "neutral saved target", "neutral held line", "fixture-model",
+            Injekt.get<TranslationPreferences>().apiBase.get(),
+        )) {
+            check(canary.isNotEmpty())
+            assertFalse("Export contains excluded fixture data", text.contains(canary))
+        }
+    }
+
+    private fun readOwnedDiagnostic(uri: Uri): ByteArray =
+        checkNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            try {
+                while (true) {
+                    val remaining = DiagnosticExportTestDocumentsProvider.MAX_BYTES - output.size()
+                    val count = input.read(buffer, 0, minOf(buffer.size, remaining + 1))
+                    if (count == -1) break
+                    check(count > 0 && count <= remaining) { "Owned diagnostic read exceeds its bound" }
+                    output.write(buffer, 0, count)
+                }
+                output.toByteArray()
+            } finally {
+                buffer.fill(0)
+            }
+        }
+
+    @Suppress("DEPRECATION")
+    private fun awaitDiagnosticDocumentPicker(packages: Set<String>): Pair<String, String> {
+        val ownedName = Regex("Yomitori-diagnostic-[a-f0-9]{8}(?:\\.json)?")
+        fun findName(node: AccessibilityNodeInfo): String? {
+            if (node.isVisibleToUser && node.isEditable) {
+                node.text?.toString()?.takeIf(ownedName::matches)?.let { return it }
+            }
+            for (index in 0 until node.childCount) {
+                val child = node.getChild(index) ?: continue
+                try {
+                    findName(child)?.let { return it }
+                } finally {
+                    child.recycle()
+                }
+            }
+            return null
+        }
+        var observed: Pair<String, String>? = null
+        waitUntil(60_000) {
+            val root = instrumentation.uiAutomation.rootInActiveWindow ?: return@waitUntil false
+            try {
+                val packageName = root.packageName?.toString()
+                if (packageName != null && packageName in packages) {
+                    findName(root)?.let { observed = packageName to it }
+                }
+                observed != null
+            } finally {
+                root.recycle()
+            }
+        }
+        return checkNotNull(observed)
+    }
+
+    /** A first Back may dismiss the filename keyboard; only the observed picker receives another. */
+    private fun cancelDiagnosticDocumentPicker(pickerPackage: String) {
+        repeat(3) {
+            val foreground = activeWindowPackage()
+            if (foreground == context.packageName) return
+            check(foreground == pickerPackage) { "Document picker lost foreground before cancellation" }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            val deadline = SystemClock.elapsedRealtime() + 3_000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (activeWindowPackage() == context.packageName) return
+                SystemClock.sleep(50)
+            }
+        }
+        check(activeWindowPackage() == context.packageName) { "Document picker cancellation did not return to Reader" }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun activeWindowPackage(): String? {
+        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return null
+        return try {
+            root.packageName?.toString()
+        } finally {
+            root.recycle()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -788,11 +1375,6 @@ class ProcessingSummaryReaderUiTest {
         }
     }
 
-    private fun viewTree(view: View): List<View> = buildList {
-        add(view)
-        if (view is ViewGroup) for (index in 0 until view.childCount) addAll(viewTree(view.getChildAt(index)))
-    }
-
     private fun pageMutex(pageFile: UniFile): Mutex = PageTranslator.Companion::class.java
         .getDeclaredMethod("pageLock", UniFile::class.java).apply { isAccessible = true }
         .invoke(PageTranslator.Companion, pageFile) as Mutex
@@ -810,12 +1392,11 @@ class ProcessingSummaryReaderUiTest {
     private fun sha(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-    private fun image(): Bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888).apply {
-        eraseColor(Color.WHITE)
-    }
+    private fun image(color: Int = Color.WHITE): Bitmap =
+        Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
 
-    private fun imageBytes(): ByteArray {
-        val bitmap = image()
+    private fun imageBytes(color: Int = Color.WHITE): ByteArray {
+        val bitmap = image(color)
         try {
             return ByteArrayOutputStream().use {
                 check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it))

@@ -5,7 +5,12 @@ import androidx.paging.PagingState
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import mihon.domain.manga.model.toDomainManga
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.util.lang.withIOContext
@@ -45,6 +50,7 @@ abstract class BaseSourcePagingSource(
 ) : SourcePagingSource() {
 
     private val seenManga = hashSetOf<String>()
+    private val saveMutex = Mutex()
     private var lastLoadAt = 0L
 
     abstract suspend fun requestNextPage(currentPage: Int): MangasPage
@@ -65,22 +71,30 @@ abstract class BaseSourcePagingSource(
         lastLoadAt = SystemClock.elapsedRealtime()
 
         return try {
-            val mangasPage = withIOContext {
-                requestNextPage(page.toInt())
-                    .takeIf { it.mangas.isNotEmpty() }
-                    ?: throw NoResultsException()
+            val mangasPage = withIOContext { requestNextPage(page.toInt()) }
+            if (mangasPage.mangas.isEmpty()) {
+                if (params is LoadParams.Append && !mangasPage.hasNextPage) {
+                    return LoadResult.Page(emptyList(), prevKey = null, nextKey = null)
+                }
+                throw NoResultsException()
             }
 
-            val manga = mangasPage.mangas
-                .map { it.toDomainManga(source.id) }
-                .filter { seenManga.add(it.url) }
-                .let { networkToLocalManga(it) }
+            val manga = saveMutex.withLock {
+                val pageUrls = hashSetOf<String>()
+                val fresh = mangasPage.mangas.filter { it.url !in seenManga && pageUrls.add(it.url) }
+                val saved = networkToLocalManga(fresh.map { it.toDomainManga(source.id) })
+                currentCoroutineContext().ensureActive()
+                seenManga.addAll(pageUrls)
+                saved
+            }
 
             LoadResult.Page(
                 data = manga,
                 prevKey = null,
                 nextKey = if (mangasPage.hasNextPage) page + 1 else null,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LoadResult.Error(e)
         }

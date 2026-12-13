@@ -85,7 +85,8 @@ internal object ExtensionLoader {
                 return false
             }
 
-            if (!extensionSignatures.containsAll(getSignatures(currentExtension)!!)) {
+            val currentSignatures = getSignatures(currentExtension)
+            if (currentSignatures.isNullOrEmpty() || !extensionSignatures.containsAll(currentSignatures)) {
                 logcat(LogPriority.ERROR) { "Installed extension signature is not matched." }
                 return false
             }
@@ -110,6 +111,67 @@ internal object ExtensionLoader {
 
     fun uninstallPrivateExtension(context: Context, pkgName: String) {
         File(getPrivateExtensionDir(context), "$pkgName.$PRIVATE_EXTENSION_EXTENSION").delete()
+    }
+
+    fun validateDownloadedExtensionApk(
+        context: Context,
+        apkFile: File,
+        expectedPkgName: String,
+        expectedSignatureHash: String? = null,
+    ): Boolean {
+        if (!apkFile.isFile || apkFile.length() <= 0L) return false
+        val pkgInfo = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PACKAGE_FLAGS)
+        val currentExtension = getExtensionPackageInfoFromPkgName(context, expectedPkgName)
+        return validateExtensionArchiveInfo(
+            pkgInfo = pkgInfo,
+            currentExtension = currentExtension,
+            expectedPkgName = expectedPkgName,
+            expectedSignatureHash = expectedSignatureHash,
+        )
+    }
+
+    internal fun validateExtensionArchiveInfo(
+        pkgInfo: PackageInfo?,
+        currentExtension: PackageInfo?,
+        expectedPkgName: String,
+        expectedSignatureHash: String? = null,
+        signaturesProvider: (PackageInfo) -> List<String>? = ::getSignatures,
+        versionCodeProvider: (PackageInfo) -> Long = PackageInfoCompat::getLongVersionCode,
+    ): Boolean {
+        if (pkgInfo == null || !isPackageAnExtension(pkgInfo)) {
+            logcat(LogPriority.ERROR) { "Downloaded APK is not a valid extension archive." }
+            return false
+        }
+        if (pkgInfo.packageName != expectedPkgName) {
+            logcat(LogPriority.ERROR) {
+                "Extension package mismatch: expected=$expectedPkgName actual=${pkgInfo.packageName}"
+            }
+            return false
+        }
+        val extensionSignatures = signaturesProvider(pkgInfo)
+        if (extensionSignatures.isNullOrEmpty()) {
+            logcat(LogPriority.ERROR) { "Extension to be installed is not signed." }
+            return false
+        }
+        val normalizedExpectedHash = expectedSignatureHash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (normalizedExpectedHash != null &&
+            extensionSignatures.none { it.equals(normalizedExpectedHash, ignoreCase = true) }
+        ) {
+            logcat(LogPriority.ERROR) { "Downloaded extension signature does not match expected signing key." }
+            return false
+        }
+        if (currentExtension != null) {
+            if (versionCodeProvider(pkgInfo) < versionCodeProvider(currentExtension)) {
+                logcat(LogPriority.ERROR) { "Installed extension version is higher. Downgrading is not allowed." }
+                return false
+            }
+            val currentSignatures = signaturesProvider(currentExtension)
+            if (currentSignatures.isNullOrEmpty() || !extensionSignatures.containsAll(currentSignatures)) {
+                logcat(LogPriority.ERROR) { "Installed extension signature is not matched." }
+                return false
+            }
+        }
+        return true
     }
 
     /**
@@ -369,9 +431,9 @@ internal object ExtensionLoader {
      * @param pkgInfo The package info of the application.
      * @return List SHA256 digest of the signatures
      */
-    private fun getSignatures(pkgInfo: PackageInfo): List<String>? {
+    internal fun getSignatures(pkgInfo: PackageInfo): List<String>? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = pkgInfo.signingInfo!!
+            val signingInfo = pkgInfo.signingInfo ?: return null
             if (signingInfo.hasMultipleSigners()) {
                 signingInfo.apkContentsSigners
             } else {

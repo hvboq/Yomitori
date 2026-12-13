@@ -53,21 +53,40 @@
             android:maxLines="1"
             android:textAppearance="?attr/textAppearanceBodyMedium"
             android:textSize="12sp"
-            app:layout_constraintEnd_toStartOf="@+id/menu"
+            app:layout_constraintEnd_toStartOf="@+id/retry"
             app:layout_constraintStart_toStartOf="@+id/manga_full_title"
             app:layout_constraintTop_toBottomOf="@+id/manga_full_title"
             tools:text="Chapter Title" />
+
+        <TextView
+            android:id="@+id/error_hint"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:textAppearance="?attr/textAppearanceBodyMedium"
+            android:textColor="?attr/colorError"
+            android:textSize="11sp"
+            android:visibility="gone"
+            app:layout_constraintBottom_toTopOf="@+id/download_progress"
+            app:layout_constraintEnd_toStartOf="@+id/retry"
+            app:layout_constraintStart_toStartOf="@+id/manga_full_title"
+            app:layout_constraintTop_toBottomOf="@+id/chapter_title"
+            tools:text="[DL_HTTP_AUTH · HTTP 403]"
+            tools:visibility="visible" />
 
         <com.google.android.material.progressindicator.LinearProgressIndicator
             android:id="@+id/download_progress"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="4dp"
             android:layout_marginBottom="4dp"
             app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toStartOf="@+id/menu"
+            app:layout_constraintEnd_toStartOf="@+id/retry"
             app:layout_constraintStart_toEndOf="@+id/reorder"
-            app:layout_constraintTop_toBottomOf="@+id/chapter_title" />
+            app:layout_constraintTop_toBottomOf="@+id/error_hint"
+            app:layout_goneMarginTop="8dp" />
 
         <TextView
             android:id="@+id/download_progress_text"
@@ -79,9 +98,25 @@
             android:textColor="?android:textColorSecondary"
             android:textSize="12sp"
             app:layout_constraintBottom_toBottomOf="@+id/manga_full_title"
-            app:layout_constraintEnd_toStartOf="@+id/menu"
+            app:layout_constraintEnd_toStartOf="@+id/retry"
             app:layout_constraintTop_toTopOf="@+id/manga_full_title"
             tools:text="0/10" />
+
+        <ImageButton
+            android:id="@+id/retry"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/action_retry"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="14dp"
+            android:visibility="gone"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toStartOf="@+id/menu"
+            app:layout_constraintTop_toTopOf="parent"
+            app:srcCompat="@drawable/ic_refresh_24dp"
+            app:tint="?attr/colorError"
+            tools:visibility="visible" />
 
         <ImageButton
             android:id="@+id/menu"

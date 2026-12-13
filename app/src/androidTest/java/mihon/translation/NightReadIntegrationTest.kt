@@ -1,13 +1,16 @@
 package mihon.translation
 
+import android.app.UiAutomation
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -16,12 +19,16 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
+import app.cash.sqldelight.db.SqlDriver
 import com.hippo.unifile.UniFile
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.data.nightread.NightAvailability
 import eu.kanade.tachiyomi.data.nightread.NightGovernor
 import eu.kanade.tachiyomi.data.nightread.NightLevel
 import eu.kanade.tachiyomi.data.nightread.NightPages
+import eu.kanade.tachiyomi.data.nightread.NightPolicy
+import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
+import eu.kanade.tachiyomi.data.translation.OriginalMaterial
 import eu.kanade.tachiyomi.data.translation.PageMaterials
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.RegionMaterial
@@ -38,9 +45,12 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -155,6 +165,8 @@ class NightReadIntegrationTest {
         Injekt.get<GetFavorites>().await()
         val chapters = Injekt.get<ChapterRepository>()
         val root = File(context.filesDir, "nightread-reader-${System.nanoTime()}").apply { check(mkdirs()) }
+        val title = "Night reader fixture ${System.nanoTime()}"
+        var mangaId: Long? = null
         var chapterId: Long? = null
         val originalNightPaused = manager.isNightPaused.value
         val report = JSONObject().put("synthetic", true).put("translationApiUsed", false)
@@ -166,15 +178,26 @@ class NightReadIntegrationTest {
                 waitFor("synthetic local storage") {
                     Injekt.get<StorageManager>().getLocalSourceDirectory()?.uri == Uri.fromFile(File(root, "local"))
                 }
-                val title = "Night reader fixture ${System.nanoTime()}"
                 val directory = File(root, "local/$title/Chapter").apply { check(mkdirs()) }
-                val protected = writeTranslatedFixture(directory, "001.png")
+                val pageName = "night-" + "a".repeat(64)
+                val protected = writeTranslatedFixture(directory, pageName).toMutableMap()
+                val metadata = "metadata".encodeToByteArray()
+                File(directory, "PNG").writeBytes(metadata)
+                protected["PNG"] = metadata
+                // Old Night files can outlive a removed source, or a dotless page replaced by text.
+                val materialDir = File(directory, NightPages.DIR)
+                File(materialDir, NightPages.legacyName("PNG")).writeBytes(metadata)
+                val removed = "removed.png"
+                val retired = setOf(NightPages.levelName(removed, NightLevel.STANDARD)) +
+                    NightPolicy.names(removed, "c".repeat(32), moreDistinct = false)
+                retired.forEach { File(materialDir, it).writeBytes(metadata) }
                 val mangaRepository = Injekt.get<MangaRepository>()
                 val manga = mangaRepository.insertNetworkManga(
                     listOf(
                         Manga.create().copy(source = LocalSource.ID, url = title, title = title, initialized = true),
                     ),
                 ).single()
+                mangaId = manga.id
                 mangaRepository.update(
                     MangaUpdate(
                         manga.id,
@@ -193,12 +216,44 @@ class NightReadIntegrationTest {
                 ).use { scenario ->
                     val activity = ready(scenario)
                     val page = activity.viewModel.state.value.viewerChapters!!.currChapter.pages!!.single()
-                    assertArrayEquals(protected.getValue("001.png"), streamBytes(page))
-                    waitFor("night availability scan") {
-                        activity.viewModel.state.value.nightAvailability == NightAvailability.NONE
+                    assertArrayEquals(protected.getValue(pageName), streamBytes(page))
+                    waitFor("night availability scan") { activity.viewModel.state.value.nightAvailability != null }
+                    val initialReader = activity.viewModel.state.value
+                    val initialChapter = manager.nightSummary(manga, chapter)
+                    assertEquals(
+                        listOf(NightAvailability.NONE, false, NightPages.ChapterState.NONE, false),
+                        listOf(
+                            initialReader.nightAvailability,
+                            initialReader.nightOutdated,
+                            initialChapter.state,
+                            initialChapter.outdated,
+                        ),
+                    )
+                    assertTrue(retired.all { File(materialDir, it).isFile })
+                    report.put("ignoresRemovedPageAndReplacedText", true)
+                    val pageFile = checkNotNull(UniFile.fromFile(File(directory, pageName)))
+                    pageMutex(pageFile).withLock {
+                        scenario.onActivity { current -> current.viewModel.openPageDialog(page) }
+                        action(activity.stringResource(MR.strings.action_nightread_chapter))
+                        fun item() = manager.queueState.value.singleOrNull {
+                            it.chapter.id == chapter.id &&
+                                it.kind == TranslationItem.Kind.NIGHT
+                        }
+                        waitFor("night queue starts while the page is locked") {
+                            item()?.status ==
+                                TranslationItem.Status.TRANSLATING
+                        }
+                        manager.pause(night = true)
+                        waitFor("paused night chapter returns to queue while the page stays locked", 8000) {
+                            item()?.status == TranslationItem.Status.QUEUE
+                        }
+                        assertEquals(null, item()?.failureCode)
+                        assertTrue(retired.all { File(materialDir, it).isFile })
+                        assertFalse(File(materialDir, NightPages.levelName(pageName, NightLevel.STANDARD)).exists())
+                        assertProtected(directory, protected)
+                        report.put("queuedDuringPageLockWithoutError", true)
                     }
-                    scenario.onActivity { current -> current.viewModel.openPageDialog(page) }
-                    action(activity.stringResource(MR.strings.action_nightread_chapter))
+                    manager.resume(night = true)
                     // The translation master is OFF. An actual night queue must still finish independently.
                     assertFalse(translation.translationMasterEnabled.get())
                     waitFor("native night chapter completion", 180000) {
@@ -206,14 +261,19 @@ class NightReadIntegrationTest {
                             manager.queueState.value.none { item -> item.chapter.id == chapter.id }
                     }
                     val materials = File(directory, NightPages.DIR)
-                    val standardName = NightPages.levelName("001.png", NightLevel.STANDARD)
-                    val moreName = NightPages.levelName("001.png", NightLevel.MORE)
+                    val standardName = NightPages.levelName(pageName, NightLevel.STANDARD)
+                    val moreName = NightPages.levelName(pageName, NightLevel.MORE)
                     val standard = File(materials, standardName)
                     assertTrue(standard.isFile)
-                    assertTrue(File(materials, NightPages.rulesStampName("001.png")).isFile)
+                    assertTrue(File(materials, NightPages.rulesStampName(pageName)).isFile)
                     assertFalse(materials.listFiles().orEmpty().any { file -> file.name.endsWith(".tmp") })
+                    assertEquals(
+                        NightPages.ChapterSummary(NightPages.ChapterState.READY, false),
+                        manager.nightSummary(manga, chapter),
+                    )
+                    report.put("chapterSummaryReady", true)
                     val nightBytes = standard.readBytes()
-                    report.put("darkenedWhitePixels", assertDarkenedNight(nightBytes, protected.getValue("001.png")))
+                    report.put("darkenedWhitePixels", assertDarkenedNight(nightBytes, protected.getValue(pageName)))
                     // Close the reader bars by their normal toggle callback so the floating controls are visible.
                     scenario.onActivity { current ->
                         if (current.viewModel.state.value.menuVisible) current.toggleMenu()
@@ -231,7 +291,7 @@ class NightReadIntegrationTest {
                     val revision = page.reloadFlow.value
                     settings.set(translation.nightReadEnabled, false)
                     waitFor("night master OFF reload") { page.reloadFlow.value > revision }
-                    assertArrayEquals(protected.getValue("001.png"), streamBytes(page))
+                    assertArrayEquals(protected.getValue(pageName), streamBytes(page))
                     settings.set(translation.nightReadEnabled, true)
                     waitFor("night master ON restores saved tier") {
                         streamBytes(page).contentEquals(expectedMore.readBytes())
@@ -242,7 +302,7 @@ class NightReadIntegrationTest {
                     SystemClock.sleep(150)
                     if (reader.nightReadMode.get()) action(activity.stringResource(MR.strings.nightfab_mode))
                     waitFor("real floating day switch") { !reader.nightReadMode.get() }
-                    assertArrayEquals(protected.getValue("001.png"), streamBytes(page))
+                    assertArrayEquals(protected.getValue(pageName), streamBytes(page))
                     assertEquals(Page.State.Ready, page.status)
                     assertEquals(1, activity.viewModel.state.value.currentPage)
                     report.put("moreDistinct", File(materials, moreName).isFile)
@@ -251,6 +311,56 @@ class NightReadIntegrationTest {
                         .put("generationAndUiWallMs", SystemClock.elapsedRealtime() - start)
                         .put("translationMasterOffDuringGeneration", true)
                     assertProtected(directory, protected)
+
+                    val selectedNight = expectedMore.readBytes()
+                    val chapterDir = checkNotNull(UniFile.fromFile(directory))
+                    val streams = (page.chapter.pageLoader as DirectoryPageLoader).nightStreams
+                    assertNotNull(streams.index.cachedPage(chapterDir, pageName))
+                    val heldMaterials = File(directory, ".yakuyomi-test-${System.nanoTime()}")
+                    check(materials.isDirectory && !heldMaterials.exists() && materials.renameTo(heldMaterials))
+                    try {
+                        check(materials.createNewFile())
+                        val beforeFault = page.reloadFlow.value
+                        NightSourceRevision.changed(chapterDir, pageName)
+                        waitFor("night cache invalidation after directory lookup failure") {
+                            page.reloadFlow.value > beforeFault &&
+                                streams.index.cachedPage(chapterDir, pageName) == null
+                        }
+                        assertArrayEquals(protected.getValue(pageName), streamBytes(page))
+                        scenario.onActivity { it.viewModel.openPageDialog(page) }
+                        waitFor("unavailable night files in page menu") {
+                            activity.viewModel.state.value.nightAvailability == NightAvailability.NONE
+                        }
+                        scenario.onActivity { it.viewModel.closeDialog() }
+                    } finally {
+                        check(!materials.exists() || (materials.isFile && materials.delete()))
+                        check(heldMaterials.renameTo(materials) && materials.isDirectory)
+                    }
+                    assertArrayEquals(selectedNight, expectedMore.readBytes())
+                    scenario.onActivity { if (it.viewModel.state.value.menuVisible) it.toggleMenu() }
+                    val dayReload = page.reloadFlow.value
+                    action(activity.stringResource(MR.strings.nightfab_mode))
+                    waitFor("saved night tier displayed before original restore") {
+                        page.reloadFlow.value > dayReload && streamBytes(page).contentEquals(selectedNight)
+                    }
+                    waitFor("available night controls after storage recovery") {
+                        activity.viewModel.state.value.nightAvailability == NightAvailability.READY
+                    }
+                    report.put("nightStreamAndControlsRecoveredAfterDirectoryLookupFailure", true)
+                    val nightReload = page.reloadFlow.value
+                    val original = protected.getValue("${NightPages.DIR}/${OriginalMaterial.exactName(pageName)}")
+                    assertFalse(original.contentEquals(selectedNight))
+                    assertTrue(
+                        PageTranslator(context).reRenderPage(chapterDir, pageName, PageTranslator.ORIGINAL_METHOD),
+                    )
+                    waitFor("already displayed night page reloads after original restore") {
+                        page.reloadFlow.value > nightReload
+                    }
+                    assertTrue(reader.nightReadMode.get() && translation.nightReadEnabled.get())
+                    assertArrayEquals(selectedNight, expectedMore.readBytes())
+                    assertArrayEquals(original, File(directory, pageName).readBytes())
+                    assertArrayEquals(original, streamBytes(page))
+                    report.put("sourceRestoredWhileNightEnabled", true)
                 }
                 assertFalse(
                     "Night work must not load the OCR/translation engine",
@@ -271,9 +381,90 @@ class NightReadIntegrationTest {
                 withTimeout(30000) { drain.withLock {} }
                 chapters.removeChaptersWithIds(listOf(id))
             }
-            if (originalNightPaused) manager.pause(night = true)
+            mangaId?.let { id ->
+                val driver = Injekt.get<SqlDriver>()
+                val removed = driver.execute(null, "DELETE FROM mangas WHERE _id = ? AND source = ? AND url = ?", 3) {
+                    bindLong(0, id)
+                    bindLong(1, LocalSource.ID)
+                    bindString(2, title)
+                }.await()
+                assertEquals(1L, removed)
+                driver.notifyListeners("mangas", "chapters", "history")
+            }
+            if (originalNightPaused) {
+                manager.pause(night = true)
+            } else if (manager.isNightPaused.value) {
+                manager.resume(night = true)
+            }
             root.deleteRecursively() // Only this invocation's private synthetic tree.
             writeReport("reader-native", report)
+        }
+    }
+
+    @Test
+    fun stopWhileAlreadySuspendedOnPageLockFinishesWithoutUnlockingTheOwner() = runBlocking<Unit>(Dispatchers.IO) {
+        val root = File(context.cacheDir, "night-waiter-${System.nanoTime()}").apply { check(mkdir()) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val file = File(root, "001.png").apply { writeBytes(sample(korean = false)) }
+            val lock = pageMutex(checkNotNull(UniFile.fromFile(file)))
+            val owner = Any()
+            lock.withLock(owner) {
+                val stop = AtomicBoolean(false)
+                val job = async(start = CoroutineStart.UNDISPATCHED) {
+                    PageTranslator(context).renderNightChapter(
+                        checkNotNull(UniFile.fromFile(root)),
+                        singlePageGovernor(scope),
+                        shouldStop = stop::get,
+                        onFailure = { error("Unexpected failure: $it") },
+                    )
+                }
+                try {
+                    assertFalse(job.isCompleted)
+                    stop.set(true)
+                    assertEquals(0, withTimeout(5000) { job.await() })
+                    assertTrue(lock.holdsLock(owner))
+                    assertEquals(listOf(file.name), root.list()?.toList())
+                } finally {
+                    job.cancelAndJoin()
+                }
+            }
+        } finally {
+            scope.cancel()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stopFromInitialProgressLeavesChapterUntouched() = runBlocking<Unit>(Dispatchers.IO) {
+        val root = File(context.cacheDir, "night-preparation-${System.nanoTime()}").apply { check(mkdir()) }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val source = File(root, "001.png").apply { writeBytes(sample(korean = false)) }
+            val original = source.readBytes()
+            val stop = AtomicBoolean(false)
+            val observed = mutableListOf<Pair<Int, Int>>()
+            val returned = PageTranslator(context).renderNightChapter(
+                checkNotNull(UniFile.fromFile(root)),
+                singlePageGovernor(scope),
+                onProgress = { done, total ->
+                    observed += done to total
+                    stop.set(true)
+                },
+                shouldStop = stop::get,
+                onFailure = { error("A paused chapter must remain resumable: $it") },
+            )
+            assertEquals(listOf(0 to 1), observed)
+            assertEquals(0, returned)
+            assertEquals(
+                "A stop at initial progress must precede storage and model setup",
+                listOf(source.name),
+                root.list()?.toList(),
+            )
+            assertArrayEquals(original, source.readBytes())
+        } finally {
+            scope.cancel()
+            root.deleteRecursively()
         }
     }
 
@@ -282,18 +473,7 @@ class NightReadIntegrationTest {
         requireNativeModels()
         val root = File(context.cacheDir, "nightread-resume-${System.nanoTime()}").apply { check(mkdirs()) }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val governor = NightGovernor(
-            scope = scope,
-            busy = MutableStateFlow(false),
-            pagesCap = { 1 },
-            heapFree = { Runtime.getRuntime().let { it.maxMemory() - it.totalMemory() + it.freeMemory() } },
-            maxMemory = Runtime.getRuntime().maxMemory(),
-            thermalThrottled = { false },
-            setNice = { tid, nice -> Process.setThreadPriority(tid, nice) },
-            myTid = Process::myTid,
-            now = SystemClock::elapsedRealtime,
-            log = {},
-        )
+        val governor = singlePageGovernor(scope)
         val report = JSONObject().put("synthetic", true).put("translationApiUsed", false)
             .put("entryPoint", "PageTranslator.renderNightChapter; cooperative page boundary stop and native resume")
         try {
@@ -350,6 +530,23 @@ class NightReadIntegrationTest {
         }
     }
 
+    private fun pageMutex(page: UniFile): Mutex = PageTranslator.Companion::class.java
+        .getDeclaredMethod("pageLock", UniFile::class.java).apply { isAccessible = true }
+        .invoke(PageTranslator.Companion, page) as Mutex
+
+    private fun singlePageGovernor(scope: CoroutineScope) = NightGovernor(
+        scope = scope,
+        busy = MutableStateFlow(false),
+        pagesCap = { 1 },
+        heapFree = { Runtime.getRuntime().let { it.maxMemory() - it.totalMemory() + it.freeMemory() } },
+        maxMemory = Runtime.getRuntime().maxMemory(),
+        thermalThrottled = { false },
+        setNice = { tid, nice -> Process.setThreadPriority(tid, nice) },
+        myTid = Process::myTid,
+        now = SystemClock::elapsedRealtime,
+        log = {},
+    )
+
     private suspend fun requireNativeModels() {
         assumeTrue(
             "Requires explicit nightReadNative=true; optional native models are not bundled into the APK",
@@ -397,7 +594,9 @@ class NightReadIntegrationTest {
     private fun writeTranslatedFixture(directory: File, name: String): Map<String, ByteArray> {
         val materials = File(directory, NightPages.DIR).apply { check(mkdirs()) }
         File(directory, name).writeBytes(sample(korean = true))
-        File(materials, "001.orig.png").writeBytes(sample(korean = false))
+        val originalName = OriginalMaterial.exactName(name)
+        val jsonName = OriginalMaterial.base(name) + ".json"
+        File(materials, originalName).writeBytes(sample(korean = false))
         val region = RegionMaterial(
             quads = listOf(listOf(listOf(90f, 220f), listOf(660f, 220f), listOf(660f, 390f), listOf(90f, 390f))),
             angle = 0f,
@@ -411,9 +610,9 @@ class NightReadIntegrationTest {
             boxW = 570f,
             boxH = 170f,
         )
-        File(materials, "001.json").writeText(Json.encodeToString(PageMaterials("boxfill", listOf(region))))
+        File(materials, jsonName).writeText(Json.encodeToString(PageMaterials("boxfill", listOf(region))))
         File(directory, ".yakuyomi_translated").writeText(name)
-        return listOf(name, "${NightPages.DIR}/001.orig.png", "${NightPages.DIR}/001.json", ".yakuyomi_translated")
+        return listOf(name, "${NightPages.DIR}/$originalName", "${NightPages.DIR}/$jsonName", ".yakuyomi_translated")
             .associateWith { File(directory, it).readBytes() }
     }
 
@@ -543,25 +742,23 @@ class NightReadIntegrationTest {
 
         val deadline = SystemClock.elapsedRealtime() + 15000
         while (SystemClock.elapsedRealtime() < deadline) {
-            // API 34 added this public invalidation; reacquire every node after clearing the cache.
-            if (Build.VERSION.SDK_INT >= 34) automation.clearCache()
-            val root = automation.rootInActiveWindow
-            if (root != null) {
-                try {
+            // The page-actions sheet is a Compose Dialog window; the active window alone cannot see it.
+            val roots = accessibilityRoots(automation)
+            try {
+                for (root in roots) {
                     packages += root.packageName?.toString().orEmpty()
-                    if (root.packageName?.toString() == context.packageName) {
-                        val found = find(root)
-                        if (found != null) {
-                            try {
-                                if (click(found)) return
-                            } finally {
-                                found.recycle()
-                            }
+                    if (root.packageName?.toString() != context.packageName) continue
+                    val found = find(root)
+                    if (found != null) {
+                        try {
+                            if (click(found)) return
+                        } finally {
+                            found.recycle()
                         }
                     }
-                } finally {
-                    root.recycle()
                 }
+            } finally {
+                roots.forEach(AccessibilityNodeInfo::recycle)
             }
             // No scroll, coordinate guess, ViewModel action, or setting mutation as a fallback.
             SystemClock.sleep(100)
@@ -583,8 +780,46 @@ class NightReadIntegrationTest {
             .put("nightMasterPreference", translation.nightReadEnabled.get())
             .put("readerState", readerState)
             .put("scrollActionsSent", 0)
+            .put("accessibilityWindows", accessibilityWindowSummary(automation))
+            .put("displaysWithWindows", automation.windowsOnAllDisplays.size())
+            .put(
+                "automationService",
+                automation.serviceInfo?.let {
+                    JSONObject()
+                        .put("eventTypes", it.eventTypes)
+                        .put("flags", it.flags)
+                        .put("canRetrieveWindowContent", it.canRetrieveWindowContent)
+                },
+            )
         writeReport("action-failure", diagnostic)
         error("Night reader action unavailable: $diagnostic")
+    }
+
+    // Diagnoses why an expected control is not reachable: which windows the accessibility API exposes.
+    private fun accessibilityWindowSummary(automation: UiAutomation): JSONArray {
+        val summary = JSONArray()
+        for (window in automation.windows) {
+            try {
+                val root = window.root
+                val rootBounds = Rect().also { root?.getBoundsInScreen(it) }
+                summary.put(
+                    JSONObject()
+                        .put("id", window.id)
+                        .put("title", window.title?.toString())
+                        .put("type", window.type)
+                        .put("layer", window.layer)
+                        .put("active", window.isActive)
+                        .put("rootPresent", root != null)
+                        .put("rootPackage", root?.packageName?.toString())
+                        .put("rootChildren", root?.childCount ?: -1)
+                        .put("rootBounds", rootBounds.toString()),
+                )
+                root?.recycle()
+            } finally {
+                window.recycle()
+            }
+        }
+        return summary
     }
 
     private fun streamBytes(page: ReaderPage): ByteArray =
@@ -625,6 +860,10 @@ class NightReadIntegrationTest {
     private fun writeReport(kind: String, report: JSONObject) {
         val file = File(context.getExternalFilesDir(null), "nightread-$kind-${System.currentTimeMillis()}.json")
         file.writeText(report.toString(2))
+        if (report.optBoolean("synthetic")) {
+            val status = Bundle().apply { putString(kind, report.toString()) }
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, status)
+        }
         println("NIGHTREAD_INTEGRATION_REPORT=${file.absolutePath}")
     }
 

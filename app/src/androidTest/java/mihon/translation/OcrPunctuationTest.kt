@@ -299,7 +299,9 @@ class OcrPunctuationTest {
         peMethod.isAccessible = true
         val pe = peMethod.invoke(Ocr.Companion, t) as FloatArray
         val handle = Ocr::class.java.getDeclaredField("ncnnHandle").apply { isAccessible = true }.getLong(ocr)
-        check(NcnnBackend.ocrCtc(handle, field("chw") as FloatArray, w, h, pe, t, idx, logp, true) == t)
+        check(
+            NcnnBackend.ocrCtc(handle, field("chw") as FloatArray, w, h, pe, t, dictionary.size, idx, logp, true) == t,
+        )
         val tokens = JSONArray()
         val text = StringBuilder()
         var logpSum = 0.0

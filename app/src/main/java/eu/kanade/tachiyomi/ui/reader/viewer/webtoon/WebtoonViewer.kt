@@ -198,6 +198,8 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      */
     override fun destroy() {
         super.destroy()
+        recycler.tapListener = null
+        recycler.longTapListener = null
         scope.cancel()
     }
 
@@ -244,10 +246,10 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
         val forceTransition = config.alwaysShowChapterTransition || currentPage is ChapterTransition
         adapter.setChapters(chapters, forceTransition)
 
-        if (recycler.isGone) {
-            logcat { "Recycler first layout" }
+        val jump = activity.viewModel.takeChapterJump(chapters)
+        if (jump != null || recycler.isGone) {
             val pages = chapters.currChapter.pages ?: return
-            moveToPage(pages[min(chapters.currChapter.requestedPage, pages.lastIndex)])
+            moveToPage(jump ?: pages[min(chapters.currChapter.requestedPage, pages.lastIndex)])
             recycler.isVisible = true
         }
     }
@@ -259,7 +261,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
         val position = adapter.items.indexOf(page)
         if (position != -1) {
             layoutManager.scrollToPositionWithOffset(position, 0)
-            if (layoutManager.findLastEndVisibleItemPosition() == -1) {
+            if (layoutManager.findLastEndVisibleItemPosition() == -1 || currentPage != page) {
                 onScrolled(pos = position)
             }
         } else {
@@ -284,6 +286,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * Scrolls up by [scrollDistance].
      */
     private fun scrollUp() {
+        if (!recycler.isAttachedToWindow) return
         if (config.usePageTransitions) {
             recycler.smoothScrollBy(0, -scrollDistance)
         } else {
@@ -295,6 +298,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * Scrolls down by [scrollDistance].
      */
     private fun scrollDown() {
+        if (!recycler.isAttachedToWindow) return
         if (config.usePageTransitions) {
             recycler.smoothScrollBy(0, scrollDistance)
         } else {
@@ -353,8 +357,13 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * Used when an image configuration is changed.
      */
     private fun refreshAdapter() {
-        val position = layoutManager.findLastEndVisibleItemPosition()
         adapter.refresh()
+        // A tall page aligned with the viewport top can fill it without a visible end.
+        val position = layoutManager.findLastEndVisibleItemPosition()
+            .takeUnless { it == RecyclerView.NO_POSITION }
+            ?: layoutManager.findFirstVisibleItemPosition().takeUnless { it == RecyclerView.NO_POSITION }
+            ?: adapter.items.indexOf(currentPage)
+        if (position == RecyclerView.NO_POSITION) return
         val start = max(0, position - 3)
         val end = min(position + 3, adapter.itemCount - 1)
         if (end >= start) {

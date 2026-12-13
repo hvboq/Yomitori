@@ -14,7 +14,10 @@ object NightStorage {
 
     /** 是不是夜讀自己的檔（見類別說明）。 */
     fun isNightFile(name: String): Boolean =
-        NightPages.isNightArtifact(name) || NightPages.isRulesStamp(name) || name == NightPages.STAMP_PROBE
+        NightPages.isNightArtifact(name) ||
+            NightPages.isRulesStamp(name) ||
+            NightPolicy.parse(name) != null ||
+            name == NightPages.STAMP_PROBE
 
     /**
      * 掃描時這個名字（下載夾裡的來源夾、書夾、章節夾，或本機來源的書夾、章節）值不值得往下找 `.yakuyomi/`：
@@ -101,18 +104,22 @@ object NightStorage {
      */
     fun deletionOrder(names: Collection<String>): List<String> {
         val all = names.filter { isNightFile(it) }.toSet()
+        val proofs = sortedSetOf<String>()
         val pages = sortedSetOf<String>()
         val stamps = sortedSetOf<String>()
         var probe = false
         for (n in all) {
             when {
                 n == NightPages.STAMP_PROBE -> probe = true
+                NightPolicy.parse(n) != null -> proofs += n
                 NightPages.isRulesStamp(n) -> stamps += n
                 else -> (NightPages.pageOf(n) ?: NightPages.pageOf(n.removeSuffix(NightPages.TMP_SUFFIX)))
                     ?.let { pages += it }
             }
         }
         val out = ArrayList<String>(all.size)
+        // Revoke immutable proof authority before deleting rendered images or stamps.
+        out += proofs
         for (page in pages) {
             val finals = NightPages.artifactNames(page)
             finals.filterTo(out) { it in all }

@@ -31,8 +31,6 @@ class PagerConfig(
     var automaticBackground = false
         private set
 
-    var dualPageSplitChangedListener: ((Boolean) -> Unit)? = null
-
     var imageScaleType = 1
         private set
 
@@ -56,6 +54,11 @@ class PagerConfig(
         private set
 
     init {
+        // The first chapter can bind before the preference collectors run.
+        dualPageSplit = readerPreferences.dualPageSplitPaged.get()
+        dualPageInvert = readerPreferences.dualPageInvertPaged.get()
+        dualPageRotateToFit = readerPreferences.dualPageRotateToFit.get()
+
         readerPreferences.readerTheme
             .register(
                 {
@@ -97,13 +100,7 @@ class PagerConfig(
             .launchIn(scope)
 
         readerPreferences.dualPageSplitPaged
-            .register(
-                { dualPageSplit = it },
-                {
-                    imagePropertyChangedListener?.invoke()
-                    dualPageSplitChangedListener?.invoke(it)
-                },
-            )
+            .register({ dualPageSplit = it }, { imagePropertyChangedListener?.invoke() })
 
         readerPreferences.dualPageInvertPaged
             .register({ dualPageInvert = it }, { imagePropertyChangedListener?.invoke() })

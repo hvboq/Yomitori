@@ -64,6 +64,7 @@ internal class OnlineSelectedPageFixture private constructor(val root: File, tar
 
     class Session(
         val loader: OnlineTranslatedPageLoader,
+        val http: HttpPageLoader,
         val pages: List<ReaderPage>,
         val imageRequests: CopyOnWriteArrayList<Int>,
     )
@@ -144,7 +145,7 @@ internal class OnlineSelectedPageFixture private constructor(val root: File, tar
         pages += loader.getPages()
         chapter.state = ReaderChapter.State.Loaded(pages)
         chapter.pageLoader = loader
-        return Session(loader, pages, requested)
+        return Session(loader, delegate, pages, requested)
     }
 
     /** Real persistence with scripted pixels/progress; this never calls an inference entry point. */

@@ -9,6 +9,7 @@ data class RestoreOptions(
     val appSettings: Boolean = true,
     val extensionStores: Boolean = true,
     val sourceSettings: Boolean = true,
+    val privateSettings: Boolean = false,
 ) {
 
     fun asBooleanArray() = booleanArrayOf(
@@ -17,6 +18,7 @@ data class RestoreOptions(
         appSettings,
         extensionStores,
         sourceSettings,
+        privateSettings,
     )
 
     fun canRestore() = libraryEntries || categories || appSettings || extensionStores || sourceSettings
@@ -48,6 +50,12 @@ data class RestoreOptions(
                 getter = RestoreOptions::sourceSettings,
                 setter = { options, enabled -> options.copy(sourceSettings = enabled) },
             ),
+            Entry(
+                label = MR.strings.private_settings,
+                getter = RestoreOptions::privateSettings,
+                setter = { options, enabled -> options.copy(privateSettings = enabled) },
+                enabled = { it.appSettings || it.sourceSettings },
+            ),
         )
 
         fun fromBooleanArray(array: BooleanArray) = RestoreOptions(
@@ -56,6 +64,7 @@ data class RestoreOptions(
             appSettings = array[2],
             extensionStores = array[3],
             sourceSettings = array[4],
+            privateSettings = array.getOrElse(5) { false },
         )
     }
 
@@ -63,5 +72,6 @@ data class RestoreOptions(
         val label: StringResource,
         val getter: (RestoreOptions) -> Boolean,
         val setter: (RestoreOptions, Boolean) -> RestoreOptions,
+        val enabled: (RestoreOptions) -> Boolean = { true },
     )
 }

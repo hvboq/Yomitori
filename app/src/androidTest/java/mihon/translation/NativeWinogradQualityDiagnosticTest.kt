@@ -966,17 +966,18 @@ class NativeWinogradQualityDiagnosticTest {
                 if (role == "inpainter") check(options.numThreads == 1)
                 return Session(model, field, spec, options, constructorNs, null, 0L, false, off)
             }
+            val wrapperOptions = NcnnBackend.readNetOptionsDiagnostic(field.getLong(model))
             model.close()
             check(field.getLong(model) == 0L) { "The wrapper must be empty before adopting a diagnostic Net" }
             val start = System.nanoTime()
             val owner = NcnnBackend.createNetLoadDiagnostic(
                 spec.param.path,
                 spec.bin.path,
-                spec.threads,
-                true,
-                true,
-                role == "ocr" || role == "inpainter",
-                off,
+                numThreads = wrapperOptions.numThreads,
+                fp16Storage = wrapperOptions.useFp16Storage,
+                fp16Arith = wrapperOptions.useFp16Arithmetic,
+                useEx = true,
+                disableWinograd = off,
             )
             val loadNs = System.nanoTime() - start
             owner.use {
@@ -1050,7 +1051,7 @@ class NativeWinogradQualityDiagnosticTest {
             val config = OcrConfig()
             val canMixed = config.ncnnMixed && config.ncnnFp16Storage && NcnnBackend.cpuSupportsFp16 && mixed.exists()
             val selected = if (canMixed) mixed else base
-            Spec(selected, File(models, "ocr_48px_ctc.ncnn.bin"), base.name, 1)
+            Spec(selected, File(models, "ocr_48px_ctc.ncnn.bin"), base.name)
         }
         "detector" -> Spec(
             File(models, "dbnet_detect.ncnn.param"),
@@ -1061,7 +1062,6 @@ class NativeWinogradQualityDiagnosticTest {
             File(models, "mit_aot_fixed512.ncnn.param"),
             File(models, "mit_aot_fixed512.ncnn.bin"),
             "mit_aot_fixed512.ncnn.param",
-            1,
         )
         else -> error("Unsupported model")
     }
@@ -1238,7 +1238,7 @@ class NativeWinogradQualityDiagnosticTest {
     private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it) }
     private fun condition(off: Boolean) = if (off) "winogradOff" else "productionDefaults"
 
-    private data class Spec(val param: File, val bin: File, val wrapperParamName: String, val threads: Int = 0)
+    private data class Spec(val param: File, val bin: File, val wrapperParamName: String)
     private data class ModelPin(val name: String, val bytes: Long, val sha256: String)
 
     private companion object {

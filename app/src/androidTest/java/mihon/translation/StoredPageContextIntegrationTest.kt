@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.translation.CompletionManifestCodec
+import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
 import eu.kanade.tachiyomi.data.translation.OcrProgressCodec
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.PartialPageStore
@@ -17,6 +18,7 @@ import eu.kanade.tachiyomi.data.translation.StoredTranslationContext
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationStatsStore
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -29,27 +31,30 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import li.joye.yakuyomi.engine.FailureKind
 import li.joye.yakuyomi.engine.OcrLineProgress
 import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageProgress
 import li.joye.yakuyomi.engine.PageResult
 import li.joye.yakuyomi.engine.PageStats
+import li.joye.yakuyomi.engine.ProcessingFailure
+import li.joye.yakuyomi.engine.ProcessingStage
+import li.joye.yakuyomi.engine.PromptOptionsTranslationEngine
 import li.joye.yakuyomi.engine.Pt
 import li.joye.yakuyomi.engine.RegionProgress
 import li.joye.yakuyomi.engine.RegionState
 import li.joye.yakuyomi.engine.TranslationContext
 import li.joye.yakuyomi.engine.TranslationEngine
+import li.joye.yakuyomi.engine.TranslationPromptOptions
 import li.joye.yakuyomi.engine.TranslatorConfig
+import li.joye.yakuyomi.engine.promptoptions.fromTranslator
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import tachiyomi.domain.translation.service.TranslationPreferences
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.InvocationTargetException
@@ -169,7 +174,12 @@ class StoredPageContextIntegrationTest {
                     override fun warmUp() = Unit
                     override fun close() = Unit
                 })
-                assertEquals(PageTranslator.SinglePageResult.PARTIAL, fixture.translate())
+                val firstPartial = fixture.translate()
+                assertEquals(
+                    "failureCode=${fixture.lastFailureCode}",
+                    PageTranslator.SinglePageResult.PARTIAL,
+                    firstPartial,
+                )
                 fixture.selectSameContextCompletion()
                 assertEquals(PageTranslator.SinglePageResult.TRANSLATED, fixture.translate())
                 val complete = requireNotNull(fixture.store.load(PAGE))
@@ -470,6 +480,76 @@ class StoredPageContextIntegrationTest {
     }
 
     /** Own in-memory translation preferences and private UUID files; no global preference is changed. */
+    @Test
+    fun successfulAndRejectedPreferenceRequestsNeverExposeRawMetadata(): Unit = runBlocking {
+        FixtureTranslationServer().use { server ->
+            val config = TranslatorConfig(
+                provider = "custom",
+                model = "fixture-model",
+                apiBase = server.base + "/chat/completions",
+                fromLangName = "Japanese",
+                toLangName = "Korean",
+                sampleSource = "",
+                sampleTarget = "",
+            )
+            li.joye.yakuyomi.engine.LlmTranslator("", config).use { translator ->
+                val queries = listOf("fixture")
+                val terms = TranslationPromptOptions(styleNote = "private-style")
+                check(translator.translateDetailed(queries).raw != null)
+                val result = translator.translateDetailedWithOptions(queries, terms)
+                check(result.raw == null && result.error == null && result.translations.size == 1)
+                translator.translate(queries)
+                check(translator.lastRaw != null)
+                check(translator.translateWithOptions(queries, terms) == result.translations)
+                check(translator.lastRaw == null)
+                server.responseStatus = { _, _ -> 401 }
+                val failed = translator.translateDetailedWithOptions(queries, terms)
+                check(failed.raw == null && failed.error != null && failed.failure != null)
+                check(server.failure == null && server.receipts.get() == 5)
+            }
+        }
+    }
+
+    @Test
+    fun nonemptyThirdPartyFailureNeverWritesReflectedReasonAndRetainsOriginal(): Unit = runBlocking {
+        withSourceProtectionFixture { fixture ->
+            val store = MangaTranslationGlossaryStore(fixture.directory) { null }
+            val opts = TranslationPromptOptions(styleNote = "private-context-canary")
+            store.save(null, null, opts)
+            val before = fixture.page.readBytes()
+            val failure = ProcessingFailure(ProcessingStage.TRANSLATE, FailureKind.TIMEOUT)
+            var shouldThrow = false
+            fixture.select(object : PromptOptionsTranslationEngine {
+                override fun contextForOptions(
+                    options: TranslationPromptOptions,
+                ) = TranslationContext.fromTranslator(TranslatorConfig(), options)
+                override suspend fun translatePageWithOptions(
+                    page: Bitmap,
+                    options: TranslationPromptOptions,
+                ): PageResult {
+                    if (shouldThrow) error(options.styleNote)
+                    return PageResult.Failed(options.styleNote, failure)
+                }
+                override suspend fun translatePage(page: Bitmap): PageResult = error("Expected scoped translation")
+                override suspend fun resumePageWithOptions(
+                    original: Bitmap,
+                    analysis: PageAnalysis,
+                    options: TranslationPromptOptions,
+                ): PageResult =
+                    error("Unexpected resume")
+                override fun warmUp() = Unit
+                override fun close() = Unit
+            })
+            for (throwing in listOf(false, true)) {
+                shouldThrow = throwing
+                assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, fixture.translate())
+                if (!throwing) assertEquals(TranslationFailureCode.SERVER_TIMEOUT, fixture.lastFailureCode)
+                assertArrayEquals(before, fixture.page.readBytes())
+                assertFalse(fixture.errors.readText().contains(opts.styleNote))
+            }
+        }
+    }
+
     private suspend fun withSourceProtectionFixture(block: suspend (Fixture) -> Unit) {
         check(context.packageName == "app.yomitori.yakuyomi.audit") {
             "Source protection regression requires the isolated audit installation"
@@ -481,8 +561,14 @@ class StoredPageContextIntegrationTest {
         try {
             val page = File(directory, PAGE)
             page.writeBytes(encoded(Color.WHITE))
-            val preferences = TranslationPreferences(InMemoryPreferenceStore())
-            val activeService = TranslationEngineService(context)
+            val preferences = TranslationPreferences(fixtureProviderStore("stored-page-context"))
+            val activeService =
+                TranslationEngineService(
+                    context,
+                    eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore(directory) {
+                        null
+                    },
+                )
             service = activeService
             field("translationPreferences").set(activeService, preferences)
             val signature = TranslationEngineService::class.java.getDeclaredMethod(
@@ -701,28 +787,66 @@ class StoredPageContextIntegrationTest {
 
     @Test
     fun pendingAndFailedResumeRetainCurrentDiagnosticAndOtherOwners() = runBlocking {
-        withPending { fixture, pending ->
-            val kept = listOf("002.png\tother page failed", "(night)\t$PAGE\tnight failed")
-            fixture.errors.writeText((kept + fixture.errors.readLines()).joinToString("\n"))
+        withFixture { fixture ->
+            fun partial(recognizedText: String = ""): PageResult.Partial {
+                val result = result("한국어", false) as PageResult.Partial
+                val progress = requireNotNull(result.analysis.progress)
+                val (translated, pending) = progress.regions
+                val firstLine = pending.lines.single()
+                val secondLine = firstLine.copy(
+                    quad = firstLine.quad.map { Pt(it.x, it.y + 16f) },
+                    text = recognizedText,
+                )
+                val updated = progress.copy(
+                    regions = listOf(translated, pending.copy(lines = listOf(firstLine, secondLine))),
+                )
+                val analysis = result.analysis.copy(regions = updated.toTextRegions(), progress = updated)
+                return result.copy(analysis = analysis)
+            }
+            val recognized = "recognized source"
             var calls = 0
             fixture.select(object : TranslationEngine {
                 override val translationContext = semantic("Korean")
-                override suspend fun translatePage(page: Bitmap): PageResult = error("Expected pending resume")
-                override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult =
-                    if (++calls == 1) result("한국어", false) else PageResult.Failed("current scripted failure")
+                override suspend fun translatePage(page: Bitmap): PageResult = partial()
+                override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult {
+                    val text = requireNotNull(analysis.progress).regions[1].lines[1].text
+                    assertEquals(if (calls < 2) "" else recognized, text)
+                    return when (++calls) {
+                        1 -> partial()
+                        2 -> partial(recognized)
+                        else -> PageResult.Failed("current scripted failure")
+                    }
+                }
                 override fun warmUp() = Unit
                 override fun close() = Unit
             })
             assertEquals(PageTranslator.SinglePageResult.PARTIAL, fixture.translate())
+            val pending = requireNotNull(fixture.store.load(PAGE))
+            val kept = listOf("002.png\tother page failed", "(night)\t$PAGE\tnight failed")
+            fixture.errors.writeText((kept + fixture.errors.readLines()).joinToString("\n"))
+            assertEquals(PageTranslator.SinglePageResult.PARTIAL, fixture.translate())
+            assertEquals(pending, fixture.store.load(PAGE))
+            assertEquals(PageTranslator.SinglePageResult.PARTIAL, fixture.translate())
             val stillPending = requireNotNull(fixture.store.load(PAGE))
             assertFalse(stillPending.complete)
             assertEquals(pending.revision, stillPending.baseRevision)
+            assertEquals(pending.generation + 1, stillPending.generation)
+            val before = OcrProgressCodec.decode(pending.progressPayload, SIZE, SIZE)
+            val after = OcrProgressCodec.decode(stillPending.progressPayload, SIZE, SIZE)
+            assertEquals(before.regions[0], after.regions[0])
+            assertEquals("", before.regions[1].lines[1].text)
+            val (unread, second) = before.regions[1].lines
+            assertEquals(RegionState.OCR_PENDING, before.regions[1].state)
+            assertEquals(
+                before.regions[1].copy(lines = listOf(unread, second.copy(text = recognized))),
+                after.regions[1],
+            )
             assertEquals(kept, fixture.errors.readLines().filterNot { it.startsWith("$PAGE\t") })
             assertTrue(fixture.errors.readLines().single { it.startsWith("$PAGE\t") }.contains("OCR_PENDING:"))
             val output = fixture.page.readBytes()
 
             assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, fixture.translate())
-            assertEquals(2, calls)
+            assertEquals(3, calls)
             assertEquals(stillPending, fixture.store.load(PAGE))
             assertArrayEquals(output, fixture.page.readBytes())
             assertEquals(kept + "$PAGE\tcurrent scripted failure", fixture.errors.readLines())
@@ -1294,7 +1418,12 @@ class StoredPageContextIntegrationTest {
                 override fun warmUp() = Unit
                 override fun close() = Unit
             })
-            assertEquals(PageTranslator.SinglePageResult.PARTIAL, fixture.translate())
+            val pendingPartial = fixture.translate()
+            assertEquals(
+                "failureCode=${fixture.lastFailureCode}",
+                PageTranslator.SinglePageResult.PARTIAL,
+                pendingPartial,
+            )
             val pending = requireNotNull(fixture.store.load(PAGE))
             assertEquals(semantic("Korean"), StoredTranslationContext.decode(pending.safeContextPayload!!))
             block(fixture, pending)
@@ -1312,15 +1441,27 @@ class StoredPageContextIntegrationTest {
             source.recycle()
         }
         val initialBytes = page.readBytes()
-        val service = TranslationEngineService(context)
+        val service =
+            TranslationEngineService(
+                context,
+                eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore(directory) {
+                    null
+                },
+            )
+        // The public path re-checks provider config, so this fixture owns its own values instead of
+        // depending on whatever the device happens to have stored.
+        val preferences = TranslationPreferences(fixtureProviderStore("stored-page-context"))
+        field("translationPreferences").set(service, preferences)
         val signature = TranslationEngineService::class.java.getDeclaredMethod(
             "configSignature",
             String::class.java,
             TranslationPreferences::class.java,
-        ).apply { isAccessible = true }.invoke(service, "boxfill", Injekt.get<TranslationPreferences>().snapshot())
+        ).apply { isAccessible = true }.invoke(service, "boxfill", preferences.snapshot())
         field("builtSignature").set(service, signature)
         field("warmedUp").setBoolean(service, true)
         val translator = PageTranslator(context).also {
+            PageTranslator::class.java.getDeclaredField("translationPreferences").apply { isAccessible = true }
+                .set(it, preferences)
             PageTranslator::class.java.getDeclaredField("engineService").apply { isAccessible = true }.set(it, service)
         }
         val fixture = Fixture(directory, page, initialBytes, service, translator)
@@ -1371,7 +1512,14 @@ class StoredPageContextIntegrationTest {
                     throw failure.targetException
                 }
             }
-        suspend fun translate() = translator.translateSinglePage(chapter, PAGE, "boxfill")
+        suspend fun translate(): PageTranslator.SinglePageResult {
+            val outcome = translator.translateSinglePageDetailed(chapter, PAGE, "boxfill")
+            lastFailureCode = outcome.failureCode
+            return outcome.result
+        }
+
+        /** Only a failure-diagnosis aid: the last attempt's own rejection reason. */
+        var lastFailureCode: TranslationFailureCode? = null
         fun assertOriginalPreserved() = assertArrayEquals(initialBytes, File(materials, "001.orig.png").readBytes())
     }
 

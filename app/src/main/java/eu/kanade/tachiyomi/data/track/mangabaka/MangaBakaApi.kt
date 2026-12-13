@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.core.net.toUri
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.database.models.Track
+import eu.kanade.tachiyomi.data.track.OAuthState
+import eu.kanade.tachiyomi.data.track.PkceVerifierStore
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.mangabaka.dto.MangaBakaItem
 import eu.kanade.tachiyomi.data.track.mangabaka.dto.MangaBakaItemResult
@@ -32,8 +34,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.injectLazy
 import java.math.RoundingMode
-import java.security.SecureRandom
-import java.util.Base64
 import java.util.Locale
 import kotlin.time.Instant
 import tachiyomi.domain.track.model.Track as DomainTrack
@@ -234,10 +234,20 @@ class MangaBakaApi(
         }
     }
 
-    suspend fun getCurrentUser(): MangaBakaUserProfile {
+    suspend fun getCurrentUser(accessToken: String? = null): MangaBakaUserProfile {
         return withIOContext {
+            val request = GET("$API_BASE_URL/v1/my/profile").let { base ->
+                if (accessToken != null) {
+                    base.newBuilder()
+                        .header("Authorization", "Bearer $accessToken")
+                        .build()
+                } else {
+                    base
+                }
+            }
+            val callClient = if (accessToken != null) client else authClient
             with(json) {
-                authClient.newCall(GET("$API_BASE_URL/v1/my/profile"))
+                callClient.newCall(request)
                     .awaitSuccess()
                     .parseAs<MangaBakaUserProfileResponse>()
                     .data
@@ -247,10 +257,12 @@ class MangaBakaApi(
 
     suspend fun getAccessToken(code: String): MangaBakaOAuth {
         return withIOContext {
+            val verifier = pkceVerifier.consume()
+                ?: throw IllegalStateException("Missing MangaBaka PKCE code verifier")
             val formBody = FormBody.Builder()
                 .add("client_id", CLIENT_ID)
                 .add("code", code)
-                .add("code_verifier", codeVerifier)
+                .add("code_verifier", verifier)
                 .add("code_challenge_method", "S256")
                 .add("grant_type", "authorization_code")
                 .add("redirect_uri", REDIRECT_URI)
@@ -264,7 +276,14 @@ class MangaBakaApi(
         }
     }
 
-    fun verifyOAuthState(state: String): Boolean = state == oauthStateParam
+    fun consumeOAuthState(state: String?): Boolean = oauthState.consume(state)
+
+    fun verifyOAuthState(state: String): Boolean = consumeOAuthState(state)
+
+    fun clearPendingAuth() {
+        oauthState.clear()
+        pkceVerifier.clear()
+    }
 
     companion object {
         private const val CLIENT_ID = "zEZYMHXLWsLsafgbvJHXqzGvqQNOdkpo"
@@ -279,18 +298,31 @@ class MangaBakaApi(
 
         private const val APP_JSON = "application/json"
 
-        private var codeVerifier: String = ""
-        private var oauthStateParam: String = ""
+        private val pkceVerifier = PkceVerifierStore()
+        private val oauthState = OAuthState()
 
-        fun authUrl(): Uri = "$OAUTH_URL/authorize".toUri().buildUpon() //
-            .appendQueryParameter("client_id", CLIENT_ID)
-            .appendQueryParameter("code_challenge", getPkceS256ChallengeCode())
-            .appendQueryParameter("code_challenge_method", "S256")
-            .appendQueryParameter("response_type", "code")
-            .appendQueryParameter("scope", SCOPES)
-            .appendQueryParameter("redirect_uri", REDIRECT_URI)
-            .appendQueryParameter("state", getOAuthStateParam())
-            .build()
+        internal fun authUrlParameters(): Map<String, String> = linkedMapOf(
+            "client_id" to CLIENT_ID,
+            "code_challenge" to getPkceS256ChallengeCode(),
+            "code_challenge_method" to "S256",
+            "response_type" to "code",
+            "scope" to SCOPES,
+            "redirect_uri" to REDIRECT_URI,
+            "state" to oauthState.issue(),
+        )
+
+        internal fun consumePendingOAuthState(state: String?): Boolean = oauthState.consume(state)
+
+        internal fun consumePendingCodeVerifier(): String? = pkceVerifier.consume()
+
+        internal fun clearPendingAuthState() {
+            oauthState.clear()
+            pkceVerifier.clear()
+        }
+
+        fun authUrl(): Uri = "$OAUTH_URL/authorize".toUri().buildUpon().apply {
+            authUrlParameters().forEach { (key, value) -> appendQueryParameter(key, value) }
+        }.build()
 
         fun refreshTokenRequest(token: String) = POST(
             "$OAUTH_URL/token",
@@ -302,16 +334,6 @@ class MangaBakaApi(
                 .build(),
         )
 
-        private fun getOAuthStateParam(): String {
-            val bytes = ByteArray(16)
-            SecureRandom().nextBytes(bytes)
-            oauthStateParam = Base64.getUrlEncoder()
-                .withoutPadding()
-                .encodeToString(bytes)
-
-            return oauthStateParam
-        }
-
         private fun getPkceS256ChallengeCode(): String {
             // MangaBaka requires an actually conformant PKCE process, unlike MAL
             // 1. create verifier
@@ -319,7 +341,7 @@ class MangaBakaApi(
             // 3. send challenge to /authorize
             // 4. send verifier for access tokens to /token
             val codes = PkceUtil.generateS256Codes()
-            codeVerifier = codes.codeVerifier
+            pkceVerifier.store(codes.codeVerifier)
             return codes.codeChallenge
         }
     }

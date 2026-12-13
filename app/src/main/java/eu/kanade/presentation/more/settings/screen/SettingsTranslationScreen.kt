@@ -10,10 +10,12 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -24,23 +26,36 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastMap
+import androidx.lifecycle.viewmodel.compose.viewModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.domain.source.interactor.GetSourcesWithFavoriteCount
 import eu.kanade.presentation.category.visualName
+import eu.kanade.presentation.manga.components.GlossaryEditorState
+import eu.kanade.presentation.manga.components.SettingsTranslationGlossaryViewModel
+import eu.kanade.presentation.manga.components.TranslationGlossaryEditor
 import eu.kanade.presentation.more.settings.Preference
+import eu.kanade.presentation.more.settings.widget.EditTextPreferenceWidget
+import eu.kanade.presentation.more.settings.widget.ListPreferenceWidget
+import eu.kanade.presentation.more.settings.widget.TextPreferenceWidget
 import eu.kanade.presentation.more.settings.widget.TriStateListDialog
+import eu.kanade.tachiyomi.data.backup.TranslationSettingsRestoreFence
 import eu.kanade.tachiyomi.data.translation.ModelDownloadManager
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.ui.translation.TranslationQuickstartScreen
+import eu.kanade.tachiyomi.ui.translation.translationFailureMessage
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import li.joye.yakuyomi.engine.LlmModels
@@ -76,6 +91,34 @@ private fun providerLabel(provider: LlmProvider): String = when (provider.id) {
 /** 「改設定後更新已翻章」對話框種類：UPGRADE＝改去字方法(升級重繪)、LAYOUT＝改排版(各章用原去字法重繪、只套新排版)。 */
 private enum class RenderUpdateKind { UPGRADE, LAYOUT }
 
+internal enum class ApiKeySaveResult {
+    SAVED,
+    STALE_OR_RESTORING,
+    ENCRYPTION_FAILED,
+}
+
+internal fun confirmTranslationApiKeyChange(
+    restoreFence: TranslationSettingsRestoreFence,
+    expectedRevision: Long,
+    targetProviderId: String,
+    newKey: String,
+    prefs: TranslationPreferences,
+    invalidateDiscovery: () -> Unit,
+): ApiKeySaveResult {
+    return restoreFence.withIdleAccess {
+        if (restoreFence.state.value.revision != expectedRevision ||
+            prefs.provider.get() != targetProviderId
+        ) {
+            ApiKeySaveResult.STALE_OR_RESTORING
+        } else if (prefs.setApiKey(targetProviderId, newKey)) {
+            invalidateDiscovery()
+            ApiKeySaveResult.SAVED
+        } else {
+            ApiKeySaveResult.ENCRYPTION_FAILED
+        }
+    } ?: ApiKeySaveResult.STALE_OR_RESTORING
+}
+
 object SettingsTranslationScreen : SearchableSettings {
 
     @ReadOnlyComposable
@@ -93,22 +136,38 @@ object SettingsTranslationScreen : SearchableSettings {
                 navigator.push(TranslationQuickstartScreen())
             }
         }
-        super<SearchableSettings>.Content()
+        val glossary = viewModel<SettingsTranslationGlossaryViewModel>()
+        val handleBack = eu.kanade.presentation.util.LocalBackPress.current
+        eu.kanade.presentation.more.settings.PreferenceScaffold(
+            titleRes = getTitleRes(),
+            onBackPressed = if (handleBack != null) handleBack::invoke else null,
+            actions = { AppBarAction() },
+            itemsProvider = { preferences(glossary) },
+        )
+        glossary.editor?.let { editor -> TranslationGlossaryEditor(editor) { glossary.editor = null } }
     }
 
     @Composable
-    override fun getPreferences(): List<Preference> {
+    override fun getPreferences(): List<Preference> = preferences(null)
+
+    @Composable
+    private fun <T> PreferenceData<T>.valueForScreen(active: Boolean): T =
+        if (active) collectAsState().value else defaultValue()
+
+    @Composable
+    private fun preferences(glossary: SettingsTranslationGlossaryViewModel?): List<Preference> {
+        val active = glossary != null
         val prefs = remember { Injekt.get<TranslationPreferences>() }
         val navigator = LocalNavigator.currentOrThrow
         // 即時翻譯開關 → 控制 warm 引擎生命週期（開＝預暖、關＝釋放 ~100MB）。
-        val engineService = remember { Injekt.get<TranslationEngineService>() }
+        val engineService by remember { lazy { Injekt.get<TranslationEngineService>() } }
         // 「閱讀後刪除」綁下載偏好同一個 pref → 與下載設定頁連動（任一邊改都同步）。
         val downloadPrefs = remember { Injekt.get<DownloadPreferences>() }
-        val translationManager = remember { Injekt.get<TranslationManager>() }
-        val scope = rememberCoroutineScope()
+        val translationManager by remember { lazy { Injekt.get<TranslationManager>() } }
+        val scope = rememberCoroutineScope { Dispatchers.Main.immediate }
         val context = LocalContext.current
-        val showAdvanced by prefs.showAdvanced.collectAsState()
-        val privacyAck by prefs.privacyAcknowledged.collectAsState()
+        val showAdvanced = prefs.showAdvanced.valueForScreen(active)
+        val privacyAck = prefs.privacyAcknowledged.valueForScreen(active)
         val cores = remember { Runtime.getRuntime().availableProcessors() }
         // 進階參數 subtitle 的「。現值：%s」尾綴（%s 由 EditTextPreference 框架填現值）。
         val curSuffix = stringResource(MR.strings.pref_translation_adv_current)
@@ -120,37 +179,100 @@ object SettingsTranslationScreen : SearchableSettings {
             title = stringResource(MR.strings.pref_translation_render_manual_note),
         )
         // 進階滑桿現值（Int pref → SliderPreference 需要 value + onValueChanged）。
-        val stripPadVal by prefs.stripPad.collectAsState()
-        val dbnetSizeVal by prefs.dbnetSize.collectAsState()
-        val maskDilateVal by prefs.maskDilate.collectAsState()
+        val stripPadVal = prefs.stripPad.valueForScreen(active)
+        val dbnetSizeVal = prefs.dbnetSize.valueForScreen(active)
+        val maskDilateVal = prefs.maskDilate.valueForScreen(active)
 
         // —— 多 LLM 供應商（m-i-t 全部 + OpenRouter）+ 自動撈模型清單 ——
-        val providerId by prefs.provider.collectAsState()
+        val providerId = prefs.provider.valueForScreen(active)
         val providerPreset = remember(providerId) { LlmProviders.byId(providerId) }
-        val modelVal by prefs.model.collectAsState()
+        val apiBaseVal = prefs.apiBase.valueForScreen(active)
+        val apiKeyVal = if (active) prefs.apiKeyFor(providerId).collectAsState().value else ""
+        val modelVal = prefs.model.valueForScreen(active)
         // 顯示名走 [providerLabel]（引擎的 displayName 有幾家是寫死的中文）。
         val providerEntries = LlmProviders.ALL.associate { it.id to providerLabel(it) }.toImmutableMap()
         val providerName = providerLabel(providerPreset)
-        var modelPicker by remember { mutableStateOf<List<String>?>(null) }
-        var fetchingModels by remember { mutableStateOf(false) }
+        val restoringBackup = stringResource(MR.strings.restoring_backup)
+        val providerTitle = stringResource(MR.strings.pref_translation_provider)
+        val providerSummary = stringResource(MR.strings.pref_translation_provider_summary)
+        val apiBaseTitle = stringResource(MR.strings.pref_translation_api_base)
+        val apiBaseSummary = stringResource(MR.strings.pref_translation_api_base_summary)
+        val apiKeyTitle = stringResource(MR.strings.pref_translation_api_key)
+        val apiKeySummary = stringResource(MR.strings.pref_translation_api_key_summary, providerName)
+        val modelTitle = stringResource(MR.strings.pref_translation_model)
+        val modelDefaultSummary = stringResource(
+            MR.strings.pref_translation_model_default_summary,
+            providerPreset.defaultModel,
+        )
+        val modelSubtitle = if (modelVal.isNotBlank()) "%s" else modelDefaultSummary.replace("%", "%%")
+        val restoreFence = remember { TranslationSettingsRestoreFence.application }
+        val restoreState = if (active) restoreFence.state.collectAsState().value else restoreFence.state.value
+        val modelDiscovery = remember(active, prefs, scope, context) {
+            if (!active) return@remember null
+            ModelDiscoveryController(
+                scope = scope,
+                currentSource = {
+                    val id = prefs.provider.get()
+                    ModelDiscoverySource(id, prefs.apiBase.get(), prefs.apiKeyFor(id).get())
+                },
+                loadModels = { source ->
+                    val preset = LlmProviders.byId(source.providerId)
+                    LlmModels.listDetailed(
+                        LlmProviders.modelsUrlOf(preset, source.apiBase),
+                        preset.modelSource,
+                        source.apiKey,
+                    )
+                },
+                onEmpty = { failure ->
+                    val message = when (val code = failure?.let(TranslationFailureCode::fromServerFailure)) {
+                        null, TranslationFailureCode.UNKNOWN -> MR.strings.pref_translation_fetch_models_empty
+                        TranslationFailureCode.SERVER_RESPONSE -> MR.strings.pref_translation_fetch_models_invalid
+                        else -> translationFailureMessage(code)
+                    }
+                    context.toast(context.ctxStringResource(message))
+                },
+            )
+        }
+        val modelDiscoveryState = modelDiscovery?.state?.collectAsState()?.value ?: ModelDiscoveryController.State()
+        if (modelDiscovery != null) {
+            DisposableEffect(modelDiscovery) {
+                onDispose { modelDiscovery.close() }
+            }
+            LaunchedEffect(modelDiscovery, prefs, restoreFence) {
+                prefs.provider.changes().collectLatest { id ->
+                    combine(prefs.apiBase.changes(), prefs.apiKeyFor(id).changes(), restoreFence.state) { _, _, _ ->
+                        Unit
+                    }
+                        .collect { modelDiscovery.synchronizeConfiguration() }
+                }
+            }
+        }
 
-        // 模型自動下載 + 狀態（下載完才重算 modelPresence）。
-        val modelDownloadManager = remember { Injekt.get<ModelDownloadManager>() }
-        val modelDownloadState by modelDownloadManager.state.collectAsState()
-        val filesRevision by modelDownloadManager.filesRevision.collectAsState()
-        // 翻譯組下載完 / 刪除後重算（Done 是 data class、每次新物件；delete 後回 Idle 也會觸發）。
-        val modelsJustDownloaded = modelDownloadState
-        val modelPresence by produceState<List<TranslationEngineConfig.RolePresence>?>(
-            initialValue = null,
-            modelsJustDownloaded,
-            filesRevision,
-        ) {
-            value = withContext(Dispatchers.IO) { TranslationEngineConfig.modelPresence(context) }
+        // 模型自動下載 + 狀態（非下載中狀態變化或檔案版本遞增時重算，避免每次百分比進度重掃磁碟/SAF）。
+        val modelDownloadManager by remember { lazy { Injekt.get<ModelDownloadManager>() } }
+        val modelDownloadState = if (active) {
+            modelDownloadManager.state.collectAsState().value
+        } else {
+            ModelDownloadManager.State.Idle
         }
+        val filesRevision = if (active) modelDownloadManager.filesRevision.collectAsState().value else 0
+        val modelRefreshState = modelDownloadState.takeUnless { it is ModelDownloadManager.State.Running }
+        val modelSnapshot = if (active) {
+            produceState<Pair<List<TranslationEngineConfig.RolePresence>, Boolean>?>(
+                initialValue = null,
+                modelRefreshState,
+                filesRevision,
+            ) {
+                value = withContext(Dispatchers.IO) {
+                    TranslationEngineConfig.modelPresence(context) to TranslationEngineConfig.modelsOutdated(context)
+                }
+            }.value
+        } else {
+            null
+        }
+        val modelPresence = modelSnapshot?.first
         // 舊版（v1 ONNX/LaMa）模型偵測：齊全但缺 v2 NCNN → 提示更新（否則去字會壞卻無警示）。
-        val modelsOutdated by produceState(initialValue = false, modelsJustDownloaded, filesRevision) {
-            value = withContext(Dispatchers.IO) { TranslationEngineConfig.modelsOutdated(context) }
-        }
+        val modelsOutdated = modelSnapshot?.second ?: false
         val modelStatusOutdated = stringResource(MR.strings.pref_translation_model_status_outdated)
         val modelStatusChecking = stringResource(MR.strings.pref_translation_model_status_checking)
         val modelStatusSubtitle = modelPresence?.let { mp ->
@@ -169,21 +291,27 @@ object SettingsTranslationScreen : SearchableSettings {
         } ?: modelStatusChecking
 
         // 全域翻譯總開關：關閉時整頁只剩「快速上手 + 啟用翻譯」兩項、其餘（顯示進階 + 所有組）全部隱藏（自動翻譯一律不做）。
-        val masterEnabled by prefs.translationMasterEnabled.collectAsState()
+        val masterEnabled = prefs.translationMasterEnabled.valueForScreen(active)
 
         // 即時翻譯分類過濾。
-        val getCategories = remember { Injekt.get<GetCategories>() }
-        val allCategories by getCategories.subscribe().collectAsState(initial = emptyList())
-        val liveIncluded by prefs.liveTranslateCategories.collectAsState()
-        val liveExcluded by prefs.liveTranslateCategoriesExclude.collectAsState()
+        val allCategories = if (active) {
+            remember { Injekt.get<GetCategories>().subscribe() }.collectAsState(initial = emptyList()).value
+        } else {
+            emptyList()
+        }
+        val liveIncluded = prefs.liveTranslateCategories.valueForScreen(active)
+        val liveExcluded = prefs.liveTranslateCategoriesExclude.valueForScreen(active)
         var showLiveCategoryDialog by rememberSaveable { mutableStateOf(false) }
 
         // per-source 排除：列書庫用到的線上來源。
-        val getSourcesWithFavoriteCount = remember { Injekt.get<GetSourcesWithFavoriteCount>() }
-        val librarySources by produceState<ImmutableMap<String, String>>(initialValue = persistentMapOf()) {
-            getSourcesWithFavoriteCount.subscribe().collect { list ->
-                value = list.associate { (src, _) -> src.id.toString() to src.name }.toImmutableMap()
-            }
+        val librarySources = if (active) {
+            produceState<ImmutableMap<String, String>>(initialValue = persistentMapOf()) {
+                Injekt.get<GetSourcesWithFavoriteCount>().subscribe().collect { list ->
+                    value = list.associate { (src, _) -> src.id.toString() to src.name }.toImmutableMap()
+                }
+            }.value
+        } else {
+            persistentMapOf()
         }
         if (showLiveCategoryDialog) {
             TriStateListDialog(
@@ -286,20 +414,21 @@ object SettingsTranslationScreen : SearchableSettings {
                 },
             )
         }
-        modelPicker?.let { models ->
+        modelDiscoveryState.picker?.takeIf {
+            restoreState.activeRestores == 0 && it.restoreRevision == restoreState.revision
+        }?.let { picker ->
             AlertDialog(
-                onDismissRequest = { modelPicker = null },
-                title = { Text(text = stringResource(MR.strings.pref_translation_pick_model, models.size)) },
+                onDismissRequest = { modelDiscovery?.dismiss(picker) },
+                title = { Text(text = stringResource(MR.strings.pref_translation_pick_model, picker.models.size)) },
                 text = {
                     LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                        items(models) { id ->
+                        items(picker.models) { id ->
                             Text(
                                 text = id,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        prefs.model.set(id)
-                                        modelPicker = null
+                                        modelDiscovery?.select(picker, id, prefs.model::set)
                                     }
                                     .padding(vertical = 12.dp),
                             )
@@ -308,7 +437,7 @@ object SettingsTranslationScreen : SearchableSettings {
                 },
                 confirmButton = {},
                 dismissButton = {
-                    TextButton(onClick = { modelPicker = null }) {
+                    TextButton(onClick = { modelDiscovery?.dismiss(picker) }) {
                         Text(text = stringResource(MR.strings.action_cancel))
                     }
                 },
@@ -366,7 +495,11 @@ object SettingsTranslationScreen : SearchableSettings {
             },
         )
         // 總開關關閉 → 只顯示上面兩項，其餘（顯示進階 + 所有組）全部不 render。
-        if (!masterEnabled) return listOf(quickstartItem, masterItem)
+        val glossaryItem = Preference.PreferenceItem.TextPreference(
+            title = stringResource(MR.strings.translation_glossary_default_title),
+            onClick = { glossary?.editor = GlossaryEditorState(null) },
+        )
+        if (!masterEnabled) return listOf(quickstartItem, masterItem, glossaryItem)
 
         return listOf(
             quickstartItem,
@@ -460,8 +593,9 @@ object SettingsTranslationScreen : SearchableSettings {
                             "auto_whole" to stringResource(MR.strings.pref_translation_inpaint_auto_whole),
                         ),
                         title = stringResource(MR.strings.pref_translation_inpaint_method),
-                        onValueChanged = { _ ->
-                            if (prefs.translationMasterEnabled.get() &&
+                        onValueChanged = { nextMethod ->
+                            if (nextMethod != prefs.inpaintMethod.get() &&
+                                prefs.translationMasterEnabled.get() &&
                                 (prefs.translationEnabled.get() || prefs.liveTranslate.get())
                             ) {
                                 pendingRenderUpdate = RenderUpdateKind.UPGRADE
@@ -524,76 +658,157 @@ object SettingsTranslationScreen : SearchableSettings {
             Preference.PreferenceGroup(
                 title = stringResource(MR.strings.pref_translation_group_provider),
                 preferenceItems = listOfNotNull<Item>(
-                    Preference.PreferenceItem.ListPreference(
-                        preference = prefs.provider,
-                        entries = providerEntries,
-                        title = stringResource(MR.strings.pref_translation_provider),
-                        subtitle = stringResource(MR.strings.pref_translation_provider_summary),
-                        onValueChanged = { _ ->
-                            prefs.model.set("")
-                            true
-                        },
-                    ),
-                    Preference.PreferenceItem.EditTextPreference(
-                        preference = prefs.apiBase,
-                        title = stringResource(MR.strings.pref_translation_api_base),
-                        subtitle = stringResource(MR.strings.pref_translation_api_base_summary),
-                        onValueChanged = { endpoint ->
-                            if (endpoint.trim() != prefs.apiBase.get().trim()) {
-                                prefs.apiKeyFor("custom").set("")
-                                prefs.apiKeyFor("sakura").set("")
+                    Preference.PreferenceItem.CustomPreference(
+                        title = providerTitle,
+                    ) {
+                        key(restoreState.revision) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = providerTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                ListPreferenceWidget(
+                                    value = providerId,
+                                    title = providerTitle,
+                                    subtitle = providerSummary.format(providerEntries[providerId]),
+                                    icon = null,
+                                    entries = providerEntries,
+                                    onValueChange = { nextProvider ->
+                                        restoreFence.withIdleAccess {
+                                            if (restoreFence.state.value.revision == expectedRevision) {
+                                                modelDiscovery?.invalidate()
+                                                if (nextProvider != prefs.provider.get()) {
+                                                    prefs.model.set("")
+                                                }
+                                                prefs.provider.set(nextProvider)
+                                            }
+                                        }
+                                    },
+                                )
                             }
-                            true
-                        },
-                    ).takeIf { providerPreset.baseEditable },
-                    Preference.PreferenceItem.EditTextPreference(
-                        preference = prefs.apiKeyFor(providerId),
-                        allowEmpty = true,
-                        isSecret = true,
-                        title = stringResource(MR.strings.pref_translation_api_key),
-                        subtitle = stringResource(
-                            MR.strings.pref_translation_api_key_summary,
-                            providerName,
-                        ),
-                    ),
-                    Preference.PreferenceItem.EditTextPreference(
-                        preference = prefs.model,
-                        title = stringResource(MR.strings.pref_translation_model),
-                        subtitle = modelVal.ifBlank {
-                            stringResource(
-                                MR.strings.pref_translation_model_default_summary,
-                                providerPreset.defaultModel,
-                            )
-                        },
-                    ),
+                        }
+                    },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = apiBaseTitle,
+                    ) {
+                        key(restoreState.revision) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = apiBaseTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                EditTextPreferenceWidget(
+                                    title = apiBaseTitle,
+                                    subtitle = apiBaseSummary,
+                                    icon = null,
+                                    value = apiBaseVal,
+                                    onConfirm = { endpoint ->
+                                        restoreFence.withIdleAccess {
+                                            if (restoreFence.state.value.revision != expectedRevision) {
+                                                false
+                                            } else {
+                                                modelDiscovery?.invalidate()
+                                                if (endpoint.trim() != prefs.apiBase.get().trim()) {
+                                                    prefs.apiKeyFor("custom").set("")
+                                                    prefs.apiKeyFor("sakura").set("")
+                                                }
+                                                prefs.apiBase.set(endpoint)
+                                                true
+                                            }
+                                        } == true
+                                    },
+                                )
+                            }
+                        }
+                    }.takeIf { providerPreset.baseEditable },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = apiKeyTitle,
+                    ) {
+                        key(restoreState.revision, providerId) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = apiKeyTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                val targetProviderId = providerId
+                                EditTextPreferenceWidget(
+                                    title = apiKeyTitle,
+                                    subtitle = apiKeySummary,
+                                    icon = null,
+                                    value = apiKeyVal,
+                                    allowEmpty = true,
+                                    isSecret = true,
+                                    onConfirm = { newKey ->
+                                        val result = confirmTranslationApiKeyChange(
+                                            restoreFence = restoreFence,
+                                            expectedRevision = expectedRevision,
+                                            targetProviderId = targetProviderId,
+                                            newKey = newKey,
+                                            prefs = prefs,
+                                            invalidateDiscovery = { modelDiscovery?.invalidate() },
+                                        )
+                                        if (result == ApiKeySaveResult.ENCRYPTION_FAILED) {
+                                            context.toast(
+                                                context.ctxStringResource(
+                                                    MR.strings.pref_translation_api_key_save_failed,
+                                                ),
+                                            )
+                                        }
+                                        result == ApiKeySaveResult.SAVED
+                                    },
+                                )
+                            }
+                        }
+                    },
+                    Preference.PreferenceItem.CustomPreference(
+                        title = modelTitle,
+                    ) {
+                        key(restoreState.revision) {
+                            if (restoreState.activeRestores != 0) {
+                                TextPreferenceWidget(
+                                    title = modelTitle,
+                                    subtitle = restoringBackup,
+                                    onPreferenceClick = null,
+                                )
+                            } else {
+                                val expectedRevision = restoreState.revision
+                                EditTextPreferenceWidget(
+                                    title = modelTitle,
+                                    subtitle = modelSubtitle,
+                                    icon = null,
+                                    value = modelVal,
+                                    onConfirm = { newModel ->
+                                        restoreFence.withIdleAccess {
+                                            if (restoreFence.state.value.revision != expectedRevision) {
+                                                false
+                                            } else {
+                                                prefs.model.set(newModel)
+                                                true
+                                            }
+                                        } == true
+                                    },
+                                )
+                            }
+                        }
+                    },
                     Preference.PreferenceItem.TextPreference(
                         title = stringResource(MR.strings.pref_translation_fetch_models),
-                        subtitle = if (fetchingModels) {
-                            stringResource(MR.strings.pref_translation_fetching)
-                        } else {
-                            stringResource(MR.strings.pref_translation_fetch_models_summary)
+                        enabled = restoreState.activeRestores == 0,
+                        subtitle = when {
+                            restoreState.activeRestores != 0 -> stringResource(MR.strings.restoring_backup)
+                            modelDiscoveryState.fetching -> stringResource(MR.strings.pref_translation_fetching)
+                            else -> stringResource(MR.strings.pref_translation_fetch_models_summary)
                         },
-                        onClick = {
-                            if (!fetchingModels) {
-                                scope.launch {
-                                    fetchingModels = true
-                                    val url = LlmProviders.modelsUrlOf(providerPreset, prefs.apiBase.get())
-                                    val list = LlmModels.list(
-                                        url,
-                                        providerPreset.modelSource,
-                                        prefs.apiKeyFor(providerId).get(),
-                                    )
-                                    fetchingModels = false
-                                    if (list.isEmpty()) {
-                                        context.toast(
-                                            context.ctxStringResource(MR.strings.pref_translation_fetch_models_empty),
-                                        )
-                                    } else {
-                                        modelPicker = list.map { it.id }
-                                    }
-                                }
-                            }
-                        },
+                        onClick = { modelDiscovery?.fetch() },
                     ),
                     // LLM 取樣溫度：低＝更一致貼字直譯、高＝更靈活但可能偏離；多數人不用動（進階、存字串 parse+clamp 0–1）。
                     adv(
@@ -616,6 +831,7 @@ object SettingsTranslationScreen : SearchableSettings {
             Preference.PreferenceGroup(
                 title = stringResource(MR.strings.pref_translation_group_language),
                 preferenceItems = listOfNotNull<Item>(
+                    glossaryItem,
                     Preference.PreferenceItem.ListPreference(
                         preference = prefs.targetLangName,
                         entries = targetLangs,
@@ -675,7 +891,12 @@ object SettingsTranslationScreen : SearchableSettings {
                     Preference.PreferenceItem.TextPreference(
                         title = stringResource(MR.strings.pref_translation_delete_models),
                         subtitle = stringResource(MR.strings.pref_translation_delete_models_summary),
-                        onClick = { modelDownloadManager.delete(TranslationEngineConfig.ModelGroup.TRANSLATION) },
+                        enabled = modelDownloadState !is ModelDownloadManager.State.Running,
+                        onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                modelDownloadManager.delete(TranslationEngineConfig.ModelGroup.TRANSLATION)
+                            }
+                        },
                     ),
                 ).toImmutableList(),
             ),
@@ -691,8 +912,9 @@ object SettingsTranslationScreen : SearchableSettings {
                             "horizontal" to stringResource(MR.strings.pref_translation_orientation_horizontal),
                         ),
                         title = stringResource(MR.strings.pref_translation_orientation),
-                        onValueChanged = { _ ->
-                            if (prefs.translationMasterEnabled.get() &&
+                        onValueChanged = { nextOrientation ->
+                            if (nextOrientation != prefs.orientation.get() &&
+                                prefs.translationMasterEnabled.get() &&
                                 (prefs.translationEnabled.get() || prefs.liveTranslate.get())
                             ) {
                                 pendingRenderUpdate = RenderUpdateKind.LAYOUT
@@ -709,8 +931,9 @@ object SettingsTranslationScreen : SearchableSettings {
                         ),
                         title = stringResource(MR.strings.pref_translation_color_mode),
                         titleBadge = advBadge,
-                        onValueChanged = { _ ->
-                            if (prefs.translationMasterEnabled.get() &&
+                        onValueChanged = { nextColorMode ->
+                            if (nextColorMode != prefs.colorMode.get() &&
+                                prefs.translationMasterEnabled.get() &&
                                 (prefs.translationEnabled.get() || prefs.liveTranslate.get())
                             ) {
                                 pendingRenderUpdate = RenderUpdateKind.LAYOUT
@@ -806,11 +1029,11 @@ object SettingsTranslationScreen : SearchableSettings {
                         stringResource(MR.strings.pref_translation_seg_threshold_desc) + curSuffix,
                         advBadge,
                     ),
-                    // 偵測辨識尺寸（DBNet input）：1024 甜蜜點；步進 128（768–1536，7 檔＝steps 5）。
+                    // Stride-32 PP-OCRv6-Manga detector input sizes across 768..1536 (including default 1120).
                     Preference.PreferenceItem.SliderPreference(
                         value = dbnetSizeVal,
                         valueRange = 768..1536,
-                        steps = 5,
+                        steps = 23,
                         title = stringResource(MR.strings.pref_translation_dbnet_size),
                         subtitle = stringResource(MR.strings.pref_translation_dbnet_size_desc),
                         titleBadge = advBadge,

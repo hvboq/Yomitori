@@ -126,7 +126,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                         }
 
                         override fun onImageLoadError(e: Exception) {
-                            onImageLoadError(e)
+                            this@ReaderPageImageView.onImageLoadError(e)
                         }
                     },
                 )
@@ -143,6 +143,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             scale == minScale
         ) {
             handler?.postDelayed(500) {
+                if (pageView !== this || !isReady || sHeight <= 0) return@postDelayed
                 val point = when (config!!.zoomStartPosition) {
                     ZoomStartPosition.LEFT -> if (forward) PointF(0F, 0F) else PointF(sWidth.toFloat(), 0F)
                     ZoomStartPosition.RIGHT -> if (forward) PointF(sWidth.toFloat(), 0F) else PointF(0F, 0F)
@@ -150,7 +151,8 @@ open class ReaderPageImageView @JvmOverloads constructor(
                 }
 
                 val targetScale = height.toFloat() / sHeight.toFloat()
-                animateScaleAndCenter(targetScale, point)!!
+                val animation = animateScaleAndCenter(targetScale, point) ?: return@postDelayed
+                animation
                     .withDuration(500)
                     .withEasing(EASE_IN_OUT_QUAD)
                     .withInterruptible(true)
@@ -226,6 +228,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
             is AppCompatImageView -> {
                 (it.drawable as? Animatable)?.stop()
                 it.dispose()
+                it.setImageDrawable(null)
             }
         }
         it.isVisible = false
@@ -287,7 +290,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     private fun prepareNonAnimatedImageView() {
         if (pageView is SubsamplingScaleImageView) return
-        ((pageView as? AppCompatImageView)?.drawable as? Animatable)?.stop()
+        recycle()
         removeView(pageView)
 
         pageView = if (isWebtoon) {
@@ -423,6 +426,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
 
     private fun prepareAnimatedImageView() {
         if (pageView is AppCompatImageView) return
+        recycle()
         removeView(pageView)
 
         pageView = if (isWebtoon) {

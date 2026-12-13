@@ -8,7 +8,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.DocumentsContract
-import android.util.Base64
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
@@ -37,6 +36,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import cafe.adriel.voyager.navigator.Navigator
+import com.hippo.unifile.UniFile
+import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.presentation.theme.TachiyomiTheme
 import eu.kanade.presentation.util.Screen
@@ -52,6 +53,8 @@ import eu.kanade.tachiyomi.ui.capture.CaptureReviewViewModel
 import eu.kanade.tachiyomi.ui.capture.CaptureScreen
 import eu.kanade.tachiyomi.ui.capture.CaptureViewModel
 import eu.kanade.tachiyomi.ui.capture.MANGA_META_FILE
+import eu.kanade.tachiyomi.ui.capture.MANGA_META_FILE_LEGACY
+import eu.kanade.tachiyomi.ui.capture.readMangaMeta
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.more.MoreTab
 import kotlinx.coroutines.CoroutineScope
@@ -63,8 +66,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import mihon.testprovider.SafAliasDocumentsProvider
+import mihon.testprovider.SafAliasDocumentsProvider.ReadFaultMode
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -95,9 +100,9 @@ import kotlin.math.abs
 
 /**
  * Actual More menu navigation and CaptureScreen controls, using only UUID-owned cache storage.
- * The second case captures an on-screen neutral data page through the real PixelCopy path.
+ * The two-page case opens a loopback page from the More menu and captures it through PixelCopy.
  * WebView.scrollTo changes the owned page; this is not a physical swipe or delayed-callback race test.
- * Review Save is deliberately never invoked: that action can insert manga into the application DB.
+ * The tests return from review to keep database rows unchanged.
  */
 @RunWith(AndroidJUnit4::class)
 class CaptureScreenUiTest {
@@ -115,10 +120,7 @@ class CaptureScreenUiTest {
     ) { fixture, evidence ->
         withHost(fixture, MoreEntry) { activity ->
             stage(evidence, "more-menu")
-            compose.onNode(hasScrollToIndexAction())
-                .performScrollToNode(hasText(context.stringResource(MR.strings.capture_manga)))
-            compose.onNodeWithText(context.stringResource(MR.strings.capture_manga))
-                .assertIsDisplayed().performClick()
+            openCaptureFromMore()
             compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_browse))
                 .assertIsDisplayed()
             compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_manga))
@@ -134,6 +136,7 @@ class CaptureScreenUiTest {
             }
             assertTrue("Public navigation must not save any capture", fixture.captureFiles().isEmpty())
             assertTrue("Public navigation must not request screenshots", fixture.observations.isEmpty())
+            assertTrue(fixture.server.requests.isEmpty())
             evidence.put("publicMoreMenu", true).put("captureControls", true).put("externalLoads", 0)
             stage(evidence, "public-entry-verified")
         }
@@ -143,28 +146,14 @@ class CaptureScreenUiTest {
     fun continuousCapturePersistsRealPixelsAndStopsThroughUi() = withCase(
         "continuousCapturePersistsRealPixelsAndStopsThroughUi",
     ) { fixture, evidence ->
-        withHost(fixture, CaptureScreen(initialUrl = NEUTRAL_PAGE)) { activity ->
+        withHost(fixture, MoreEntry) { activity ->
+            openCaptureFromMore()
+            compose.onNode(hasSetTextAction()).performTextReplacement(fixture.pageUrl)
+            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_go)).performClick()
+            evidence.put("publicMoreMenu", true)
             stage(evidence, "neutral-page")
-            waitUntil("Neutral WebView did not finish layout") {
-                onMain {
-                    findWebView(activity.window.decorView)?.let {
-                        it.width > 0 && it.height > 0 && it.progress == 100 &&
-                            it.contentHeight * it.scale > it.height + 10
-                    } == true
-                }
-            }
-            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_manga)).performClick()
-            compose.onNode(hasText(context.stringResource(MR.strings.capture_book_name)) and hasSetTextAction())
-                .performTextReplacement(fixture.book)
-            compose.onNodeWithText(context.stringResource(MR.strings.action_ok)).performClick()
-            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_chapter)).performClick()
-            compose.onNode(hasText(context.stringResource(MR.strings.capture_chapter_name)) and hasSetTextAction())
-                .performTextReplacement(fixture.chapter)
-            compose.onNodeWithText(context.stringResource(MR.strings.action_ok)).performClick()
-            onMain {
-                assertEquals(fixture.book, fixture.model.bookName)
-                assertEquals(fixture.chapter, fixture.model.chapterName)
-            }
+            waitNeutralWebViewReady(activity, fixture)
+            configureCaptureNames(fixture)
             compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_continuous_start))
                 .assertIsDisplayed().performClick()
             waitUntil("Continuous Start did not start the actual model") { fixture.model.continuous.value.running }
@@ -211,7 +200,7 @@ class CaptureScreenUiTest {
             pages.keys().forEach { key ->
                 assertTrue(
                     "Metadata must describe only the owned neutral page",
-                    pages.getJSONObject(key).getString("url") == NEUTRAL_PAGE,
+                    pages.getJSONObject(key).getString("url") == fixture.pageUrl,
                 )
             }
             val afterStop = fixture.snapshot()
@@ -251,28 +240,10 @@ class CaptureScreenUiTest {
         "stopDuringProviderWriteDefersReviewUntilCommittedPageIsAccounted",
         useSafFixture = true,
     ) { fixture, evidence ->
-        withHost(fixture, CaptureScreen(initialUrl = NEUTRAL_PAGE)) { activity ->
+        withHost(fixture, CaptureScreen(initialUrl = fixture.pageUrl)) { activity ->
             stage(evidence, "neutral-saf-page")
-            waitUntil("Neutral WebView did not finish layout") {
-                onMain {
-                    findWebView(activity.window.decorView)?.let {
-                        it.width > 0 && it.height > 0 && it.progress == 100 &&
-                            it.contentHeight * it.scale > it.height + 10
-                    } == true
-                }
-            }
-            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_manga)).performClick()
-            compose.onNode(hasText(context.stringResource(MR.strings.capture_book_name)) and hasSetTextAction())
-                .performTextReplacement(fixture.book)
-            compose.onNodeWithText(context.stringResource(MR.strings.action_ok)).performClick()
-            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_chapter)).performClick()
-            compose.onNode(hasText(context.stringResource(MR.strings.capture_chapter_name)) and hasSetTextAction())
-                .performTextReplacement(fixture.chapter)
-            compose.onNodeWithText(context.stringResource(MR.strings.action_ok)).performClick()
-            onMain {
-                assertEquals(fixture.book, fixture.model.bookName)
-                assertEquals(fixture.chapter, fixture.model.chapterName)
-            }
+            waitNeutralWebViewReady(activity, fixture)
+            configureCaptureNames(fixture)
             val gate = fixture.gateFirstWrite()
             var boundaryFailure: Throwable? = null
             try {
@@ -325,7 +296,7 @@ class CaptureScreenUiTest {
                 val pages = JSONObject(File(fixture.chapterDirectory, CAPTURE_META_FILE).readText())
                     .getJSONObject("pages")
                 assertEquals(setOf("001"), pages.keys().asSequence().toSet())
-                assertEquals(NEUTRAL_PAGE, pages.getJSONObject("001").getString("url"))
+                assertEquals(fixture.pageUrl, pages.getJSONObject("001").getString("url"))
                 val afterStop = fixture.snapshot()
                 val callbacksAfterStop = fixture.observations.size
                 val stableUntil = SystemClock.elapsedRealtime() + 3_000
@@ -376,6 +347,166 @@ class CaptureScreenUiTest {
         }
     }
 
+    @Test
+    fun continuousCaptureUnknownSizeShortReadPreservesBookHomeUrl() = withCase(
+        "continuousCaptureUnknownSizeShortReadPreservesBookHomeUrl",
+        useSafFixture = true,
+    ) { fixture, evidence ->
+        val originalHomeUrl = "https://capture.example.invalid/book-home-ui?pad=" + "a".repeat(460)
+        val originalSchemaTag = "keep-ui-book-root"
+        val originalBytes = JSONObject()
+            .put("url", originalHomeUrl)
+            .put("bookSchemaTag", originalSchemaTag)
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        assertTrue("Seeded book metadata must exceed 500 bytes", originalBytes.size > 500)
+        fixture.seedSafMangaMeta(originalBytes)
+
+        withHost(fixture, CaptureScreen(initialUrl = fixture.pageUrl, initialBook = fixture.book)) { activity ->
+            stage(evidence, "neutral-saf-home-seeded")
+            waitNeutralWebViewReady(activity, fixture)
+            waitUntil("Initial book name was not applied") {
+                onMain { fixture.model.bookName == fixture.book }
+            }
+            configureCaptureNames(fixture, enterBook = false)
+
+            val unknownSizeObserved: Boolean
+            val faultStats: MangaMetaFaultStats
+            fixture.hideMangaMetaSize().use {
+                fixture.failMangaMetaShortReads(count = 2).use {
+                    unknownSizeObserved = fixture.mangaMetaUniFile().length() <= 0L
+                    compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_continuous_start))
+                        .assertIsDisplayed().performClick()
+                    waitUntil("Continuous Start did not start the actual model") {
+                        fixture.model.continuous.value.running
+                    }
+                    fixture.captureJob = onMain { fixture.currentCaptureJob() }
+                    val job = checkNotNull(fixture.captureJob)
+                    stage(evidence, "continuous-start-under-short-read")
+                    waitUntil("The first real capture was not persisted", 25_000) {
+                        fixture.model.continuous.value.count == 1 && fixture.pngFiles().size == 1
+                    }
+                    compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_continuous_stop))
+                        .assertIsDisplayed().performClick()
+                    runBlocking { withTimeout(10_000) { job.join() } }
+                    assertFalse("Stop must end the actual continuous job", job.isActive)
+                    assertFalse("Stop must clear the running state", fixture.model.continuous.value.running)
+                    stage(evidence, "continuous-stopped", 1)
+                    waitUntil("Review did not load the persisted page") {
+                        !fixture.review.state.value.loading && fixture.review.state.value.pages.size == 1
+                    }
+                    compose.onNodeWithText(context.stringResource(MR.strings.capture_review_title)).assertIsDisplayed()
+                    compose.onNodeWithText(context.stringResource(MR.strings.capture_review_continue))
+                        .assertIsDisplayed()
+                    val page = fixture.pngFiles().single()
+                    assertEquals("001.png", page.name)
+                    compose.onNodeWithContentDescription(page.name).assertIsDisplayed()
+                }
+            }
+            // Snapshot provider counters before post-capture verification opens .yakuyomi_manga normally.
+            faultStats = fixture.mangaMetaFaultStats()
+
+            val page = fixture.pngFiles().single()
+            verifyPng(page, evidence, darkOnLeft = true)
+            val pages = JSONObject(File(fixture.chapterDirectory, CAPTURE_META_FILE).readText())
+                .getJSONObject("pages")
+            val successes = fixture.observations.count {
+                it.backend == WebViewCaptureBackend.PIXEL_COPY && it.pixelCopyResult == PixelCopy.SUCCESS &&
+                    it.bitmapAvailable
+            }
+            val actualBytes = fixture.mangaMetaFile.readBytes()
+            val safBytes = fixture.readMangaMetaViaSaf()
+            val persistedUrl = fixture.readMangaMetaUrl()
+            val persistedSchemaTag = runCatching {
+                JSONObject(actualBytes.toString(Charsets.UTF_8)).optString("bookSchemaTag")
+            }.getOrNull()
+            val homeBytesExactMatch = actualBytes.contentEquals(originalBytes) && safBytes.contentEquals(originalBytes)
+            val homeUrlPreserved = persistedUrl == originalHomeUrl
+            val bookSchemaTagPreserved = persistedSchemaTag == originalSchemaTag
+            val overwrittenWithCapturedPageUrl = persistedUrl == fixture.pageUrl
+
+            // Record non-identifying comparison evidence before assertions so failing runs still report full state.
+            evidence.put("actualSafWrite", true)
+                .put("unknownSizeObserved", unknownSizeObserved)
+                .put("homeBytesBefore", originalBytes.size)
+                .put("homeShaBefore", sha256(originalBytes))
+                .put("homeBytesAfter", actualBytes.size)
+                .put("homeShaAfter", sha256(actualBytes))
+                .put("safBytesAfter", safBytes.size)
+                .put("safShaAfter", sha256(safBytes))
+                .put("homeBytesExactMatch", homeBytesExactMatch)
+                .put("homeUrlPreserved", homeUrlPreserved)
+                .put("bookSchemaTagPreserved", bookSchemaTagPreserved)
+                .put("overwrittenWithCapturedPageUrl", overwrittenWithCapturedPageUrl)
+                .put("readFaultHits", faultStats.readFaultHits)
+                .put("shortReadBytes", faultStats.shortReadBytes)
+                .put("metaReadOpens", faultStats.metaReadOpens)
+                .put("nextReadFaultCleared", faultStats.nextReadFaultCleared)
+                .put("pngCount", 1).put("metaPages", pages.length()).put("reviewThumbnails", 1)
+                .put("continuousJobCompleted", true).put("pixelCopySuccess", successes)
+
+            assertTrue("SAF provider must report unknown size for .yakuyomi_manga", unknownSizeObserved)
+            assertEquals("Both unknown-size short reads must be consumed", 2, faultStats.readFaultHits)
+            assertEquals("Short-read fault must serve 257-byte prefixes", 257, faultStats.shortReadBytes)
+            assertTrue("Short-read fault must be cleared after consumption", faultStats.nextReadFaultCleared)
+            assertEquals(listOf(1), fixture.model.sessionPages)
+            assertEquals(1, fixture.model.continuous.value.count)
+            assertEquals(1, fixture.review.state.value.sessionPageCount)
+            assertEquals(setOf("001"), pages.keys().asSequence().toSet())
+            assertEquals(fixture.pageUrl, pages.getJSONObject("001").getString("url"))
+            assertTrue("Actual PixelCopy.SUCCESS must be observed independently of saved PNGs", successes > 0)
+            assertTrue("Unknown-size short reads must not overwrite book HOME metadata bytes", homeBytesExactMatch)
+            assertTrue("Original book HOME URL must be preserved", homeUrlPreserved)
+            assertTrue("Unknown root metadata field must be preserved", bookSchemaTagPreserved)
+            assertFalse("Captured page URL must not replace book HOME URL", overwrittenWithCapturedPageUrl)
+            assertArrayEquals(originalBytes, actualBytes)
+            assertArrayEquals(originalBytes, safBytes)
+
+            val afterStop = fixture.snapshot()
+            compose.onNodeWithText(context.stringResource(MR.strings.capture_review_continue)).performClick()
+            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_continuous_start))
+                .assertIsDisplayed()
+            assertEquals("Returning from review must not change stored captures", afterStop, fixture.snapshot())
+            stage(evidence, "saf-short-read-home-verified", 1)
+        }
+    }
+
+    private fun openCaptureFromMore() {
+        compose.onNode(hasScrollToIndexAction())
+            .performScrollToNode(hasText(context.stringResource(MR.strings.capture_manga)))
+        compose.onNodeWithText(context.stringResource(MR.strings.capture_manga))
+            .assertIsDisplayed().performClick()
+    }
+
+    private fun waitNeutralWebViewReady(activity: MainActivity, fixture: Fixture) {
+        waitUntil("Neutral WebView did not finish layout") {
+            onMain {
+                findWebView(activity.window.decorView)?.let {
+                    PAGE_PATH in fixture.server.requests && it.url == fixture.pageUrl && it.title == PAGE_TITLE &&
+                        it.width > 0 && it.height > 0 && it.progress == 100 &&
+                        it.contentHeight * it.scale > it.height + 10
+                } == true
+            }
+        }
+    }
+
+    private fun configureCaptureNames(fixture: Fixture, enterBook: Boolean = true) {
+        if (enterBook) {
+            compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_manga)).performClick()
+            compose.onNode(hasText(context.stringResource(MR.strings.capture_book_name)) and hasSetTextAction())
+                .performTextReplacement(fixture.book)
+            compose.onNodeWithText(context.stringResource(MR.strings.action_ok)).performClick()
+        }
+        compose.onNodeWithContentDescription(context.stringResource(MR.strings.capture_new_chapter)).performClick()
+        compose.onNode(hasText(context.stringResource(MR.strings.capture_chapter_name)) and hasSetTextAction())
+            .performTextReplacement(fixture.chapter)
+        compose.onNodeWithText(context.stringResource(MR.strings.action_ok)).performClick()
+        onMain {
+            assertEquals(fixture.book, fixture.model.bookName)
+            assertEquals(fixture.chapter, fixture.model.chapterName)
+        }
+    }
+
     private fun withCase(
         name: String,
         useSafFixture: Boolean = false,
@@ -403,6 +534,7 @@ class CaptureScreenUiTest {
         } finally {
             runCatching {
                 fixture?.let { owned ->
+                    evidence.put("fixturePageRequests", owned.server.requests.count { it == PAGE_PATH })
                     val continuous = owned.model.continuous.value
                     evidence.put("continuousCount", continuous.count)
                         .put("continuousRunning", continuous.running)
@@ -518,7 +650,9 @@ class CaptureScreenUiTest {
         } ?: Uri.fromFile(directory)
         val book = "neutral-${UUID.randomUUID()}"
         val chapter = "chapter-1"
-        val chapterDirectory = File(directory, "local/$book/$chapter")
+        val mangaDirectory = File(directory, "local/$book")
+        val mangaMetaFile = File(mangaDirectory, MANGA_META_FILE)
+        val chapterDirectory = File(mangaDirectory, chapter)
         override val viewModelStore = ViewModelStore()
         private val storage = StorageManager(
             context,
@@ -543,6 +677,9 @@ class CaptureScreenUiTest {
         val observations = CopyOnWriteArrayList<WebViewCaptureObservation>()
         var captureJob: Job? = null
         private var writeGate: SafAliasDocumentsProvider.WriteGate? = null
+        val server = OnlineReaderFixtureServer(emptyList(), htmlPages = mapOf(PAGE_PATH to PAGE_HTML))
+        val pageUrl get() = server.baseUrl + PAGE_PATH
+
         private val oldObserver = onMain {
             val old = webViewCaptureObserver
             webViewCaptureObserver = { observations.add(it) }
@@ -579,6 +716,53 @@ class CaptureScreenUiTest {
             assertTrue(session.createRequests.any { it.first == "image/png" && it.second == "001" })
         }
 
+        fun seedSafMangaMeta(bytes: ByteArray) {
+            checkNotNull(safSession)
+            check(storageUri.scheme == "content")
+            val localDir = checkNotNull(storage.getLocalSourceDirectory())
+            val mangaDir = localDir.findFile(book)?.takeIf { it.isDirectory }
+                ?: checkNotNull(localDir.createDirectory(book))
+            val metaFile = mangaDir.findFile(MANGA_META_FILE)?.takeIf { it.isFile }
+                ?: checkNotNull(mangaDir.createFile(MANGA_META_FILE))
+            metaFile.openOutputStream().use { it.write(bytes) }
+            check(mangaMetaFile.isFile && mangaMetaFile.readBytes().contentEquals(bytes))
+        }
+
+        fun mangaMetaUniFile(): UniFile {
+            check(storageUri.scheme == "content")
+            val mangaDir = checkNotNull(storage.getLocalSourceDirectory()?.findFile(book))
+            return checkNotNull(mangaDir.findFile(MANGA_META_FILE))
+        }
+
+        fun hideMangaMetaSize(): AutoCloseable {
+            val session = checkNotNull(safSession)
+            check(storageUri.scheme == "content")
+            return session.hideDocumentSize(mangaMetaFile)
+        }
+
+        fun failMangaMetaShortReads(count: Int): AutoCloseable {
+            val session = checkNotNull(safSession)
+            check(storageUri.scheme == "content")
+            return session.failNextRead(mangaMetaFile, ReadFaultMode.SHORT_STREAM, count = count)
+        }
+
+        fun readMangaMetaViaSaf(): ByteArray = mangaMetaUniFile().openInputStream().use { it.readBytes() }
+
+        fun readMangaMetaUrl(): String? = readMangaMeta(
+            checkNotNull(storage.getLocalSourceDirectory()?.findFile(book)),
+        )
+
+        fun mangaMetaFaultStats(): MangaMetaFaultStats {
+            val session = checkNotNull(safSession)
+            val docId = session.documentId(mangaMetaFile)
+            return MangaMetaFaultStats(
+                readFaultHits = session.readFaultHits.get(),
+                shortReadBytes = session.shortReadBytes.get(),
+                metaReadOpens = session.readOpens.count { it == docId },
+                nextReadFaultCleared = session.nextReadFault.get() == null,
+            )
+        }
+
         fun close(retainFiles: Boolean) {
             var failure: Throwable? = null
             fun cleanup(block: () -> Unit) {
@@ -597,6 +781,8 @@ class CaptureScreenUiTest {
             cleanup { if (job != null) runBlocking { withTimeout(10_000) { job.join() } } }
             cleanup { runBlocking { withTimeout(10_000) { modelJobs.forEach { it.join() } } } }
             cleanup { onMain { webViewCaptureObserver = oldObserver } }
+            cleanup { server.close() }
+            cleanup { check(server.failure == null) { "Loopback fixture failed: ${server.failure}" } }
             cleanup {
                 val storageScope = StorageManager::class.java.getDeclaredField("scope").apply { isAccessible = true }
                     .get(storage) as CoroutineScope
@@ -610,7 +796,7 @@ class CaptureScreenUiTest {
             val allowedDirectories =
                 listOfNotNull(
                     chapterDirectory,
-                    File(directory, "local/$book"),
+                    mangaDirectory,
                     File(directory, "local"),
                     safSession?.chapter,
                     directory,
@@ -627,7 +813,10 @@ class CaptureScreenUiTest {
                     parent == chapterDirectory &&
                         (file.name.matches(Regex("[0-9]{3}\\.png")) || file.name == CAPTURE_META_FILE)
                     ) ||
-                    (parent == File(directory, "local/$book") && file.name == MANGA_META_FILE)
+                    (
+                        parent == mangaDirectory &&
+                            (file.name == MANGA_META_FILE || file.name == MANGA_META_FILE_LEGACY)
+                        )
                 check(allowed && file.canonicalFile == File(parent!!.canonicalFile, file.name))
             }
             val observedDirectories = directory.walkTopDown().filter { it.isDirectory }.toSet()
@@ -719,6 +908,8 @@ class CaptureScreenUiTest {
                 val settings = OnlineReaderSettings(context)
                 var failure: Throwable? = null
                 try {
+                    val incognito = Injekt.get<BasePreferences>().incognitoMode
+                    settings.set(incognito, incognito.get())
                     val liveTranslate = Injekt.get<TranslationPreferences>().liveTranslate
                     if (liveTranslate.get()) settings.set(liveTranslate, false)
                     base.evaluate()
@@ -758,6 +949,13 @@ class CaptureScreenUiTest {
         }
     }
 
+    private data class MangaMetaFaultStats(
+        val readFaultHits: Int,
+        val shortReadBytes: Int,
+        val metaReadOpens: Int,
+        val nextReadFaultCleared: Boolean,
+    )
+
     private object MoreEntry : Screen() {
         @Composable
         override fun Content() = MoreTab.Content()
@@ -767,16 +965,14 @@ class CaptureScreenUiTest {
         private const val CAPTURE_MODEL_KEY =
             "androidx.lifecycle.ViewModelProvider.DefaultKey:eu.kanade.tachiyomi.ui.capture.CaptureViewModel"
 
-        private val NEUTRAL_PAGE = "data:text/html;base64," + Base64.encodeToString(
-            (
-                "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>" +
-                    "<style>html,body{margin:0;padding:0}section{height:100vh;width:100%;" +
-                    "background:linear-gradient(90deg,#181818 0 50%,#e8e8e8 50% 100%)}" +
-                    "section+section{background:linear-gradient(90deg,#e8e8e8 0 50%,#181818 50% 100%)}</style>" +
-                    "</head><body><section></section><section></section></body></html>"
-                ).toByteArray(Charsets.UTF_8),
-            Base64.NO_WRAP,
-        )
+        private const val PAGE_PATH = "/capture"
+        private const val PAGE_TITLE = "Neutral capture"
+        private const val PAGE_HTML = "<!doctype html><html><head><title>$PAGE_TITLE</title>" +
+            "<link rel='icon' href='data:,'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+            "<style>html,body{margin:0;padding:0}section{height:100vh;width:100%;" +
+            "background:linear-gradient(90deg,#181818 0 50%,#e8e8e8 50% 100%)}" +
+            "section+section{background:linear-gradient(90deg,#e8e8e8 0 50%,#181818 50% 100%)}</style>" +
+            "</head><body><section></section><section></section></body></html>"
 
         private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
             .digest(bytes).joinToString("") { "%02x".format(it) }

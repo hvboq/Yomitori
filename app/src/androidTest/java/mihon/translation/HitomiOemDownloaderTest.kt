@@ -722,7 +722,7 @@ private class HitomiOemFactoryLease(type: Type, instance: Any) : Closeable {
 }
 
 /** Freeze only the pinned prewarm decision while retaining its exact original state and lazy environment. */
-private class HitomiOemPrewarmLease {
+internal class HitomiOemPrewarmLease {
     private lateinit var controller: Any
     private var originalFinished = false
     private var originalEverForeground = false

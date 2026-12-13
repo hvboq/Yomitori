@@ -11,6 +11,7 @@ import eu.kanade.tachiyomi.data.backup.models.BackupManga
 import eu.kanade.tachiyomi.data.backup.models.BackupTracking
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tachiyomi.data.Database
 import tachiyomi.data.MemoColumnAdapter
 import tachiyomi.data.UpdateStrategyColumnAdapter
@@ -23,6 +24,8 @@ import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.domain.track.interactor.InsertTrack
 import tachiyomi.domain.track.model.Track
+import tachiyomi.source.local.LocalSource
+import tachiyomi.source.local.io.LocalSourcePath
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.util.Date
@@ -57,13 +60,20 @@ class MangaRestorer(
             )
     }
 
+    internal suspend fun fetchCategoriesByName(): Map<String, tachiyomi.domain.category.model.Category> =
+        getCategories.await().associateBy { it.name }
+
     suspend fun restore(
         backupManga: BackupManga,
         backupCategories: List<BackupCategory>,
+        preloadedCategoriesByName: Map<String, tachiyomi.domain.category.model.Category>? = null,
     ) {
+        validateLocalBackupManga(backupManga)
         database.transaction {
             val dbManga = findExistingManga(backupManga)
-            val manga = backupManga.getMangaImpl()
+            val manga = backupManga.getMangaImpl().let {
+                it.copy(thumbnailUrl = normalizeRestoredThumbnailUrl(it.source, it.thumbnailUrl))
+            }
             val restoredManga = if (dbManga == null) {
                 restoreNewManga(manga)
             } else {
@@ -75,6 +85,7 @@ class MangaRestorer(
                 chapters = backupManga.chapters,
                 categories = backupManga.categories,
                 backupCategories = backupCategories,
+                preloadedCategoriesByName = preloadedCategoriesByName,
                 history = backupManga.history,
                 tracks = backupManga.tracking,
                 excludedScanlators = backupManga.excludedScanlators,
@@ -275,11 +286,12 @@ class MangaRestorer(
         chapters: List<BackupChapter>,
         categories: List<Long>,
         backupCategories: List<BackupCategory>,
+        preloadedCategoriesByName: Map<String, tachiyomi.domain.category.model.Category>?,
         history: List<BackupHistory>,
         tracks: List<BackupTracking>,
         excludedScanlators: List<String>,
     ): Manga {
-        restoreCategories(manga, categories, backupCategories)
+        restoreCategories(manga, categories, backupCategories, preloadedCategoriesByName)
         restoreChapters(manga, chapters)
         restoreTracking(manga, tracks)
         restoreHistory(manga, history)
@@ -298,13 +310,14 @@ class MangaRestorer(
         manga: Manga,
         categories: List<Long>,
         backupCategories: List<BackupCategory>,
+        preloadedCategoriesByName: Map<String, tachiyomi.domain.category.model.Category>? = null,
     ) {
-        val dbCategories = getCategories.await()
-        val dbCategoriesByName = dbCategories.associateBy { it.name }
+        if (categories.isEmpty() || backupCategories.isEmpty()) return
+        val dbCategoriesByName = preloadedCategoriesByName ?: getCategories.await().associateBy { it.name }
 
         val backupCategoriesByOrder = backupCategories.associateBy { it.order }
 
-        val mangaCategoriesToUpdate = categories.mapNotNull { backupCategoryOrder ->
+        val mangaCategoriesToUpdate = categories.mapNotNullTo(LinkedHashSet()) { backupCategoryOrder ->
             backupCategoriesByOrder[backupCategoryOrder]?.let { backupCategory ->
                 dbCategoriesByName[backupCategory.name]?.let { dbCategory ->
                     Pair(manga.id, dbCategory.id)
@@ -323,7 +336,7 @@ class MangaRestorer(
     }
 
     private suspend fun restoreHistory(manga: Manga, backupHistory: List<BackupHistory>) {
-        val toUpdate = backupHistory.mapNotNull { history ->
+        val toUpdate = mergeBackupHistory(backupHistory).mapNotNull { history ->
             val dbHistory = database.historyQueries
                 .getHistoryByChapterUrlAndMangaId(history.url, manga.id)
                 .awaitAsOneOrNull()
@@ -370,7 +383,9 @@ class MangaRestorer(
 
         val (existingTracks, newTracks) = backupTracks
             .mapNotNull {
-                val track = it.getTrackImpl()
+                val track = it.getTrackImpl().let { restored ->
+                    restored.copy(remoteUrl = sanitizeRestoredTrackingUrl(restored.remoteUrl))
+                }
                 val dbTrack = dbTrackByTrackerId[track.trackerId]
                     ?: // New track
                     return@mapNotNull track.copy(
@@ -432,8 +447,73 @@ class MangaRestorer(
         val existingExcludedScanlators = database.excluded_scanlatorsQueries
             .getExcludedScanlatorsByMangaId(manga.id)
             .awaitAsList()
-        val toInsert = excludedScanlators.filter { it !in existingExcludedScanlators }
+            .toHashSet()
+        val toInsert = excludedScanlators.distinct().filter { it !in existingExcludedScanlators }
         if (toInsert.isEmpty()) return
-        toInsert.forEach { database.excluded_scanlatorsQueries.insert(manga.id, it) }
+        database.transaction {
+            toInsert.forEach { database.excluded_scanlatorsQueries.insert(manga.id, it) }
+        }
+    }
+
+    internal companion object {
+        internal fun normalizeRestoredThumbnailUrl(source: Long, thumbnailUrl: String?): String? {
+            if (source == LocalSource.ID) return null
+            val candidate = thumbnailUrl?.trim() ?: return null
+            if (candidate.isEmpty() || candidate.any(Char::isISOControl)) return null
+            if (!candidate.startsWith("http://", ignoreCase = true) &&
+                !candidate.startsWith("https://", ignoreCase = true)
+            ) {
+                return null
+            }
+            val authorityStart = candidate.indexOf("://") + 3
+            val firstAuthorityChar = candidate.getOrNull(authorityStart) ?: return null
+            if (firstAuthorityChar == '/' || firstAuthorityChar == '\\') return null
+            return candidate.takeIf { it.toHttpUrlOrNull()?.host?.isNotEmpty() == true }
+        }
+
+        internal fun sanitizeRestoredTrackingUrl(rawUrl: String): String {
+            if (rawUrl.isBlank() || rawUrl.any(Char::isISOControl)) return ""
+            val trimmed = rawUrl.trim()
+            val parsed = trimmed.toHttpUrlOrNull() ?: return ""
+            if (parsed.scheme != "http" && parsed.scheme != "https") return ""
+            if (parsed.host.isBlank()) return ""
+            if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return ""
+            if (parsed.fragment != null) return ""
+            return trimmed
+        }
+
+        internal fun validateLocalBackupManga(backupManga: BackupManga) {
+            if (backupManga.source != LocalSource.ID) return
+            if (!LocalSourcePath.isValidSegment(backupManga.url)) {
+                throw IllegalArgumentException("Invalid local manga path")
+            }
+            backupManga.chapters.forEach { chapter ->
+                if (LocalSourcePath.parseChapterUrl(chapter.url, expectedMangaUrl = backupManga.url) == null) {
+                    throw IllegalArgumentException("Invalid local chapter path")
+                }
+            }
+            backupManga.history.forEach { history ->
+                if (LocalSourcePath.parseChapterUrl(history.url, expectedMangaUrl = backupManga.url) == null) {
+                    throw IllegalArgumentException("Invalid local history chapter path")
+                }
+            }
+        }
+
+        internal fun mergeBackupHistory(backupHistory: List<BackupHistory>): List<BackupHistory> {
+            val merged = LinkedHashMap<String, BackupHistory>(backupHistory.size)
+            for (history in backupHistory) {
+                val duration = history.readDuration.coerceAtLeast(0L)
+                val existing = merged[history.url]
+                merged[history.url] = if (existing == null) {
+                    history.copy(readDuration = duration)
+                } else {
+                    existing.copy(
+                        lastRead = max(existing.lastRead, history.lastRead),
+                        readDuration = max(existing.readDuration, duration),
+                    )
+                }
+            }
+            return merged.values.toList()
+        }
     }
 }

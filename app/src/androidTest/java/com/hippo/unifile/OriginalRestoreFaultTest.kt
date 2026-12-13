@@ -6,6 +6,9 @@ import android.graphics.Color
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import eu.kanade.tachiyomi.data.nightread.NightPages
+import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.data.translation.TranslationBusy
 import kotlinx.coroutines.CancellationException
@@ -190,16 +193,26 @@ class OriginalRestoreFaultTest {
         )
         assertEquals("Failed or cancelled recovery must release the busy counter", 0, TranslationBusy.active.value)
         val after = snapshot(fixture.directory)
+        val revisionPath = ".yakuyomi/${NightSourceRevision.fileName(PAGE)}"
         assertEquals(
-            "Recovery must not create, delete or rename any file or directory",
-            fixture.namesBefore,
+            "Rollback may create only its Night source revision",
+            fixture.namesBefore + revisionPath,
             names(fixture.directory),
         )
         assertEquals(
             "No manifest, journal, OCR JSON, mask or completion file may appear",
-            fixture.before.keys,
+            fixture.before.keys + revisionPath,
             after.keys,
         )
+        val revisionBytes = after.getValue(revisionPath)
+        val revision = NightSourceRevision.decode(revisionBytes)
+        assertArrayEquals(revisionBytes, NightSourceRevision.encode(revision))
+        assertTrue("Verified rollback commits its Night source revision", revision.committed)
+        assertEquals(NightSourceRevision.Kind.SOURCE, revision.kind)
+        assertEquals(null, revision.capturedEpoch)
+        val index = NightPages.Index()
+        index.refreshPrepared(fixture.chapter, listOf(PAGE to requireNotNull(fixture.chapter.findFile(PAGE))))
+        assertEquals(null, index.cachedPage(fixture.chapter, PAGE))
         for ((name, bytes) in fixture.before) {
             assertArrayEquals(
                 "Source, display and unrelated bytes must remain unchanged: $name",
@@ -275,6 +288,10 @@ class OriginalRestoreFaultTest {
 
         fun output(file: UniFile, append: Boolean? = null): OutputStream {
             val output = if (append == null) file.openOutputStream() else file.openOutputStream(append)
+            return wrapOutput(file, output)
+        }
+
+        fun wrapOutput(file: UniFile, output: OutputStream): OutputStream {
             if (!isTarget(file)) return output
             val record = StreamRecord(target.length(), TranslationBusy.active.value)
             streams += record
@@ -337,7 +354,10 @@ class OriginalRestoreFaultTest {
     }
 
     /** Keep recursive directory lookups wrapped; URI reads still reach actual private file bytes. */
-    private class FaultingUniFile(private val delegate: UniFile, private val faults: WriteFaults) : UniFile(null) {
+    private class FaultingUniFile(
+        private val delegate: UniFile,
+        private val faults: WriteFaults,
+    ) : UniFile(null), LocalChapterStorage.RawOutputStreamDecorator {
         private fun wrap(file: UniFile?): UniFile? = file?.let { FaultingUniFile(it, faults) }
         override fun createFile(name: String): UniFile? = wrap(delegate.createFile(name))
         override fun createDirectory(name: String): UniFile? = wrap(delegate.createDirectory(name))
@@ -362,6 +382,7 @@ class OriginalRestoreFaultTest {
         override fun renameTo(name: String): Boolean = delegate.renameTo(name)
         override fun openOutputStream(): OutputStream = faults.output(delegate)
         override fun openOutputStream(append: Boolean): OutputStream = faults.output(delegate, append)
+        override fun wrapRawOutputStream(stream: OutputStream): OutputStream = faults.wrapOutput(delegate, stream)
         override fun openInputStream(): InputStream = delegate.openInputStream()
         override fun createRandomAccessFile(mode: String): UniRandomAccessFile = delegate.createRandomAccessFile(mode)
     }

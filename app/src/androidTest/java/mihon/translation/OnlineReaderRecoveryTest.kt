@@ -22,8 +22,8 @@ import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
+import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.HttpPageLoader
-import eu.kanade.tachiyomi.ui.reader.loader.TranslatingPageLoader
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import kotlinx.coroutines.flow.first
@@ -70,7 +70,7 @@ class OnlineReaderRecoveryTest {
     fun retryCurrentChapterKeepsAnotherDownloadErrorUntouched() = runCase("retry-one-error") { fixture ->
         val (otherManga, otherChapter) = fixture.addChapter("/chapter-b")
         fixture.stage("two_real_download_errors") {
-            fixture.server.failPageLists += setOf("/chapter", "/chapter-b")
+            fixture.server.unavailablePaths += setOf("/chapter", "/chapter-b")
             downloads.downloadChapters(fixture.manga, listOf(fixture.chapter), autoStart = false)
             downloads.downloadChapters(otherManga, listOf(otherChapter), autoStart = false)
             downloads.startDownloads()
@@ -85,7 +85,7 @@ class OnlineReaderRecoveryTest {
         }
         val otherRequests = fixture.server.requests.count { it == "/chapter-b" }
         fixture.stage("same_reader_retries_only_selected_error") {
-            fixture.server.failPageLists -= "/chapter"
+            fixture.server.unavailablePaths -= "/chapter"
             fixture.settings.set(prefs.liveTranslate, true)
             fixture.clickChapterAction(stop = false)
             fixture.awaitReload()
@@ -336,7 +336,7 @@ class OnlineReaderRecoveryTest {
         fun awaitReload() {
             waitFor(120000) {
                 check(server.failure == null) { "Fixture server failed" }
-                loader() is TranslatingPageLoader
+                loader() is DownloadPageLoader
             }
             scenario.onActivity { assertTrue("Reader instance must stay the same", it === activity) }
             waitFor(10000) { activity.viewModel.state.value.currentPage == 2 }

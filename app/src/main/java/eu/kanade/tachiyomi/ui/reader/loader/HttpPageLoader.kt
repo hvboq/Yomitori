@@ -7,6 +7,7 @@ import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,21 +45,20 @@ internal class HttpPageLoader(
 
     private val preloadSize = 4
 
-    init {
-        scope.launchIO {
-            flow {
-                while (true) {
-                    emit(runInterruptible { queue.take() })
-                }
+    private val queueJob = scope.launchIO {
+        flow {
+            while (true) {
+                emit(runInterruptible { queue.take() })
             }
-                .filter { it.page.status == Page.State.Queue }
-                .collect {
-                    internalLoadPage(
-                        page = it.page,
-                        force = it.priority == PriorityPage.RETRY,
-                    )
-                }
         }
+            .filter { it.refreshed?.isActive ?: (it.page.status == Page.State.Queue) }
+            .collect {
+                internalLoadPage(
+                    page = it.page,
+                    force = it.priority == PriorityPage.RETRY,
+                )
+                it.refreshed?.complete(Unit)
+            }
     }
 
     override var isLocal: Boolean = false
@@ -70,6 +70,18 @@ internal class HttpPageLoader(
         return chapterCache.getImageFile(imageUrl).inputStream()
     }
 
+    /** Re-enqueues a Ready page whose ChapterCache entry was evicted; returns true if still cached. */
+    fun ensureCached(page: ReaderPage): Boolean {
+        if (isRecycled) return false
+        val imageUrl = page.imageUrl ?: return false
+        if (page.status == Page.State.Ready && chapterCache.isImageInCache(imageUrl)) return true
+        if (page.status == Page.State.Ready) {
+            page.status = Page.State.Queue
+            queue.offer(PriorityPage(page, PriorityPage.DEFAULT))
+        }
+        return false
+    }
+
     /**
      * Returns the page list for a chapter. It tries to return the page list from the local cache,
      * otherwise fallbacks to network.
@@ -78,7 +90,7 @@ internal class HttpPageLoader(
         val pages = try {
             chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!)
         } catch (e: Throwable) {
-            if (e is CancellationException) {
+            if (e is CancellationException || e is Error) {
                 throw e
             }
             source.getPageList(chapter.chapter)
@@ -132,6 +144,19 @@ internal class HttpPageLoader(
         queue.offer(PriorityPage(page, PriorityPage.RETRY))
     }
 
+    /** Wait for this cache replacement even when the old HTTP response is still marked Ready. */
+    suspend fun refreshInvalidOriginal(page: ReaderPage) {
+        val refreshed = CompletableDeferred<Unit>(queueJob)
+        val item = PriorityPage(page, PriorityPage.RETRY, refreshed)
+        queue.offer(item)
+        try {
+            refreshed.await()
+        } finally {
+            refreshed.cancel()
+            queue.remove(item)
+        }
+    }
+
     override fun recycle() {
         super.recycle()
         scope.cancel()
@@ -145,7 +170,7 @@ internal class HttpPageLoader(
                     val pagesToSave = pages.map { Page(it.index, it.url, it.imageUrl) }
                     chapterCache.putPageListToCache(chapter.chapter.toDomainChapter()!!, pagesToSave)
                 } catch (e: Throwable) {
-                    if (e is CancellationException) {
+                    if (e is CancellationException || e is Error) {
                         throw e
                     }
                 }
@@ -197,6 +222,7 @@ internal class HttpPageLoader(
             page.stream = { chapterCache.getImageFile(imageUrl).inputStream() }
             page.status = Page.State.Ready
         } catch (e: Throwable) {
+            if (e is Error) throw e
             page.status = Page.State.Error(e)
             if (e is CancellationException) {
                 throw e
@@ -212,6 +238,7 @@ internal class HttpPageLoader(
 private class PriorityPage(
     val page: ReaderPage,
     val priority: Int,
+    val refreshed: CompletableDeferred<Unit>? = null,
 ) : Comparable<PriorityPage> {
     companion object {
         private val idGenerator = AtomicInt(0)

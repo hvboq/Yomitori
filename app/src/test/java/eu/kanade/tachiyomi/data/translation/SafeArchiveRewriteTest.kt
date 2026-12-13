@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.translation
 
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
+import kotlinx.coroutines.CancellationException
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -13,6 +14,42 @@ import java.util.zip.CRC32
 import java.util.zip.ZipFile
 
 class SafeArchiveRewriteTest {
+    @Test
+    fun `pause during extraction stops before the next chunk`() = temporary { root ->
+        val page = "001.png"
+        val bytes = ByteArray(128 * 1024)
+        val staged = File(root, page)
+        shouldThrow<SafeArchiveRewrite.Stopped> {
+            SafeArchiveRewrite.extractSinglePass(listOf(page to true), root, { visit ->
+                visit(page, true) { bytes.inputStream() }
+            }) { staged.length() > 0 }
+        }
+        (staged.length() in 1L until bytes.size.toLong()) shouldBe true
+    }
+
+    @Test
+    fun `only identical staged members skip packing`() = temporary { root ->
+        val pages = File(root, "pages").apply { mkdir() }
+        val zip = File(root, "replacement.zip")
+        val marker = ".yakuyomi/state.wip"
+        val original = SafeArchiveRewrite.extract(
+            listOf("001.jpg" to true, marker to true),
+            pages,
+            { byteArrayOf(1).inputStream() },
+        ) { false }
+        SafeArchiveRewrite.packAndVerify(pages, zip, original) { false } shouldBe false
+        zip.exists() shouldBe false
+
+        val page = File(pages, "001.jpg")
+        page.writeBytes(byteArrayOf(2))
+        SafeArchiveRewrite.packAndVerify(pages, zip, original) { false } shouldBe true
+        ZipFile(zip).use { it.getInputStream(it.getEntry("001.jpg")).use { input -> input.read() } } shouldBe 2
+        page.writeBytes(byteArrayOf(1))
+        File(pages, marker).delete() shouldBe true
+        SafeArchiveRewrite.packAndVerify(pages, zip, original) { false } shouldBe true
+        ZipFile(zip).use { it.getEntry(marker) } shouldBe null
+    }
+
     @Test
     fun `unsafe nested duplicate and reserved names fail before extracting any entry`() = temporary { root ->
         val invalid = listOf(
@@ -202,6 +239,54 @@ class SafeArchiveRewriteTest {
     }
 
     @Test
+    fun `hard cancellation after a partial write restores the file before propagating`() = temporary { root ->
+        val (original, replacement) = files(root)
+        replacement.writeBytes(ByteArray(192 * 1024) { it.toByte() })
+        val visible = File(root, "visible.cbz").apply { writeBytes(original.readBytes()) }
+        val backup = MemoryStorage()
+        val target = object : SafeArchiveRewrite.Storage {
+            var writes = 0
+            override fun read() = visible.inputStream()
+            override fun write(): OutputStream {
+                writes++
+                return visible.outputStream()
+            }
+        }
+        val cancellation = CancellationException("archive checkpoint cancelled")
+        val error = shouldThrow<CancellationException> {
+            SafeArchiveRewrite.commit(original, replacement, target, backup) {
+                if (target.writes == 1 && visible.length() > 0) {
+                    (visible.length() < replacement.length()) shouldBe true
+                    throw cancellation
+                }
+                false
+            }
+        }
+        error shouldBe cancellation
+        target.writes shouldBe 2
+        visible.readBytes().toList() shouldBe original.readBytes().toList()
+        backup.bytes.toList() shouldBe original.readBytes().toList()
+    }
+
+    @Test
+    fun `rollback failure stays attached to hard cancellation and leaves the original backup`() = temporary { root ->
+        val (original, replacement) = files(root)
+        val target = MemoryStorage(original.readBytes(), failWrites = setOf(2))
+        val backup = MemoryStorage()
+        val cancellation = CancellationException("archive checkpoint cancelled")
+        val error = shouldThrow<CancellationException> {
+            SafeArchiveRewrite.commit(original, replacement, target, backup) {
+                if (target.writes == 1) throw cancellation
+                false
+            }
+        }
+        error shouldBe cancellation
+        target.writes shouldBe 2
+        error.suppressed.single().message shouldBe "Injected storage failure"
+        backup.bytes.toList() shouldBe original.readBytes().toList()
+    }
+
+    @Test
     fun `successful commit retains verified original backup`() = temporary { root ->
         val (original, replacement) = files(root)
         val target = MemoryStorage(original.readBytes())
@@ -220,6 +305,52 @@ class SafeArchiveRewriteTest {
         target.bytes.toList() shouldBe original.readBytes().toList()
         backup.bytes.toList() shouldBe original.readBytes().toList()
         target.writes shouldBe 2
+    }
+
+    @Test
+    fun `unreadable or altered provider backup cannot strand a truncated chapter`() = temporary { root ->
+        val (original, replacement) = files(root)
+        for (denyRead in listOf(true, false)) {
+            val target = MemoryStorage(original.readBytes(), failWrites = setOf(1))
+            val saved = MemoryStorage()
+            val backup = object : SafeArchiveRewrite.Storage by saved {
+                override fun read() = when {
+                    target.writes == 0 -> saved.read()
+                    denyRead -> throw IOException("Backup temporarily unavailable")
+                    else -> "damaged backup".byteInputStream()
+                }
+            }
+            val error = shouldThrow<IOException> {
+                SafeArchiveRewrite.commit(original, replacement, target, backup) { false }
+            }
+            target.bytes.decodeToString() shouldBe original.readText()
+            target.writes shouldBe 2
+            error.cause!!.suppressed.size shouldBe 0
+            saved.bytes.decodeToString() shouldBe original.readText()
+        }
+    }
+
+    @Test
+    fun `missing or altered staged original falls back to the retained backup`() = temporary { root ->
+        for (remove in listOf(true, false)) {
+            val (original, replacement) = files(root)
+            val expected = original.readText()
+            val target = MemoryStorage(original.readBytes())
+            val backup = MemoryStorage()
+            val error = shouldThrow<IOException> {
+                SafeArchiveRewrite.commit(original, replacement, target, backup) {
+                    if (target.writes == 1) {
+                        if (remove) check(original.delete()) else original.writeText("altered staging file")
+                        throw IOException("Replacement interrupted")
+                    }
+                    false
+                }
+            }
+            target.bytes.decodeToString() shouldBe expected
+            target.writes shouldBe 2
+            error.cause!!.suppressed.size shouldBe 0
+            backup.bytes.decodeToString() shouldBe expected
+        }
     }
 
     @Test

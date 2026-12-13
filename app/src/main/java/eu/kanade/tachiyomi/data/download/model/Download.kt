@@ -37,11 +37,24 @@ data class Download(
 
     @Transient
     val statusFlow = _statusFlow.asStateFlow()
+
+    @Transient
+    @Volatile
+    var failure: DownloadFailure? = null
+
     var status: State
         get() = _statusFlow.value
         set(status) {
+            if (status != State.ERROR) {
+                failure = null
+            }
             _statusFlow.value = status
         }
+
+    fun failWith(failure: DownloadFailure) {
+        this.failure = failure
+        _statusFlow.value = State.ERROR
+    }
 
     @Transient
     val progressFlow = flow {

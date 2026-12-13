@@ -582,7 +582,7 @@ class OcrSamplingPhaseDiagnosticTest {
             val start = SystemClock.elapsedRealtimeNanos()
             boundary.put("call", 1)
             val rc = NcnnBackend.ocrCtc(
-                handle, tensor.chw, tensor.width, tensor.height, pe, steps, indices, logp, false,
+                handle, tensor.chw, tensor.width, tensor.height, pe, steps, dictionary.size, indices, logp, false,
             )
             boundary.put("exit", 1).put("rc", rc).put("expectedRc", steps)
             completed++

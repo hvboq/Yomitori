@@ -1,7 +1,7 @@
 package eu.kanade.tachiyomi.data.backup.create.creators
 
 import app.cash.sqldelight.async.coroutines.awaitAsList
-import app.cash.sqldelight.async.coroutines.awaitAsOne
+import app.cash.sqldelight.async.coroutines.awaitAsOneOrNull
 import eu.kanade.tachiyomi.data.backup.create.BackupOptions
 import eu.kanade.tachiyomi.data.backup.models.BackupChapter
 import eu.kanade.tachiyomi.data.backup.models.BackupHistory
@@ -36,6 +36,7 @@ class MangaBackupCreator(
         mangaObject.excludedScanlators = database.excluded_scanlatorsQueries
             .getExcludedScanlatorsByMangaId(manga.id)
             .awaitAsList()
+            .distinct()
 
         if (options.chapters) {
             // Backup all the chapters
@@ -70,11 +71,18 @@ class MangaBackupCreator(
         if (options.history) {
             val historyByMangaId = getHistory.await(manga.id)
             if (historyByMangaId.isNotEmpty()) {
-                val history = historyByMangaId.map { history ->
-                    val chapter = database.chaptersQueries
-                        .getChapterById(history.chapterId)
-                        .awaitAsOne()
-                    BackupHistory(chapter.url, history.readAt?.time ?: 0L, history.readDuration)
+                val chapterUrlsById = database.chaptersQueries
+                    .getChaptersByMangaId(mangaId = manga.id, applyScanlatorFilter = 0)
+                    .awaitAsList()
+                    .associate { it._id to it.url }
+                val history = historyByMangaId.mapNotNull { history ->
+                    val chapterUrl = chapterUrlsById[history.chapterId]
+                        ?: database.chaptersQueries
+                            .getChapterById(history.chapterId)
+                            .awaitAsOneOrNull()
+                            ?.url
+                        ?: return@mapNotNull null
+                    BackupHistory(chapterUrl, history.readAt?.time ?: 0L, history.readDuration)
                 }
                 if (history.isNotEmpty()) {
                     mangaObject.history = history

@@ -7,6 +7,7 @@ import kotlinx.serialization.protobuf.ProtoNumber
 import mihon.data.extension.model.NetworkExtensionStore.ContentWarning
 import mihon.data.extension.model.NetworkExtensionStore.ExtensionList
 import mihon.domain.extension.model.ExtensionStore
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import eu.kanade.tachiyomi.extension.model.Extension as TachiyomiExtension
 
 @SuppressLint("UnsafeOptInUsageError")
@@ -83,8 +84,8 @@ data class NetworkExtensionStore(
             badgeLabel = badgeLabel,
             signingKey = signingKey,
             contact = ExtensionStore.Contact(
-                website = contact.website,
-                discord = contact.discord,
+                website = sanitizeExtensionContactUrl(contact.website).orEmpty(),
+                discord = sanitizeExtensionContactUrl(contact.discord),
             ),
             isLegacy = false,
             extensionListUrl = extensionListUrl,
@@ -116,4 +117,14 @@ fun ExtensionList.toAvailableExtensions(store: ExtensionStore): List<TachiyomiEx
             store = store,
         )
     }
+}
+
+fun sanitizeExtensionContactUrl(rawUrl: String?): String? {
+    if (rawUrl == null || rawUrl.any { it.isISOControl() }) return null
+    val trimmed = rawUrl.trim().takeIf { it.isNotEmpty() } ?: return null
+    val parsed = trimmed.toHttpUrlOrNull() ?: return null
+    if (parsed.scheme != "http" && parsed.scheme != "https") return null
+    if (parsed.host.isBlank()) return null
+    if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return null
+    return trimmed
 }

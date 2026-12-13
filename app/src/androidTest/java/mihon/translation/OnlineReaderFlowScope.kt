@@ -1,12 +1,17 @@
 package mihon.translation
 
+import android.app.Application
 import android.app.NotificationManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
@@ -15,13 +20,19 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import app.cash.sqldelight.async.coroutines.await
 import app.cash.sqldelight.async.coroutines.awaitAsList
+import app.cash.sqldelight.db.SqlDriver
+import eu.kanade.domain.base.BasePreferences
+import eu.kanade.domain.ui.UiPreferences
+import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.crash.TraceLog
 import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
 import eu.kanade.tachiyomi.data.translation.SecretCipher
 import eu.kanade.tachiyomi.data.translation.StartupEnginePrewarm
 import eu.kanade.tachiyomi.data.translation.TranslationBusy
@@ -29,6 +40,8 @@ import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationStatsStore
+import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +61,8 @@ import kotlinx.coroutines.withTimeout
 import li.joye.yakuyomi.engine.EngineTrace
 import li.joye.yakuyomi.engine.LlmTranslator
 import li.joye.yakuyomi.engine.Pipeline
+import mihon.testprovider.SafAliasDocumentsProvider
+import mihon.testprovider.SafAliasDocumentsProvider.ReadFaultMode
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import org.json.JSONArray
@@ -60,6 +75,7 @@ import tachiyomi.core.common.preference.StringCrypto
 import tachiyomi.core.common.storage.FolderProvider
 import tachiyomi.data.Database
 import tachiyomi.domain.chapter.model.Chapter
+import tachiyomi.domain.chapter.repository.ChapterRepository
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.model.Manga
@@ -67,12 +83,19 @@ import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.domain.storage.service.StoragePreferences
 import tachiyomi.domain.translation.service.TranslationPreferences
+import tachiyomi.source.local.LocalSource
+import tachiyomi.source.local.image.LocalCoverManager
+import tachiyomi.source.local.io.LocalSourceFileSystem
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.fullType
 import uy.kohesive.injekt.api.get
 import java.io.Closeable
+import java.io.DataInputStream
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Type
+import java.nio.file.AccessDeniedException
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -80,7 +103,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Isolated dependencies for the real reader test; never changes the user's preference stores. */
-internal class OnlineReaderFlowScope(private val target: Context) {
+internal class OnlineReaderFlowScope(
+    private val target: Context,
+    private val readerModelFolders: Boolean = false,
+    private val twoManga: Boolean = false,
+    private val localFixture: Boolean = false,
+) {
     val uuid: UUID = UUID.randomUUID()
     val prefix = "online-reader-flow-$uuid"
     private val rootOwner = lazy { File(target.cacheDir.canonicalFile, prefix).apply { check(mkdir()) } }
@@ -100,13 +128,18 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         }
     }
 
-    // Engine/manager model checks see existing models; their preferences/cache remain UUID-private.
-    private val modelContext = object : ContextWrapper(context) {
-        override fun getFilesDir() = target.filesDir
+    // Engine/manager model checks see existing models unless readerModelFolders isolates privateFiles + SAF.
+    private val modelContext = if (readerModelFolders) {
+        context
+    } else {
+        object : ContextWrapper(context) {
+            override fun getFilesDir() = target.filesDir
+        }
     }
     private val privateSettings by lazy { context.getSharedPreferences("settings", Context.MODE_PRIVATE) }
     private val storeOwner = lazy { SecretSnapshotStore(AndroidPreferenceStore(context, privateSettings)) }
     private val store by storeOwner
+    val basePreferences by lazy { BasePreferences(context, store) }
     val preferences by lazy { TranslationPreferences(store, SecretCipher) }
     val readerPreferences by lazy { ReaderPreferences(store) }
     val downloadPreferences by lazy { DownloadPreferences(store) }
@@ -120,15 +153,23 @@ internal class OnlineReaderFlowScope(private val target: Context) {
             store,
         )
     }
+    val glossaryStore by lazy { MangaTranslationGlossaryStore(context.filesDir, Injekt.get<Database>()) }
     private val leases = mutableListOf<OnlineReaderFlowFactoryLease>()
     private val owners = mutableListOf<Any>()
     private val scenarios = mutableListOf<ActivityScenario<ReaderActivity>>()
     private val viewModelJobs = mutableListOf<Job>()
+    private val modelSessions = mutableListOf<SafAliasDocumentsProvider.Session>()
+    private var modelTrees: Pair<Uri, Uri>? = null
+    private var previousStorageOverride: StoragePreferences? = null
+    private var modelStorage: StoragePreferences? = null
+    private var originalApp: Application? = null
+    private var beforeGrants: Map<Uri, Triple<Boolean, Boolean, Long>>? = null
     private var prewarm: OnlineReaderFlowPrewarmLease? = null
-    private var guardInstalled = false
     private var prepared = false
     private var configuredKeys: Set<String> = emptySet()
     private var server: OnlineReaderFixtureServer? = null
+    private var registrationManager: SourceManager? = null
+    private var registeredSource: Source? = null
     private var registration: OnlineReaderSourceRegistration? = null
     private var originalPreferences: Map<String, *>? = null
     private var originalStoragePreferences: StoragePreferences? = null
@@ -136,8 +177,8 @@ internal class OnlineReaderFlowScope(private val target: Context) {
     private var workWitness: JSONObject? = null
     private var beforeNotifications: Set<Pair<String?, Int>>? = null
     private var beforeMangas: List<tachiyomi.data.Mangas>? = null
-    private var ownedManga: Manga? = null
-    private var ownedChapter: Chapter? = null
+    private val ownedMangas = mutableListOf<Manga>()
+    private val ownedChapters = mutableListOf<Chapter>()
     private var chapterCache: ChapterCache? = null
     lateinit var sources: SourceManager
         private set
@@ -154,18 +195,24 @@ internal class OnlineReaderFlowScope(private val target: Context) {
     lateinit var translations: eu.kanade.tachiyomi.data.translation.TranslationManager
         private set
 
-    suspend fun prepare() {
+    suspend fun prepare(
+        diagnosticCapture: TranslationEngineService.DiagnosticCapture? = null,
+        onEngineCreated: ((li.joye.yakuyomi.engine.TranslationEngine) -> Unit)? = null,
+    ) {
+        check(diagnosticCapture == null || onEngineCreated == null) { "ONE_EXPLICIT_DIAGNOSTIC_MODE_REQUIRED" }
         check(target.packageName == "app.yomitori.yakuyomi.audit") { "ISOLATED_AUDIT_REQUIRED" }
-        NativeDiagnosticIdleGuard.requireIdle(target)
+        prewarm = OnlineReaderFlowPrewarmLease.acquire(target)
         preferences.translationMasterEnabled.set(false)
         preferences.translationEnabled.set(false)
         preferences.liveTranslate.set(false)
         preferences.nightReadEnabled.set(false)
         lease(fullType<TranslationPreferences>().type, preferences)
-        engine = TranslationEngineService(modelContext)
+        val capture = diagnosticCapture ?: onEngineCreated?.let {
+            TranslationEngineService.DiagnosticCapture.transportOnly(it)
+        }
+        lease(fullType<MangaTranslationGlossaryStore>().type, glossaryStore)
+        engine = TranslationEngineService(modelContext, glossaryStore, capture)
         lease(fullType<TranslationEngineService>().type, engine)
-        prewarm = OnlineReaderFlowPrewarmLease()
-        guardInstalled = true
         val original = PreferenceManager.getDefaultSharedPreferences(target).all.toMap()
         originalPreferences = original
         // No SourceManager, WorkManager, model resolution or other shared manager wait precedes the guard.
@@ -173,11 +220,17 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         // This object caches its first StoragePreferences forever; initialize only under the real binding.
         val originalStorage = Injekt.get<StoragePreferences>()
         originalStoragePreferences = originalStorage
-        TranslationEngineConfig.downloadedDir(modelContext)
-        check(readerField(TranslationEngineConfig, "storagePreferences") === originalStorage)
+        TranslationEngineConfig.downloadedDir(target)
+        check(TranslationEngineConfig.storagePreferences === originalStorage)
         requireVerifiedLocalModels()
         requireCredentialSnapshotContract()
-        val typedPreferences = listOf(preferences, readerPreferences, downloadPreferences, libraryPreferences)
+        val typedPreferences = listOf(
+            basePreferences,
+            preferences,
+            readerPreferences,
+            downloadPreferences,
+            libraryPreferences,
+        )
         val keys = typedPreferences.flatMap { instance ->
             instance.javaClass.declaredFields.mapNotNull { field ->
                 if (!Preference::class.java.isAssignableFrom(field.type)) return@mapNotNull null
@@ -230,6 +283,9 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         }
         check(ownNotificationIds().isEmpty()) { "EXISTING_READER_NOTIFICATIONS_MUST_BE_ABSENT" }
         beforeNotifications = notificationKeys()
+        lease(fullType<BasePreferences>().type, basePreferences)
+        lease(fullType<UiPreferences>().type, UiPreferences(store))
+        lease(fullType<SecurityPreferences>().type, SecurityPreferences(store))
         lease(fullType<ReaderPreferences>().type, readerPreferences)
         lease(fullType<DownloadPreferences>().type, downloadPreferences)
         lease(fullType<LibraryPreferences>().type, libraryPreferences)
@@ -241,6 +297,24 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         lease(fullType<StoragePreferences>().type, storagePreferences)
         val storage = StorageManager(context, storagePreferences).also(owners::add)
         lease(fullType<StorageManager>().type, storage)
+        if (localFixture) {
+            val fs = LocalSourceFileSystem(storage)
+            val local = LocalSource(context, fs, LocalCoverManager(context, fs))
+            val original = sources
+            registrationManager = original
+            sources = object : SourceManager by original {
+                override fun get(sourceKey: Long) = if (sourceKey == local.id) local else original.get(sourceKey)
+                override fun getOrStub(sourceKey: Long) = if (sourceKey ==
+                    local.id
+                ) {
+                    local
+                } else {
+                    original.getOrStub(sourceKey)
+                }
+            }
+            lease(fullType<SourceManager>().type, sources)
+            beforeMangas = Injekt.get<Database>().mangasQueries.getAllManga().awaitAsList()
+        }
         provider = DownloadProvider(context, storage, libraryPreferences)
         lease(fullType<DownloadProvider>().type, provider)
         val downloaded = DownloadCache(context, provider, sources, Injekt.get(), storage).also(owners::add)
@@ -249,9 +323,10 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         stats = TranslationStatsStore(context).also { lease(fullType<TranslationStatsStore>().type, it) }
         cache = TranslationCache(context, provider, sources, preferences).also(owners::add)
         lease(fullType<TranslationCache>().type, cache)
+        if (readerModelFolders) prepareReaderModelFolders(originalStorage)
         // Its PageTranslator also checks model paths; all non-model stores/cache remain private.
         check(TranslationEngineConfig.modelsResolvable(modelContext))
-        check(readerField(TranslationEngineConfig, "storagePreferences") === originalStoragePreferences)
+        check(TranslationEngineConfig.storagePreferences === (modelStorage ?: originalStorage))
         translations = eu.kanade.tachiyomi.data.translation.TranslationManager(modelContext).also(owners::add)
         check(readerField(readerField(translations, "pageTranslator"), "context") === modelContext)
         lease(fullType<eu.kanade.tachiyomi.data.translation.TranslationManager>().type, translations)
@@ -271,34 +346,65 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         prepared = true
     }
 
-    suspend fun openServer(originals: List<ByteArray>): OnlineReaderFixtureServer {
+    suspend fun reopenPausedQueue(manga: Manga, chapter: Chapter) {
+        check(prepared && !preferences.translationMasterEnabled.get() && !downloads.isRunning)
+        check(manga in ownedMangas && chapter in ownedChapters && chapter.mangaId == manga.id)
+        check(translations.queueState.value.single().chapter.id == chapter.id)
+        val persisted = eu.kanade.tachiyomi.data.translation.TranslationStore(context)
+        persisted.flushPendingWrites()
+        check(persisted.restorePaused() && persisted.restore().single().chapter.id == chapter.id)
+        withTimeout(30_000) { readerJob(translations).cancelAndJoin() }
+        translations = eu.kanade.tachiyomi.data.translation.TranslationManager(modelContext).also(owners::add)
+        lease(fullType<eu.kanade.tachiyomi.data.translation.TranslationManager>().type, translations)
+        translations.ensureRestored()
+        val recovered = translations.queueState.value.single()
+        check(recovered.manga.id == manga.id && recovered.chapter.id == chapter.id)
+    }
+
+    suspend fun openServer(originals: List<ByteArray>, stablePageIdentity: Boolean = false): OnlineReaderFixtureServer {
         check(prepared && server == null)
-        val result = OnlineReaderFixtureServer(originals)
+        val result = OnlineReaderFixtureServer(originals, stablePageIdentity)
         server = result
-        val database = Injekt.get<Database>()
-        val all = database.mangasQueries.getAllManga().awaitAsList()
-        check(all.size <= 10_000 && all.none { it.source == result.source.id }) { "FIXTURE_SOURCE_DATABASE_COLLISION" }
-        beforeMangas = all
-        registration = OnlineReaderSourceRegistration(sources, result.source)
+        registerSource(result.source)
         return result
     }
 
+    /** Own one collision-free source; its gallery identity never enters the neutral database rows. */
+    suspend fun registerSource(source: Source) {
+        check(prepared && registeredSource == null && registration == null)
+        registeredSource = source
+        val database = Injekt.get<Database>()
+        val all = database.mangasQueries.getAllManga().awaitAsList()
+        check(all.size <= 10_000 && all.none { it.source == source.id }) { "FIXTURE_SOURCE_DATABASE_COLLISION" }
+        beforeMangas = all
+        registration = OnlineReaderSourceRegistration(registrationManager ?: sources, source)
+    }
+
     fun recordManga(manga: Manga) {
-        check(ownedManga == null && manga.source == checkNotNull(server).source.id)
-        check(manga.url == "/fixture/$uuid" && manga.title == "Online reader synthetic $uuid" && !manga.favorite)
-        ownedManga = manga
-        File(
-            root,
-            "owned.json",
-        ).writeText(JSONObject().put("uuid", uuid.toString()).put("mangaId", manga.id).toString())
+        val suffix = if (ownedMangas.isEmpty()) "" else "-b"
+        check(ownedMangas.size < if (twoManga) 2 else 1)
+        check(!manga.favorite && manga.title == "Online reader synthetic $uuid$suffix")
+        if (localFixture && manga.source == LocalSource.ID) {
+            check(manga.url == manga.title)
+        } else {
+            check(manga.source == checkNotNull(registeredSource).id && manga.url == "/fixture/$uuid$suffix")
+        }
+        ownedMangas += manga
+        writeOwnership(manga, null)
     }
 
     fun recordOwned(manga: Manga, chapter: Chapter) {
-        check(ownedManga == manga && ownedChapter == null && chapter.mangaId == manga.id)
-        ownedChapter = chapter
-        File(root, "owned.json").writeText(
-            JSONObject().put("uuid", uuid.toString()).put("mangaId", manga.id).put("chapterId", chapter.id).toString(),
-        )
+        check(manga in ownedMangas && chapter !in ownedChapters && chapter.mangaId == manga.id)
+        if (!localFixture) check(ownedChapters.none { it.mangaId == manga.id })
+        ownedChapters += chapter
+        writeOwnership(manga, chapter)
+    }
+
+    private fun writeOwnership(manga: Manga, chapter: Chapter?) {
+        val record = JSONObject().put("uuid", uuid.toString()).put("mangaId", manga.id)
+        if (chapter != null) record.put("chapterId", chapter.id)
+        val filename = if (manga == ownedMangas.first()) "owned.json" else "owned-b.json"
+        File(root, filename).writeText(record.toString())
     }
 
     fun <T> set(preference: Preference<T>, value: T) {
@@ -316,7 +422,140 @@ internal class OnlineReaderFlowScope(private val target: Context) {
             scenario.onActivity { viewModelJobs += checkNotNull(it.viewModel.viewModelScope.coroutineContext[Job]) }
         }
 
+    fun selectEmptyReaderModelFolder(empty: Boolean) {
+        check(readerModelFolders && prepared)
+        val (populated, emptyTree) = checkNotNull(modelTrees)
+        checkNotNull(modelStorage).baseStorageDirectory.set((if (empty) emptyTree else populated).toString())
+        verifyReaderModelLookup(empty)
+    }
+
+    fun removeOptionalReaderOcr() {
+        check(readerModelFolders && prepared)
+        check(checkNotNull(modelStorage).baseStorageDirectory.get() == checkNotNull(modelTrees).second.toString())
+        val installed = File(TranslationEngineConfig.downloadedDir(target).canonicalFile, OPTIONAL_OCR)
+        val modelsDir = modelSessions[0].checked(File(modelSessions[0].directory, "models"))
+        val owned = modelSessions[0].checked(File(modelsDir, OPTIONAL_OCR))
+        check(owned.canonicalFile != installed.canonicalFile)
+        verifyModelFile(installed, OPTIONAL_OCR)
+        verifyModelFile(owned, OPTIONAL_OCR)
+        check(owned.delete() && !owned.exists())
+        check(modelsDir.listFiles().orEmpty().map { it.name }.toSet() == baseOcrModels)
+        verifyModelFile(installed, OPTIONAL_OCR)
+    }
+
+    suspend fun withReaderModelFailure(
+        mode: ReadFaultMode?,
+        readOnlyCache: Boolean,
+        block: suspend (SafAliasDocumentsProvider.Session) -> Unit,
+    ) {
+        check(readerModelFolders && prepared)
+        val session = modelSessions.first()
+        check(checkNotNull(modelStorage).baseStorageDirectory.get() == checkNotNull(modelTrees).first.toString())
+        val source = session.checked(File(session.directory, "models/$BASE_OCR"))
+        verifyModelFile(source, BASE_OCR)
+        check(session.readOpenFailures.get() == 0)
+        if (readOnlyCache) {
+            check(mode == null)
+            val filesRoot = modelContext.filesDir.canonicalFile
+            check(filesRoot == privateFiles.canonicalFile && filesRoot != target.filesDir.canonicalFile)
+            val cache = TranslationEngineConfig.safCacheDir(modelContext).apply {
+                if (!exists()) check(mkdir())
+            }.canonicalFile
+            check(cache.parentFile == filesRoot && cache != target.filesDir.canonicalFile)
+            val mixed = session.checked(File(source.parentFile, OPTIONAL_OCR))
+            verifyModelFile(mixed, OPTIONAL_OCR)
+            val uri = DocumentsContract.buildDocumentUriUsingTree(
+                checkNotNull(modelTrees).first,
+                session.documentId(mixed),
+            )
+            val bytes = ByteArray(localModels.getValue(OPTIONAL_OCR).first.toInt())
+            DataInputStream(checkNotNull(modelContext.contentResolver.openInputStream(uri))).use { input ->
+                input.readFully(bytes)
+                check(input.read() == -1 && bytes.contentEquals(mixed.readBytes()))
+            }
+            // The cache has a complete base pair; only the optional graph still needs a private copy.
+            for (name in baseOcrModels) {
+                val previous = session.checked(File(source.parentFile, name))
+                previous.copyTo(File(cache, name))
+            }
+            verifyReaderOcrCache(withMixed = false)
+            val permissions = Os.stat(cache.path).st_mode and 0xfff
+            val writeBits = OsConstants.S_IWUSR or OsConstants.S_IWGRP or OsConstants.S_IWOTH
+            try {
+                Os.chmod(cache.path, permissions and writeBits.inv())
+                val probe = try {
+                    Files.createTempFile(cache.toPath(), ".write-probe-", ".tmp")
+                } catch (_: AccessDeniedException) {
+                    null
+                }
+                if (probe != null) {
+                    Files.delete(probe)
+                    error("Expected private cache creation to be denied")
+                }
+                block(session)
+            } finally {
+                Os.chmod(cache.path, permissions)
+                check(Os.stat(cache.path).st_mode and 0xfff == permissions)
+            }
+            return
+        }
+        checkNotNull(mode)
+        if (mode != ReadFaultMode.OPEN) {
+            checkNotNull(TranslationEngineConfig.resolveModelSet(modelContext))
+            verifyReaderOcrCache()
+            val uri = DocumentsContract.buildDocumentUriUsingTree(
+                checkNotNull(modelTrees).first,
+                session.documentId(source),
+            )
+            // Qualify the actual ContentResolver read before using the same fault in the reader.
+            session.failNextRead(source, mode).use {
+                DataInputStream(checkNotNull(modelContext.contentResolver.openInputStream(uri))).use { input ->
+                    val prefix = ByteArray(257)
+                    input.readFully(prefix)
+                    val expected = ByteArray(prefix.size)
+                    DataInputStream(source.inputStream()).use { local -> local.readFully(expected) }
+                    check(prefix.contentEquals(expected))
+                    val end = try {
+                        input.read(prefix)
+                    } catch (_: IOException) {
+                        check(mode == ReadFaultMode.STREAM_ERROR)
+                        null
+                    }
+                    check(end == if (mode == ReadFaultMode.SHORT_STREAM) -1 else null)
+                }
+            }
+            check(session.shortReadBytes.getAndSet(0) == 257)
+        }
+        session.failNextRead(source, mode).use { block(session) }
+    }
+
+    fun verifyReaderOcrCache(withMixed: Boolean = true) {
+        val cache = TranslationEngineConfig.safCacheDir(modelContext).canonicalFile
+        for (name in if (withMixed) allOcr else baseOcrModels) verifyModelFile(File(cache, name), name)
+        if (!withMixed) check(!File(cache, OPTIONAL_OCR).exists())
+        check(checkNotNull(cache.list()).none { it.startsWith(".saf-model-cache-") })
+    }
+
+    suspend fun closeVerified(failure: Throwable?): JSONObject {
+        val receipt = close()
+        check(receipt.getBoolean("passed"))
+        if (receipt.optBoolean("noResourcesAcquired")) {
+            check(failure != null) { "Expected a prepared reader fixture" }
+        } else {
+            check(receipt.getBoolean("privateGraphQuiescent") && receipt.getBoolean("privateNativeEngineClosed"))
+            check(receipt.getBoolean("ownedRowsAndPrivateFilesRemoved") && receipt.getBoolean("ownedWorkFinished"))
+            check(receipt.getBoolean("originalPreferenceValuesUnchanged"))
+        }
+        return receipt
+    }
+
     suspend fun close(): JSONObject {
+        if (prewarm == null && !rootOwner.isInitialized() && leases.isEmpty() &&
+            owners.isEmpty() && scenarios.isEmpty() && !::engine.isInitialized && preferenceNames.isEmpty() &&
+            modelStorage == null && modelSessions.isEmpty()
+        ) {
+            return JSONObject().put("passed", true).put("noResourcesAcquired", true)
+        }
         var failed = false
         var cleanupStep = 0
         suspend fun attempt(name: String, block: suspend () -> Unit): Boolean = try {
@@ -334,9 +573,9 @@ internal class OnlineReaderFlowScope(private val target: Context) {
             false
         }
         server?.releaseDownload()
-        if (::translations.isInitialized) ownedChapter?.let { translations.cancelPendingTranslation(it.id) }
+        if (::translations.isInitialized) ownedChapters.forEach { translations.cancelPendingTranslation(it.id) }
         if (::downloads.isInitialized) downloads.downloaderStop()
-        var quiescent = guardInstalled
+        var quiescent = prewarm != null
         for (scenario in scenarios.asReversed()) {
             quiescent = attempt("reader_activity_close") {
                 if (scenario.state != Lifecycle.State.DESTROYED) scenario.close()
@@ -385,6 +624,7 @@ internal class OnlineReaderFlowScope(private val target: Context) {
             }
         } && quiescent
         quiescent = attempt("fixture_http_server_close") { server?.close() } && quiescent
+        quiescent = attempt("owned_source_client_close") { (registeredSource as? Closeable)?.close() } && quiescent
         quiescent = attempt("owned_work_finish") { finishOwnedWork() } && quiescent
         if (::engine.isInitialized) {
             quiescent =
@@ -405,12 +645,32 @@ internal class OnlineReaderFlowScope(private val target: Context) {
         attempt("owned_database_rows_remove") { removeOwnedRows() }
         attempt("fixture_source_unregister") { registration?.close() }
         attempt("prewarm_restore") { prewarm?.restore() }
+        attempt("config_storage_restore") {
+            modelStorage?.let { owned ->
+                check(TranslationEngineConfig.storagePreferences === owned)
+                TranslationEngineConfig.storagePreferencesOverride = previousStorageOverride
+                modelStorage = null
+            }
+        }
         for (lease in leases.asReversed()) attempt("dependency_factory_restore") { lease.close() }
         attempt("original_preferences_idle_trace_verify") {
             originalPreferences?.let { check(PreferenceManager.getDefaultSharedPreferences(target).all == it) }
             NativeDiagnosticIdleGuard.requireIdle(target)
             originalStoragePreferences?.let {
-                check(readerField(TranslationEngineConfig, "storagePreferences") === it)
+                check(TranslationEngineConfig.storagePreferences === it)
+                check(Injekt.get<StoragePreferences>() === it)
+            }
+            originalApp?.let { app ->
+                check(
+                    Injekt.get<Application>() === app &&
+                        TranslationEngineConfig.downloadedDir(app).canonicalFile ==
+                        TranslationEngineConfig.downloadedDir(target).canonicalFile,
+                )
+            }
+            beforeGrants?.let {
+                check(persistedGrants() == it)
+                requireVerifiedLocalModels()
+                check(modelSessions.all { it.writeModes.isEmpty() && it.createRequests.isEmpty() })
             }
             check(!TraceLog.isEnabled && EngineTrace.sink == null)
         }
@@ -422,6 +682,20 @@ internal class OnlineReaderFlowScope(private val target: Context) {
                 (current - before).forEach { (tag, id) -> notifications.cancel(tag, id) }
                 check(notificationKeys() == before)
             }
+        }
+        attempt("reader_model_sessions_close") {
+            var sessionError: Throwable? = null
+            while (modelSessions.isNotEmpty()) {
+                val session = modelSessions.removeAt(modelSessions.lastIndex)
+                runCatching { session.close().also { check(!session.directory.exists()) } }.exceptionOrNull()?.let {
+                    sessionError = sessionError?.apply { addSuppressed(it) } ?: it
+                }
+            }
+            modelTrees = null
+            originalApp = null
+            beforeGrants = null
+            prepared = false
+            sessionError?.let { throw it }
         }
         if (failed) error("ONLINE_READER_RESTORE_OR_ROWS_UNPROVEN")
         for (name in preferenceNames) {
@@ -447,7 +721,7 @@ internal class OnlineReaderFlowScope(private val target: Context) {
 
     /** Each required translation file resolves locally; optional night models remain untouched. */
     private fun requireVerifiedLocalModels() {
-        val directory = TranslationEngineConfig.downloadedDir(modelContext).canonicalFile
+        val directory = TranslationEngineConfig.downloadedDir(target).canonicalFile
         check(directory.name == "models" && directory.parentFile == target.filesDir.canonicalFile)
         val files = checkNotNull(directory.listFiles()).toList()
         // Production picks the first matching .param. Refuse any unverified alternate for those roles.
@@ -462,24 +736,116 @@ internal class OnlineReaderFlowScope(private val target: Context) {
                 "mit_aot_fixed512.ncnn.param",
             ),
         )
-        for ((name, pin) in localModels) {
-            val file = File(directory, name)
-            check(file.isFile && file.canRead() && file.canonicalFile == file.absoluteFile)
-            check(file.length() == pin.first) { "VERIFIED_LOCAL_TRANSLATION_MODEL_SIZE_REQUIRED" }
-            val digest = MessageDigest.getInstance("SHA-256")
-            file.inputStream().use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val size = input.read(buffer)
-                    if (size < 0) break
-                    digest.update(buffer, 0, size)
-                }
-            }
-            check(digest.digest().joinToString("") { "%02x".format(it) } == pin.second) {
-                "VERIFIED_LOCAL_TRANSLATION_MODELS_REQUIRED"
+        for (name in localModels.keys) verifyModelFile(File(directory, name), name)
+    }
+
+    private fun verifyModelFile(file: File, name: String) {
+        val (expectedSize, expectedSha) = localModels.getValue(name)
+        check(file.isFile && file.canRead() && file.canonicalFile == file.absoluteFile)
+        check(file.length() == expectedSize) { "VERIFIED_LOCAL_TRANSLATION_MODEL_SIZE_REQUIRED" }
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val size = input.read(buffer)
+                if (size < 0) break
+                digest.update(buffer, 0, size)
             }
         }
+        check(digest.digest().joinToString("") { "%02x".format(it) } == expectedSha) {
+            "VERIFIED_LOCAL_TRANSLATION_MODELS_REQUIRED"
+        }
     }
+
+    private suspend fun prepareReaderModelFolders(originalStorage: StoragePreferences) {
+        beforeGrants = persistedGrants()
+        val installedDir = TranslationEngineConfig.downloadedDir(target).canonicalFile
+        check(privateFiles.canonicalFile != target.filesDir.canonicalFile)
+        check(privateFiles.listFiles().orEmpty().isEmpty())
+        // The fixture lives under cacheDir, whose setgid may be inherited. A real filesDir does
+        // not give a new model cache that foreign group bit, which the app cannot restore.
+        Os.chmod(privateFiles.path, OsConstants.S_IRWXU)
+        check(Os.stat(privateFiles.path).st_mode and 0xfff == OsConstants.S_IRWXU)
+        val ownedModels = TranslationEngineConfig.downloadedDir(modelContext).apply { check(mkdir()) }
+        check(ownedModels.canonicalFile != installedDir && ownedModels.parentFile == privateFiles)
+        copyPinned(installedDir, ownedModels, downloadedModels)
+        val authority = target.packageManager.getProviderInfo(
+            ComponentName(target, SafAliasDocumentsProvider::class.java),
+            0,
+        ).authority
+        val populated = SafAliasDocumentsProvider.createSession(target).also(modelSessions::add)
+        val empty = SafAliasDocumentsProvider.createSession(target).also(modelSessions::add)
+        val dirs = setOf(populated.directory.canonicalFile, empty.directory.canonicalFile)
+        check(dirs.size == 2 && root.canonicalFile !in dirs && target.filesDir.canonicalFile !in dirs)
+        val populatedModels = populated.checked(File(populated.directory, "models")).apply { check(mkdir()) }
+        copyPinned(installedDir, populatedModels, allOcr)
+        check(empty.checked(File(empty.directory, "models")).apply { check(mkdir()) }.listFiles().orEmpty().isEmpty())
+        val populatedTree = DocumentsContract.buildTreeDocumentUri(authority, "${populated.id}|root-a")
+        val emptyTree = DocumentsContract.buildTreeDocumentUri(authority, "${empty.id}|root-a")
+        val reserved = setOf(originalStorage.baseStorageDirectory.get(), Uri.fromFile(storageRoot).toString())
+        check(populatedTree != emptyTree && populatedTree.toString() !in reserved && emptyTree.toString() !in reserved)
+        modelTrees = populatedTree to emptyTree
+        val prefs = context.getSharedPreferences("model-storage", Context.MODE_PRIVATE).also { check(it.all.isEmpty()) }
+        val ownedStorage = StoragePreferences(
+            object : FolderProvider {
+                override fun directory() = populated.directory
+                override fun path() = populatedTree.toString()
+            },
+            AndroidPreferenceStore(context, prefs),
+        )
+        check(ownedStorage !== originalStorage && ownedStorage !== storagePreferences)
+        ownedStorage.baseStorageDirectory.set(populatedTree.toString())
+        check(withTimeout(2_000) { ownedStorage.baseStorageDirectory.changes().first() } == populatedTree.toString())
+        previousStorageOverride = TranslationEngineConfig.storagePreferencesOverride
+        TranslationEngineConfig.storagePreferencesOverride = ownedStorage
+        modelStorage = ownedStorage
+        val realApp = Injekt.get<Application>().also { originalApp = it }
+        val scopedApp = object : Application() {
+            init {
+                attachBaseContext(target)
+            }
+            override fun getFilesDir() = privateFiles
+        }
+        check(scopedApp !== realApp && scopedApp.filesDir.canonicalFile == privateFiles.canonicalFile)
+        lease(fullType<Application>().type, scopedApp)
+        check(Injekt.get<Application>() === scopedApp)
+        verifyReaderModelLookup(empty = false)
+    }
+
+    private fun verifyReaderModelLookup(empty: Boolean) {
+        val (populatedTree, emptyTree) = checkNotNull(modelTrees)
+        val storage = checkNotNull(modelStorage)
+        val session = modelSessions[if (empty) 1 else 0]
+        val expectedTree = if (empty) emptyTree else populatedTree
+        val expectedDir = session.checked(File(session.directory, "models"))
+        val expectedUri = DocumentsContract.buildDocumentUriUsingTree(expectedTree, session.documentId(expectedDir))
+        val ownedModelsDir = File(privateFiles, "models").canonicalFile
+        check(TranslationEngineConfig.storagePreferences === storage)
+        check(storagePreferences.baseStorageDirectory.get() == Uri.fromFile(storageRoot).toString())
+        check(storage.baseStorageDirectory.get() == expectedTree.toString())
+        for (ctx in listOf(modelContext, Injekt.get<Application>())) {
+            check(TranslationEngineConfig.downloadedDir(ctx).canonicalFile == ownedModelsDir)
+            check(checkNotNull(TranslationEngineConfig.modelsDir(ctx)).uri == expectedUri)
+            check(TranslationEngineConfig.modelsResolvable(ctx) == !empty)
+            check(!TranslationEngineConfig.modelsOutdated(ctx))
+        }
+        check(session.documentId(expectedDir) in session.reads)
+    }
+
+    private fun copyPinned(sourceDir: File, destDir: File, names: Set<String>) {
+        for (name in names) {
+            val dest = File(destDir, name)
+            check(!dest.exists() && dest.parentFile == destDir)
+            File(sourceDir, name).copyTo(dest)
+            verifyModelFile(dest, name)
+        }
+        check(destDir.listFiles().orEmpty().map { it.name }.toSet() == names)
+    }
+
+    private fun persistedGrants(): Map<Uri, Triple<Boolean, Boolean, Long>> =
+        target.contentResolver.persistedUriPermissions.associate {
+            it.uri to Triple(it.isReadPermission, it.isWritePermission, it.persistedTime)
+        }
 
     private suspend fun finishOwnedWork() {
         val before = beforeWork ?: return
@@ -527,20 +893,39 @@ internal class OnlineReaderFlowScope(private val target: Context) {
 
     private suspend fun removeOwnedRows() {
         val original = beforeMangas ?: return
-        val source = checkNotNull(server).source
         val database = Injekt.get<Database>()
-        val now = database.mangasQueries.getAllManga().awaitAsList()
-        val owned = now.filter { it.source == source.id }
-        val manga = ownedManga
-        if (manga == null) {
-            check(owned.isEmpty())
-        } else {
-            check(
-                owned.size == 1 && owned.single()._id == manga.id && owned.single().url == manga.url &&
-                    !owned.single().favorite,
-            )
-            database.mangasQueries.deleteNonLibraryManga(listOf(source.id), 0L)
+        val chapters = Injekt.get<ChapterRepository>()
+        val driver = Injekt.get<SqlDriver>()
+        database.transaction {
+            val now = database.mangasQueries.getAllManga().awaitAsList()
+            val ids = ownedMangas.map { it.id }.toSet()
+            check(now.filterNot { it._id in ids } == original)
+            for (manga in ownedMangas) {
+                check(
+                    now.single { it._id == manga.id }.let {
+                        it.source == manga.source && it.url == manga.url &&
+                            !it.favorite
+                    },
+                )
+                val expected = ownedChapters.filter { it.mangaId == manga.id }.associate { it.id to it.url }
+                val actual = chapters.getChapterByMangaId(manga.id).associate { it.id to it.url }
+                check(actual == expected)
+            }
+            for (manga in ownedMangas) {
+                check(
+                    driver.execute(
+                        null,
+                        "DELETE FROM mangas WHERE _id = ? AND source = ? AND url = ? AND favorite = 0",
+                        3,
+                    ) {
+                        bindLong(0, manga.id)
+                        bindLong(1, manga.source)
+                        bindString(2, manga.url)
+                    }.await() == 1L,
+                )
+            }
         }
+        driver.notifyListeners("mangas", "chapters", "history")
         check(database.mangasQueries.getAllManga().awaitAsList() == original) { "NONFIXTURE_MANGA_ROWS_CHANGED" }
     }
 
@@ -555,15 +940,18 @@ internal class OnlineReaderFlowScope(private val target: Context) {
     }
 
     private companion object {
+        const val BASE_OCR = "ocr_48px_ctc.ncnn.param"
+        const val OPTIONAL_OCR = "ocr_48px_ctc_mixed.ncnn.param"
+
         // Pinned translation entries from yakuyomi-engine/models.json; no model download or mutation.
         val localModels = mapOf(
             "dbnet_detect.ncnn.param" to
                 Pair(13392L, "9e6db2f8c6b0662ab00eb2100b3373d3c984a235eaac0e61c0b2a484ee1ff7b5"),
             "dbnet_detect.ncnn.bin" to
                 Pair(153010556L, "f57bdbede7764a534c56e88be0269602259a7fcd47e54e8b7d954fd0fcc55c3d"),
-            "ocr_48px_ctc.ncnn.param" to
+            BASE_OCR to
                 Pair(18133L, "e701cfc5df9d3c55c9fd0a36725499d01d45c18e32946271fc26e580cd9901bd"),
-            "ocr_48px_ctc_mixed.ncnn.param" to
+            OPTIONAL_OCR to
                 Pair(18438L, "32e298deca3acb8ba95897ca8cccbd028582ae42a697c3c05b4eaefe198309e3"),
             "ocr_48px_ctc.ncnn.bin" to
                 Pair(83037664L, "3e0a809441f5284871d18a3d757a7ec098c4b9ee64bdfd7ac776a84aa057c7a9"),
@@ -572,6 +960,9 @@ internal class OnlineReaderFlowScope(private val target: Context) {
             "mit_aot_fixed512.ncnn.bin" to
                 Pair(11366088L, "a52db45eafc1dd2aa4ce9a339c711917fa98fefb31ce4506d4c95e8b5e3560b6"),
         )
+        val baseOcrModels = setOf(BASE_OCR, "ocr_48px_ctc.ncnn.bin")
+        val allOcr = baseOcrModels + OPTIONAL_OCR
+        val downloadedModels = localModels.keys - allOcr
         val workNames = listOf("Downloader", "Translator", "TranslatorHeartbeat")
         val notificationIds =
             setOf(
@@ -697,12 +1088,20 @@ private class OnlineReaderFlowFactoryLease(type: Type, instance: Any) : Closeabl
     }
 }
 
-internal class OnlineReaderFlowPrewarmLease {
+internal class OnlineReaderFlowPrewarmLease private constructor() {
     private lateinit var controller: Any
     private var finished = false
     private var everForeground = false
     private var pending: Job? = null
     private var background = false
+    companion object {
+        suspend fun acquire(context: Context): OnlineReaderFlowPrewarmLease {
+            NativeDiagnosticIdleGuard.requireIdle(context)
+            awaitOnlineReaderFlowBackground("acquire")
+            NativeDiagnosticIdleGuard.requireIdle(context)
+            return OnlineReaderFlowPrewarmLease()
+        }
+    }
     init {
         readerMain {
             check(!ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -716,14 +1115,7 @@ internal class OnlineReaderFlowPrewarmLease {
         }
     }
     suspend fun awaitBackground() {
-        withTimeout(10_000) {
-            while (withContext(Dispatchers.Main.immediate) {
-                    ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-                }
-            ) {
-                delay(25)
-            }
-        }
+        awaitOnlineReaderFlowBackground("cleanup")
         InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         readerMain {
             check(readerField(controller, "finished") == true)
@@ -745,6 +1137,24 @@ internal class OnlineReaderFlowPrewarmLease {
     }
     private fun set(name: String, value: Any?) {
         controller.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(controller, value)
+    }
+}
+
+private suspend fun awaitOnlineReaderFlowBackground(phase: String) {
+    val waitedMs = withTimeout(10_000) {
+        withContext(Dispatchers.Main.immediate) {
+            val lifecycle = ProcessLifecycleOwner.get().lifecycle
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@withContext null
+            val start = android.os.SystemClock.elapsedRealtime()
+            lifecycle.currentStateFlow.first { !it.isAtLeast(Lifecycle.State.STARTED) }
+            android.os.SystemClock.elapsedRealtime() - start
+        }
+    }
+    if (waitedMs != null) {
+        emitOnlineReaderFlow(
+            "onlineReaderFlowBackgroundWait",
+            JSONObject().put("phase", phase).put("elapsedMs", waitedMs),
+        )
     }
 }
 

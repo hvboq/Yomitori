@@ -58,6 +58,34 @@ class NightReadPolicyProofTest {
     private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
 
     @Test
+    fun safChapterSummaryTracksCurrentAndLegacySourcesWithoutChangingStoredFiles() = saf { f, _ ->
+        val legacy = "002"
+        val source = File(f.sourceFile.parentFile, legacy)
+        val saved = File(f.materialsFile, NightPages.legacyName(legacy)).apply { writeBytes(f.nightBytes) }
+        fun summary() = NightPages.summarizeChapter(f.chapter, NightPages.listFinal(f.chapter).keys)
+        val ready = NightPages.ChapterSummary(NightPages.ChapterState.READY, false)
+        val mixed = NightPages.ChapterSummary(NightPages.ChapterState.READY, true)
+        assertEquals(ready, summary())
+        source.writeText("metadata")
+        assertEquals(ready, summary())
+        source.writeBytes(f.originalBytes)
+        assertEquals(mixed, summary())
+        check(source.delete() && source.mkdir())
+        assertEquals(ready, summary())
+        // Move the source of a fully published pair; the image and both proofs stay on disk.
+        val renamed = File(f.sourceFile.parentFile, "renamed.png")
+        check(f.sourceFile.renameTo(renamed))
+        try {
+            assertEquals(NightPages.ChapterSummary(NightPages.ChapterState.NONE, false), summary())
+        } finally {
+            check(renamed.renameTo(f.sourceFile))
+        }
+        assertEquals(ready, summary())
+        assertArrayEquals(f.nightBytes, saved.readBytes())
+        f.assertProtected()
+    }
+
+    @Test
     fun sourceAndMaterialSameMetadataAbaCannotReviveAnOldIndex() = raw { f ->
         val old = f.prepared()
         assertNotNull(f.open(old))

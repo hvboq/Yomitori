@@ -13,16 +13,21 @@ import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.nightread.NightConcurrency
 import eu.kanade.tachiyomi.data.nightread.NightGovernor
 import eu.kanade.tachiyomi.data.nightread.NightPages
+import eu.kanade.tachiyomi.data.nightread.NightPolicy
 import eu.kanade.tachiyomi.data.nightread.NightStorageService
 import eu.kanade.tachiyomi.data.translation.model.QueuePoolKey
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
+import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.system.powerManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,9 +51,11 @@ import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.manga.interactor.GetFavorites
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.domain.translation.service.TranslationPreferences
 import tachiyomi.source.local.LocalSource
 import tachiyomi.source.local.io.Format
+import tachiyomi.source.local.io.LocalSourcePath
 import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -91,6 +98,7 @@ class TranslationManager(private val context: Context) {
     private val sourceManager: SourceManager = Injekt.get()
     private val translationCache: TranslationCache = Injekt.get()
     private val translationPreferences: TranslationPreferences = Injekt.get()
+    private val storageManager: StorageManager? = runCatching { Injekt.get<StorageManager>() }.getOrNull()
 
     /** 佇列持久化：行程被殺 / 重開機後 [restore] 續傳（對照下載 [eu.kanade.tachiyomi.data.download.DownloadStore]）。 */
     private val translationStore = TranslationStore(context)
@@ -131,7 +139,7 @@ class TranslationManager(private val context: Context) {
     )
 
     /**
-     * 合作式中止旗標（兩條消費者各一）：true → 該條正在跑的章在下一頁邊界停下（暫停/取消/清空/改法/總開關關用）。
+     * 合作式中止旗標（兩條消費者各一）：暫停、取消、清空或關閉總開關時中止該條正在跑的工作。
      * 在 [lock] 下寫（[setStop]）、@Volatile 供逐頁迴圈無鎖讀（[isStop]）。分開才能「取消排隊中的夜讀項」而不停同章
      * 正在翻的翻譯項（反之亦然）。
      */
@@ -141,6 +149,11 @@ class TranslationManager(private val context: Context) {
     @Volatile
     private var stopActiveNight = false
 
+    // Guarded by [lock]. Blocks runDrain() from starting a new chapter in the window between a
+    // SwitchPreference OFF callback and the subsequent preference write.
+    private var masterHalted = false
+    private var nightHalted = false
+
     /** 讀對應類別的中止旗標（[night]：true＝夜讀那條、false＝翻譯／重繪那條）。逐頁迴圈無鎖讀。 */
     private fun isStop(night: Boolean): Boolean = if (night) stopActiveNight else stopActiveTranslate
 
@@ -149,10 +162,21 @@ class TranslationManager(private val context: Context) {
         if (night) stopActiveNight = value else stopActiveTranslate = value
     }
 
+    private fun isKindAllowedLocked(night: Boolean): Boolean =
+        kindEnabled(night) && !(if (night) nightHalted else masterHalted)
+
     /** 佇列是否已從磁碟還原過（至多一次）。還原完成前不回寫，避免覆蓋掉尚未讀出的持久佇列。 */
     @Volatile
     private var restored = false
     private val restoreMutex = Mutex()
+
+    // Pre-restore tombstones/overrides (guarded by [lock], cleared once restored = true) so
+    // async ensureRestored() never clobbers live pause choices or resurrects cleared pending marks.
+    private var translatePauseTouchedBeforeRestore = false
+    private var nightPauseTouchedBeforeRestore = false
+    private val resumedMangaKeysBeforeRestore = mutableSetOf<QueuePoolKey>()
+    private val clearedPendingTranslateBeforeRestore = mutableSetOf<Long>()
+    private val clearedPendingNightBeforeRestore = mutableSetOf<Long>()
 
     /**
      * 內部可變佇列項；對外只發 [TranslationItem] 不可變快照。所有欄位存取都在 [lock] 下。
@@ -188,6 +212,7 @@ class TranslationManager(private val context: Context) {
     ) {
         /** Safe per-attempt metadata, protected by the manager lock like status and progress. */
         var failureCode: TranslationFailureCode? = null
+        var failureHttpCode: Int? = null
 
         /**
          * 夜讀項正在跑的時候又被要求補頁（[enqueueNight] 的 TRANSLATING 分支、[cancelTranslation]）：這一輪照常做完，
@@ -196,6 +221,16 @@ class TranslationManager(private val context: Context) {
          * 在 [lock] 下存取。
          */
         var nightRerun: Boolean = false
+
+        // A concurrent edit can invalidate this attempt after its page list has been read.
+        var outputsForgotten = false
+
+        // Method and priority changes take effect after admitted pages have saved their results.
+        @Volatile
+        var yieldAfterActivePages = false
+
+        // True when translateQueuedChapter stopped early before attempting every pending page.
+        var yieldedWithRemainingPages = false
 
         /** 這項所屬的「整本 × pool」鍵（整本暫停／搶翻／取消／重試／重排的單位）。 */
         val poolKey: QueuePoolKey get() = QueuePoolKey(manga.id, nightRender)
@@ -232,11 +267,24 @@ class TranslationManager(private val context: Context) {
      * 超過 [PENDING_MARK_TTL_MS] 的（下載早就被取消的章，別讓多年後的一次下載還被當成「要翻」）。
      */
     private val pendingTranslate = HashMap<Long, Long>()
-    private val pendingTranslationDispatch = PendingTranslationDispatch()
+    private val pendingTranslationDispatch = PendingTranslationDispatch(trackDownloadCancellation = true)
+    private val sessionChapterManga = HashMap<Long, Long>()
+    private var activeTranslateRun: Pair<Entry, CompletableDeferred<Unit>>? = null
+    private var activeNightRun: Pair<Entry, CompletableDeferred<Unit>>? = null
+
+    private fun activeRunLocked(night: Boolean): Pair<Entry, CompletableDeferred<Unit>>? =
+        if (night) activeNightRun else activeTranslateRun
+
+    private fun setActiveRunLocked(night: Boolean, run: Pair<Entry, CompletableDeferred<Unit>>?) {
+        if (night) activeNightRun = run else activeTranslateRun = run
+    }
 
     /** 標記某章「下載完成後要翻」（線上即時翻 / reader 控制鈕用）。 */
     fun markForTranslate(chapterId: Long) = pendingTranslationDispatch.mark(chapterId) {
-        synchronized(lock) { pendingTranslate[chapterId] = System.currentTimeMillis() }
+        synchronized(lock) {
+            if (!restored) clearedPendingTranslateBeforeRestore.remove(chapterId)
+            pendingTranslate[chapterId] = System.currentTimeMillis()
+        }
         persist()
     }
 
@@ -245,7 +293,10 @@ class TranslationManager(private val context: Context) {
 
     /** 清掉某章的「待翻譯」標記（已排入後由 [Downloader] 呼叫，避免殘留）。 */
     fun clearPending(chapterId: Long) {
-        val removed = synchronized(lock) { pendingTranslate.remove(chapterId) != null }
+        val removed = synchronized(lock) {
+            if (!restored) clearedPendingTranslateBeforeRestore.add(chapterId)
+            pendingTranslate.remove(chapterId) != null
+        }
         if (removed) persist()
     }
 
@@ -259,7 +310,10 @@ class TranslationManager(private val context: Context) {
     }
 
     fun onDownloadedForTranslation(manga: Manga, chapter: Chapter): Boolean =
-        pendingTranslationDispatch.onDownloaded(chapter.id) {
+        onDownloadedForTranslationOutcome(manga, chapter) != PendingTranslationDispatch.Outcome.NOT_HANDLED
+
+    internal fun onDownloadedForTranslationOutcome(manga: Manga, chapter: Chapter): PendingTranslationDispatch.Outcome =
+        pendingTranslationDispatch.onDownloadedOutcome(chapter.id) {
             val pending = isPendingTranslate(chapter.id)
             if (pending) {
                 // This intent predates the completed download. Retain it as a durable QUEUE entry
@@ -296,7 +350,10 @@ class TranslationManager(private val context: Context) {
 
     /** 標記某章「下載完要產生夜讀版」（閱讀器線上章的「下載」）。 */
     fun markForNight(chapterId: Long) {
-        synchronized(lock) { pendingNight[chapterId] = System.currentTimeMillis() }
+        synchronized(lock) {
+            if (!restored) clearedPendingNightBeforeRestore.remove(chapterId)
+            pendingNight[chapterId] = System.currentTimeMillis()
+        }
         persist()
     }
 
@@ -305,7 +362,10 @@ class TranslationManager(private val context: Context) {
 
     /** 丟掉「下載完要產生夜讀版」標記（做不了，或使用者取消了）。 */
     private fun dropPendingNight(chapterId: Long, why: String) {
-        val removed = synchronized(lock) { pendingNight.remove(chapterId) != null }
+        val removed = synchronized(lock) {
+            if (!restored) clearedPendingNightBeforeRestore.add(chapterId)
+            pendingNight.remove(chapterId) != null
+        }
         if (!removed) return
         TraceLog.log("queue", "night request dropped c=$chapterId: $why")
         persist()
@@ -352,7 +412,7 @@ class TranslationManager(private val context: Context) {
     private fun queuePendingNightNow(manga: Manga, chapter: Chapter) {
         if (!nightEnabled()) return dropPendingNight(chapter.id, "night disabled")
         if (!nightModelsReady()) return dropPendingNight(chapter.id, "models missing")
-        val queued = nightRender(manga, listOf(chapter))
+        val queued = requestNightRender(manga, listOf(chapter), force = false, pendingId = chapter.id)
         TraceLog.log("queue", "night request queued c=${chapter.id} queued=$queued")
         if (!queued) dropPendingNight(chapter.id, "not a loose folder")
     }
@@ -385,6 +445,7 @@ class TranslationManager(private val context: Context) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
+                    if (e !is Exception) throw e
                     logcat(LogPriority.WARN, e) { "翻譯沒做成後排夜讀失敗 c=${chapter.id}" }
                 }
             }
@@ -412,6 +473,11 @@ class TranslationManager(private val context: Context) {
     private fun isPoolPaused(night: Boolean): Boolean = if (night) _isNightPaused.value else _isTranslatePaused.value
 
     private fun setPoolPaused(night: Boolean, paused: Boolean) {
+        synchronized(lock) {
+            if (!restored) {
+                if (night) nightPauseTouchedBeforeRestore = true else translatePauseTouchedBeforeRestore = true
+            }
+        }
         if (night) _isNightPaused.value = paused else _isTranslatePaused.value = paused
     }
 
@@ -449,10 +515,120 @@ class TranslationManager(private val context: Context) {
     fun forgetChapterOutputs(chapterIds: Collection<Long>) {
         if (chapterIds.isEmpty()) return
         val ids = chapterIds.toSet()
-        _translatedIds.update { it - ids }
-        _nightDoneIds.update { it - ids }
+        synchronized(lock) {
+            entries.filter { it.status == TranslationItem.Status.TRANSLATING && it.chapter.id in ids }
+                .forEach { it.outputsForgotten = true }
+            _translatedIds.update { it - ids }
+            _nightDoneIds.update { it - ids }
+            ids.forEach(sessionChapterManga::remove)
+        }
         // 設定 › 夜讀「儲存空間」的結果裡這些章的夜讀檔已經不在（刪掉了，或換成新下載的原圖）：下次進設定頁時拿掉（不重掃全庫）
         nightStorage.forgetChapters(ids)
+        _nightVersion.update { it + 1 }
+    }
+
+    /**
+     * Invalidates all session-level translated/night indicators belonging to [mangaId] (used when
+     * deleting all downloads of a manga so chapter rows do not retain stale session badges).
+     */
+    fun forgetMangaOutputs(mangaId: Long) {
+        val chapterIds = synchronized(lock) {
+            entries.filter { it.status == TranslationItem.Status.TRANSLATING && it.manga.id == mangaId }
+                .forEach { it.outputsForgotten = true }
+            val ids = sessionChapterManga.entries
+                .filter { it.value == mangaId }
+                .mapTo(mutableSetOf()) { it.key }
+            if (ids.isNotEmpty()) {
+                _translatedIds.update { it - ids }
+                _nightDoneIds.update { it - ids }
+                ids.forEach(sessionChapterManga::remove)
+            }
+            ids
+        }
+        if (chapterIds.isNotEmpty()) {
+            nightStorage.forgetChapters(chapterIds)
+        }
+        _nightVersion.update { it + 1 }
+    }
+
+    /**
+     * Cancels queued/active translation and night work for [chapterIds] and awaits any in-flight
+     * writer before the caller deletes chapter files on disk (prevents CBZ rewrite resurrection
+     * and orphaned `.bak` files).
+     */
+    suspend fun cancelActiveForDeletion(chapterIds: Collection<Long>) {
+        if (chapterIds.isEmpty()) return
+        val ids = chapterIds.toHashSet()
+        cancelAndAwaitForDeletion(
+            matchEntry = { it.chapter.id in ids },
+            clearPendingIds = { clearPendingIdsLocked(ids) },
+        )
+    }
+
+    /**
+     * Cancels queued/active translation and night work for [mangaId] and awaits any in-flight
+     * writer before the caller deletes the manga download directory.
+     */
+    suspend fun cancelActiveMangaForDeletion(mangaId: Long) {
+        val knownChapterIds = getChaptersByMangaId.await(mangaId).mapTo(HashSet()) { it.id }
+        cancelAndAwaitForDeletion(
+            matchEntry = { it.manga.id == mangaId },
+            clearPendingIds = { removed ->
+                val targetIds = knownChapterIds.toHashSet()
+                removed.forEach { targetIds += it.chapter.id }
+                sessionChapterManga.forEach { (chapterId, ownerMangaId) ->
+                    if (ownerMangaId == mangaId) targetIds += chapterId
+                }
+                clearPendingIdsLocked(targetIds)
+            },
+        )
+    }
+
+    private fun clearPendingIdsLocked(ids: Collection<Long>): Boolean {
+        var cleared = false
+        ids.forEach { id ->
+            if (!restored) {
+                if (clearedPendingTranslateBeforeRestore.add(id)) cleared = true
+                if (clearedPendingNightBeforeRestore.add(id)) cleared = true
+            }
+            if (pendingTranslate.remove(id) != null) cleared = true
+            if (pendingNight.remove(id) != null) cleared = true
+        }
+        return cleared
+    }
+
+    private suspend fun cancelAndAwaitForDeletion(
+        matchEntry: (Entry) -> Boolean,
+        clearPendingIds: (List<Entry>) -> Boolean,
+    ) {
+        if (!restored) ensureRestored()
+        var clearedPending = false
+        val waiters = mutableListOf<CompletableDeferred<Unit>>()
+        val removed = synchronized(lock) {
+            listOfNotNull(activeTranslateRun, activeNightRun).forEach { (entry, done) ->
+                if (matchEntry(entry)) {
+                    entry.outputsForgotten = true
+                    setStop(entry.nightRender, true)
+                    waiters += done
+                }
+            }
+            val matched = entries.filter(matchEntry)
+            entries.removeAll(matchEntry)
+            clearedPending = clearPendingIds(matched)
+            pruneOrphanPausedKeysLocked()
+            matched
+        }
+        if (removed.isNotEmpty() || waiters.isNotEmpty()) {
+            publishPaused()
+            publish()
+            persist()
+        } else if (clearedPending) {
+            persist()
+        }
+        waiters.forEach { it.await() }
+        if (removed.isNotEmpty()) {
+            ensureDrain()
+        }
     }
 
     /**
@@ -464,7 +640,7 @@ class TranslationManager(private val context: Context) {
     val donePageEvents: SharedFlow<Pair<Long, String>> = _donePageEvents.asSharedFlow()
 
     /**
-     * 夜讀項每做完一章（成功離開佇列）就推一次章 id。給 reader 重掃該章的夜讀檔、重畫已載入的頁。
+     * A Night pass with processed pages refreshes the reader, including pages published before a failure.
      * [nightDoneIds] 是只增的集合、同一章做第二次（重新產生、以目前設定重新產生）不會再發，所以另開這條事件。
      */
     private val _nightChapterDone = MutableSharedFlow<Long>(extraBufferCapacity = 16)
@@ -539,6 +715,7 @@ class TranslationManager(private val context: Context) {
                     it.kind,
                     it.paused,
                     if (it.status == TranslationItem.Status.ERROR) it.failureCode else null,
+                    if (it.status == TranslationItem.Status.ERROR) it.failureHttpCode else null,
                 )
             }
         }
@@ -592,6 +769,14 @@ class TranslationManager(private val context: Context) {
         synchronized(persistLock) { persistLocked() }
     }
 
+    private fun persistBeforeFatalFailure() {
+        if (!restored) return
+        synchronized(persistLock) {
+            persistLocked()
+            translationStore.flushPendingWrites()
+        }
+    }
+
     private val persistLock = Any()
 
     private fun persistLocked() {
@@ -610,10 +795,65 @@ class TranslationManager(private val context: Context) {
                     paused = it.paused,
                     nightForce = it.nightForce,
                     failureCode = it.failureCode,
+                    failureHttpCode = it.failureHttpCode,
                 )
             }
         }
         translationStore.save(snapshot, _isTranslatePaused.value, _isNightPaused.value, marks)
+    }
+
+    /** Live requests win over disk. Older versions could save repeated rows for one chapter and operation. */
+    private fun restoreEntriesLocked(recovered: List<TranslationStore.Restored>) {
+        val live = entries.mapTo(HashSet()) { it.chapter.id to it.kind }
+        val saved = LinkedHashMap<Pair<Long, TranslationItem.Kind>, Entry>()
+        for (r in recovered) {
+            val entry = Entry(
+                r.manga,
+                r.chapter,
+                status = if (r.errored) {
+                    TranslationItem.Status.ERROR
+                } else {
+                    TranslationItem.Status.QUEUE
+                },
+                reRenderMethod = r.reRenderMethod,
+                method = r.method,
+                nightRender = r.nightRender,
+                paused = r.paused,
+                nightForce = r.nightForce,
+            ).also {
+                it.failureCode = if (r.errored) r.failureCode else null
+                it.failureHttpCode = if (r.errored) r.failureHttpCode else null
+            }
+            val key = entry.chapter.id to entry.kind
+            if (key in live) continue
+            val previous = saved[key]
+            if (previous == null) {
+                saved[key] = entry
+                continue
+            }
+
+            // Preserve the first pending request that can run, or the first failure if all attempts failed.
+            val bothQueued = previous.status == TranslationItem.Status.QUEUE && !r.errored
+            val replace = !r.errored &&
+                (previous.status == TranslationItem.Status.ERROR || (previous.paused && !r.paused))
+            val retained = if (replace) {
+                saved.remove(key) // Keep the surviving request's position relative to other chapters and operations.
+                entry
+            } else {
+                previous
+            }
+            if (bothQueued && entry.nightRender) {
+                // A fresh force request outranks any started pass, otherwise keep the latest force cutoff.
+                retained.nightForce =
+                    if (previous.nightForce == NIGHT_FORCE_PENDING || entry.nightForce == NIGHT_FORCE_PENDING) {
+                        NIGHT_FORCE_PENDING
+                    } else {
+                        maxOf(previous.nightForce, entry.nightForce)
+                    }
+            }
+            saved[key] = retained
+        }
+        entries.addAll(saved.values)
     }
 
     /** Fire-and-forget 還原（給 [eu.kanade.tachiyomi.App] 啟動時呼叫；非 suspend、不卡啟動）。 */
@@ -633,44 +873,56 @@ class TranslationManager(private val context: Context) {
             restoreMutex.withLock {
                 if (!restored) {
                     val recovered = translationStore.restore()
-                    if (recovered.isNotEmpty()) {
-                        synchronized(lock) {
-                            // 去重鍵＝(章, 工作種類)：同章的翻譯項與夜讀項可並存（先翻、再產夜讀是常態），
-                            // 只比章 id 會讓還原前 race 進來的翻譯項把持久化的夜讀項丟掉（反之亦然）。
-                            val present = entries.mapTo(HashSet()) { it.chapter.id to it.kind }
-                            recovered.forEach { r ->
-                                val entry = Entry(
-                                    r.manga,
-                                    r.chapter,
-                                    status = if (r.errored) {
-                                        TranslationItem.Status.ERROR
-                                    } else {
-                                        TranslationItem.Status.QUEUE
-                                    },
-                                    reRenderMethod = r.reRenderMethod,
-                                    method = r.method,
-                                    nightRender = r.nightRender,
-                                    paused = r.paused,
-                                    nightForce = r.nightForce,
-                                ).also { it.failureCode = if (r.errored) r.failureCode else null }
-                                if ((entry.chapter.id to entry.kind) !in present) entries.add(entry)
-                            }
-                            // 還原「整本暫停」：每項各自記它那組 (漫畫, pool)（向後相容：舊資料無此欄→不暫停）。
-                            recovered.filter { it.mangaPaused }
-                                .forEach { pausedMangaKeys.add(QueuePoolKey(it.manga.id, it.nightRender)) }
-                        }
-                        _isTranslatePaused.value = translationStore.restorePaused()
-                        _isNightPaused.value = translationStore.restoreNightPaused()
-                        publish()
-                        publishPaused()
+                    val restoredTranslatePaused = if (recovered.isNotEmpty()) {
+                        translationStore.restorePaused()
+                    } else {
+                        null
+                    }
+                    val restoredNightPaused = if (recovered.isNotEmpty()) {
+                        translationStore.restoreNightPaused()
+                    } else {
+                        null
                     }
                     // 「下載完要翻／要產生夜讀版」標記（行程在下載途中被殺：下載續完時照樣接得上）。太舊的丟掉；還原前剛標的留著。
                     val marks = translationStore.restorePendingMarks(System.currentTimeMillis() - PENDING_MARK_TTL_MS)
                     synchronized(lock) {
-                        marks.translate.forEach { (id, at) -> pendingTranslate.putIfAbsent(id, at) }
-                        marks.night.forEach { (id, at) -> pendingNight.putIfAbsent(id, at) }
+                        if (recovered.isNotEmpty()) {
+                            restoreEntriesLocked(recovered)
+                            // 還原「整本暫停」：每項各自記它那組 (漫畫, pool)（向後相容：舊資料無此欄→不暫停）。
+                            recovered.filter { it.mangaPaused }.forEach { r ->
+                                val key = QueuePoolKey(r.manga.id, r.nightRender)
+                                if (key !in resumedMangaKeysBeforeRestore) {
+                                    pausedMangaKeys.add(key)
+                                }
+                            }
+                            if (!translatePauseTouchedBeforeRestore && restoredTranslatePaused != null) {
+                                _isTranslatePaused.value = restoredTranslatePaused
+                            }
+                            if (!nightPauseTouchedBeforeRestore && restoredNightPaused != null) {
+                                _isNightPaused.value = restoredNightPaused
+                            }
+                        }
+                        marks.translate.forEach { (id, at) ->
+                            if (id !in clearedPendingTranslateBeforeRestore) {
+                                pendingTranslate.putIfAbsent(id, at)
+                            }
+                        }
+                        marks.night.forEach { (id, at) ->
+                            if (id !in clearedPendingNightBeforeRestore) {
+                                pendingNight.putIfAbsent(id, at)
+                            }
+                        }
+                        translatePauseTouchedBeforeRestore = false
+                        nightPauseTouchedBeforeRestore = false
+                        resumedMangaKeysBeforeRestore.clear()
+                        clearedPendingTranslateBeforeRestore.clear()
+                        clearedPendingNightBeforeRestore.clear()
+                        restored = true
                     }
-                    restored = true
+                    if (recovered.isNotEmpty()) {
+                        publish()
+                        publishPaused()
+                    }
                     persist() // 回寫合併後佇列（含還原前 race 進來的新項）
                 }
             }
@@ -726,9 +978,11 @@ class TranslationManager(private val context: Context) {
                 // 插隊：依輸入順序，把每章放到佇列最前（已排隊則搬到最前、不加重複）。
                 // 逐章插到 index 0 會使整批反序，故先收集成 batch（保持輸入順序）再一次性插到最前。
                 val batch = mutableListOf<Entry>()
-                chapters.forEach { chapter ->
-                    // 夜讀項不算「同章已排」：它不翻譯，抓到它改 method/搬到最前只會讓這章永遠翻不到。
-                    val existing = entries.firstOrNull { it.chapter.id == chapter.id && !it.nightRender }
+                chapters.distinctBy { it.id }.forEach { chapter ->
+                    val existing = entries.firstOrNull {
+                        it.chapter.id == chapter.id &&
+                            it.kind == TranslationItem.Kind.TRANSLATE
+                    }
                     when {
                         // 已在翻的章不動（不中途搶占）；它的 method 已鎖、留原處翻完。
                         existing?.status == TranslationItem.Status.TRANSLATING -> Unit
@@ -738,6 +992,7 @@ class TranslationManager(private val context: Context) {
                             existing.method = m // 插隊＝使用者剛要讀，刷新成當下去字法
                             existing.status = TranslationItem.Status.QUEUE // ERROR 重排也算重試
                             existing.failureCode = null
+                            existing.failureHttpCode = null
                             existing.paused = false // 明確要讀這章 → 解除單章暫停（與解除 pool 暫停同理）
                             batch.add(existing)
                         }
@@ -750,10 +1005,24 @@ class TranslationManager(private val context: Context) {
                 enqueueTranslationsAtEnd(entries, manga, chapters, m)
             }
         }
+        val unpausedManga = synchronized(lock) {
+            val allowed = isKindAllowedLocked(night = false)
+            if (allowed) {
+                val key = QueuePoolKey(manga.id, false)
+                if (!restored) resumedMangaKeysBeforeRestore.add(key)
+                pausedMangaKeys.remove(key)
+            } else {
+                false
+            }
+        }
+        if (unpausedManga) publishPaused()
         publish()
-        _isTranslatePaused.value = false // 明確要求翻譯 → 解除翻譯 pool 暫停、直接開跑（對照下載：排入即啟動）；夜讀 pool 不動
+        val masterOn = synchronized(lock) { isKindAllowedLocked(night = false) }
+        if (masterOn) {
+            setPoolPaused(night = false, paused = false) // 明確要求翻譯 → 解除翻譯 pool 暫停、直接開跑（對照下載：排入即啟動）；夜讀 pool 不動
+        }
         persist()
-        if (masterEnabled()) {
+        if (masterOn) {
             ensureDrain()
             TranslationJob.start(context)
         }
@@ -769,13 +1038,15 @@ class TranslationManager(private val context: Context) {
     fun reRender(manga: Manga, chapters: List<Chapter>, method: String) {
         if (chapters.isEmpty()) return
         if (!masterEnabled()) return // 硬總開關：關閉時不排入重繪
-        synchronized(lock) {
-            // 已排隊的重繪章 id（含進行中）；一般翻譯項不算，重繪可與其並存
-            val pending = entries.filter { it.reRenderMethod != null }.mapTo(HashSet()) { it.chapter.id }
-            chapters.forEach { if (it.id !in pending) entries.add(Entry(manga, it, reRenderMethod = method)) }
+        val unpausedManga = synchronized(lock) {
+            enqueueReRendersAtEnd(entries, manga, chapters, method)
+            val key = QueuePoolKey(manga.id, false)
+            if (!restored) resumedMangaKeysBeforeRestore.add(key)
+            pausedMangaKeys.remove(key)
         }
+        if (unpausedManga) publishPaused()
         publish()
-        _isTranslatePaused.value = false // 明確要求重繪 → 解除翻譯 pool 暫停、直接開跑；夜讀 pool 不動
+        setPoolPaused(night = false, paused = false) // 明確要求重繪 → 解除翻譯 pool 暫停、直接開跑；夜讀 pool 不動
         ensureDrain()
         TranslationJob.start(context)
         persist()
@@ -798,15 +1069,22 @@ class TranslationManager(private val context: Context) {
      *
      * IO（判鬆散夾要找章節夾），呼叫端在 IO 跑。回傳是否真的排進去（false＝總開關關、或沒有鬆散夾章——呼叫端據此提示）。
      */
-    fun nightRender(manga: Manga, chapters: List<Chapter>, force: Boolean = false): Boolean {
+    fun nightRender(manga: Manga, chapters: List<Chapter>, force: Boolean = false): Boolean =
+        requestNightRender(manga, chapters, force, pendingId = null)
+
+    private fun requestNightRender(manga: Manga, chapters: List<Chapter>, force: Boolean, pendingId: Long?): Boolean {
         if (chapters.isEmpty()) return false
         if (!nightEnabled()) return false // 夜讀總開關：關閉時不排入（UI 此時也不畫夜讀按鈕，這是最後一道）
         val loose = chapters.filter { isLooseChapter(manga, it) } // 壓縮章排了也只會紅 ERROR，直接不排（呼叫端另提示）
         if (loose.isEmpty()) return false
-        enqueueNight(manga, loose, force, explicit = true)
+        synchronized(lock) {
+            // A cancellation can release a pending request just before deletion clears its mark.
+            if (pendingId != null && pendingId !in pendingNight) return false
+            enqueueNight(manga, loose, force, explicit = true)
+        }
         publishPaused()
         publish()
-        _isNightPaused.value = false // 明確要求產生夜讀 → 解除夜讀 pool 暫停、直接開跑；翻譯 pool 不動
+        setPoolPaused(night = true, paused = false) // 明確要求產生夜讀 → 解除夜讀 pool 暫停、直接開跑；翻譯 pool 不動
         ensureDrain()
         TranslationJob.start(context)
         persist()
@@ -838,8 +1116,12 @@ class TranslationManager(private val context: Context) {
         val existing = entries.filter { it.nightRender }.associateBy { it.chapter.id }
         val forceValue = if (force) NIGHT_FORCE_PENDING else NIGHT_NO_FORCE
         var changed = false
-        if (explicit && pausedMangaKeys.remove(QueuePoolKey(manga.id, true))) changed = true
-        chapters.forEach { ch ->
+        val nightKey = QueuePoolKey(manga.id, true)
+        if (explicit) {
+            if (!restored) resumedMangaKeysBeforeRestore.add(nightKey)
+            if (pausedMangaKeys.remove(nightKey)) changed = true
+        }
+        chapters.distinctBy { it.id }.forEach { ch ->
             val entry = existing[ch.id]
             if (explicit && entry?.paused == true) {
                 entry.paused = false
@@ -854,6 +1136,7 @@ class TranslationManager(private val context: Context) {
                     // 重試。單章暫停只有明確要求才解除（上面已處理）；自動路徑留著，免得把使用者停住的章偷偷跑起來
                     entry.status = TranslationItem.Status.QUEUE
                     entry.failureCode = null
+                    entry.failureHttpCode = null
                     if (force) entry.nightForce = NIGHT_FORCE_PENDING
                     changed = true
                 }
@@ -898,9 +1181,12 @@ class TranslationManager(private val context: Context) {
                 null
             }
             if (dir != null && canStoreNightFiles(dir, entry.chapter)) {
-                val changed = enqueueNight(entry.manga, listOf(entry.chapter), explicit = true)
+                val changed = synchronized(lock) {
+                    if (entry.outputsForgotten) return false
+                    enqueueNight(entry.manga, listOf(entry.chapter), explicit = true)
+                }
                 val wasPaused = _isNightPaused.value
-                _isNightPaused.value = false
+                setPoolPaused(night = true, paused = false)
                 publishPaused()
                 TraceLog.log("queue", "night request after translate c=${entry.chapter.id}")
                 // 已在排隊、但夜讀 pool 原本暫停著：也要叫醒夜讀那條（呼叫端看回傳值決定）
@@ -914,7 +1200,9 @@ class TranslationManager(private val context: Context) {
         val dir = chapterDir(entry.manga, entry.chapter) ?: return false
         if (!dir.isDirectory) return false
         if (!canStoreNightFiles(dir, entry.chapter)) return false
-        return enqueueNight(entry.manga, listOf(entry.chapter))
+        return synchronized(lock) {
+            !entry.outputsForgotten && enqueueNight(entry.manga, listOf(entry.chapter))
+        }
     }
 
     /**
@@ -959,6 +1247,7 @@ class TranslationManager(private val context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                if (e !is Exception) throw e
                 logcat(LogPriority.WARN, e) { "單頁處理後排夜讀失敗" }
             }
         }
@@ -1025,14 +1314,11 @@ class TranslationManager(private val context: Context) {
     /** 章是否為鬆散圖夾（夜讀只支援鬆散夾；CBZ／rar／7z／epub → false）。IO，呼叫端在 IO 跑。 */
     fun isLooseChapter(manga: Manga, chapter: Chapter): Boolean = chapterDir(manga, chapter)?.isDirectory == true
 
-    /**
-     * 章有沒有重繪素材（[PageTranslator.storedInpaintMethod] 非 null：至少一頁有完整素材 json）：章節多選「重繪」與「重繪全本」
-     * 排入前先篩，沒有的章不排（排了只會重繪 0 頁、整章標錯誤）。只存夜讀素材的章（遮罩＋夜讀文字框）、沒存素材的章、
-     * 壓縮檔章（打包時跳過素材夾）→ false。與改去字法升級全庫（[reRenderAllUpgradable]）同一個判準。IO，呼叫端在 IO 跑。
-     */
-    fun hasReRenderMaterials(manga: Manga, chapter: Chapter): Boolean {
-        val dir = chapterDir(manga, chapter)?.takeIf { it.isDirectory } ?: return false
-        return pageTranslator.storedInpaintMethod(dir) != null
+    /** Restoring an original is available even when the optional OCR materials were never saved. */
+    fun canReRenderChapter(manga: Manga, chapter: Chapter, method: String): Boolean {
+        val file = chapterDir(manga, chapter) ?: return false
+        if (method == PageTranslator.ORIGINAL_METHOD) return pageTranslator.hasChapterOriginal(file)
+        return pageTranslator.hasChapterReRenderMaterials(file)
     }
 
     /**
@@ -1071,7 +1357,7 @@ class TranslationManager(private val context: Context) {
         val newRank = TranslationEngineConfig.inpaintMethodRank(newMethod)
         var count = 0
         for (manga in getFavorites.await()) {
-            if (translationCache.getTranslatedCount(manga) <= 0) continue // 這本沒已翻章 → 跳過
+            if (!hasLocalOrDownloadedFolder(manga)) continue
             val eligible = getChaptersByMangaId.await(manga.id).filter { ch ->
                 val dir = chapterDir(manga, ch) ?: return@filter false // 沒下載
                 if (!dir.isDirectory) return@filter false // CBZ：素材在壓縮檔內、不便宜讀 → 跳過
@@ -1095,7 +1381,7 @@ class TranslationManager(private val context: Context) {
     suspend fun reRenderAllWithStoredMethod(): Int = withContext(Dispatchers.IO) {
         var count = 0
         for (manga in getFavorites.await()) {
-            if (translationCache.getTranslatedCount(manga) <= 0) continue
+            if (!hasLocalOrDownloadedFolder(manga)) continue
             val byMethod = mutableMapOf<String, MutableList<Chapter>>()
             for (ch in getChaptersByMangaId.await(manga.id)) {
                 val dir = chapterDir(manga, ch) ?: continue // 沒下載
@@ -1111,26 +1397,33 @@ class TranslationManager(private val context: Context) {
         count
     }
 
+    /** Blocking directory pre-filter for bulk re-render; avoids non-blocking cache cold misses. */
+    private fun hasLocalOrDownloadedFolder(manga: Manga): Boolean {
+        if (manga.isLocal()) return true
+        val source = sourceManager.getOrStub(manga.source)
+        return downloadProvider.findMangaDir(manga.title, source) != null
+    }
+
     /**
      * 改某章在佇列裡的去字方法（[method]＝boxfill / auto_whole / auto_tile）。
      * **QUEUE 或 TRANSLATING 皆可改**（ERROR / 已離開佇列的不可改）。翻譯項改 [Entry.method]；
      * 重繪項的方法在 [Entry.reRenderMethod]（val、不可改）→ 直接略過。
      *
-     * 正在翻（TRANSLATING）改方法 → 設 [stopActiveTranslate]（**不**設 _isTranslatePaused）：當前章停在下一頁邊界、回 QUEUE，
+     * 正在翻（TRANSLATING）改方法 → 設 [Entry.yieldAfterActivePages]：在途頁面做完後，未完成的章回 QUEUE，
      * drain 立刻重挑、`translateChapter` 以新 [Entry.method] 從 manifest **續傳**——已翻頁（manifest 已記）跳過、
      * 保留舊去字結果；**剩餘頁用新去字**。例：4/14 改 → 1-4 維持舊法、5-14 用新法。（代價：續傳會重載引擎 ~100MB。）
      */
     fun setItemMethod(chapterId: Long, method: String) {
         synchronized(lock) {
             val entry = entries.firstOrNull {
-                it.chapter.id == chapterId && !it.nightRender && // 夜讀項無去字法可改；別讓它遮住同章的翻譯項
+                it.chapter.id == chapterId && it.kind == TranslationItem.Kind.TRANSLATE &&
                     (it.status == TranslationItem.Status.QUEUE || it.status == TranslationItem.Status.TRANSLATING)
             } ?: return
-            if (entry.reRenderMethod != null) return // 重繪項方法不可改（reRenderMethod 為 val）
+            if (entry.method == method) return
             entry.method = method
             // 正在翻 → 停在頁邊界回 QUEUE、立刻被重挑，以新方法續傳剩餘頁（見上）。只停翻譯那條。
             if (entry.status == TranslationItem.Status.TRANSLATING) {
-                stopActiveTranslate = true
+                entry.yieldAfterActivePages = true
             }
         }
         publish()
@@ -1169,8 +1462,8 @@ class TranslationManager(private val context: Context) {
         val removed = synchronized(lock) {
             val hit: (Entry) -> Boolean = { it.chapter.id in ids && match(it) }
             // 正在跑的項被取消 → 它那條消費者的逐頁迴圈下一頁停下、移除
-            entries.forEach {
-                if (it.status == TranslationItem.Status.TRANSLATING && hit(it)) setStop(it.nightRender, true)
+            listOfNotNull(activeTranslateRun, activeNightRun).forEach { (entry, _) ->
+                if (hit(entry)) setStop(entry.nightRender, true)
             }
             val removed = entries.filter(hit)
             entries.removeAll(hit)
@@ -1190,7 +1483,12 @@ class TranslationManager(private val context: Context) {
      * 在 [lock] 下；呼叫端之後會 [persist]。
      */
     private fun dropPendingNightForCancelledLocked(removed: List<Entry>) {
-        removed.forEach { if (it.nightRender) pendingNight.remove(it.chapter.id) }
+        removed.forEach {
+            if (it.nightRender) {
+                if (!restored) clearedPendingNightBeforeRestore.add(it.chapter.id)
+                pendingNight.remove(it.chapter.id)
+            }
+        }
     }
 
     /**
@@ -1219,17 +1517,22 @@ class TranslationManager(private val context: Context) {
         val key = QueuePoolKey(mangaId, night)
         synchronized(lock) {
             pausedMangaKeys.remove(key)
+            if (!restored) resumedMangaKeysBeforeRestore.add(key)
             val (mine, rest) = entries.partition { it.poolKey == key }
             if (mine.isEmpty()) return
             entries.clear()
             entries.addAll(mine)
             entries.addAll(rest)
             // 這個 pool 正在跑的是別本、且此組有排隊項 → 停那條回 QUEUE（頁邊界），它重挑最前的搶翻組。
-            val wantsRun = mine.any { it.status == TranslationItem.Status.QUEUE && !it.paused }
-            entries.forEach {
-                val runningOther = it.status == TranslationItem.Status.TRANSLATING && it.nightRender == night &&
-                    it.manga.id != mangaId
-                if (runningOther && wantsRun) setStop(night, true)
+            if (mine.any { it.status == TranslationItem.Status.QUEUE && !it.paused }) {
+                val active = rest.firstOrNull {
+                    it.nightRender == night && it.status == TranslationItem.Status.TRANSLATING
+                }
+                if (active?.kind == TranslationItem.Kind.TRANSLATE) {
+                    active.yieldAfterActivePages = true
+                } else if (active != null) {
+                    setStop(night, true)
+                }
             }
         }
         setPoolPaused(night, false)
@@ -1245,6 +1548,7 @@ class TranslationManager(private val context: Context) {
         val key = QueuePoolKey(mangaId, night)
         synchronized(lock) {
             pausedMangaKeys.add(key)
+            if (!restored) resumedMangaKeysBeforeRestore.remove(key)
             entries.forEach {
                 val runningThis = it.status == TranslationItem.Status.TRANSLATING && it.poolKey == key
                 if (runningThis) setStop(night, true)
@@ -1260,7 +1564,11 @@ class TranslationManager(private val context: Context) {
     /** 解除該組的整本暫停 → 重新納入 drain（明確要求 → 連該 pool 的暫停一起解除；另一個 pool 不動）。 */
     fun resumeManga(mangaId: Long, night: Boolean) {
         if (!kindEnabled(night)) return
-        synchronized(lock) { pausedMangaKeys.remove(QueuePoolKey(mangaId, night)) }
+        val key = QueuePoolKey(mangaId, night)
+        synchronized(lock) {
+            pausedMangaKeys.remove(key)
+            if (!restored) resumedMangaKeysBeforeRestore.add(key)
+        }
         setPoolPaused(night, false)
         publishPaused()
         ensureDrain()
@@ -1271,12 +1579,14 @@ class TranslationManager(private val context: Context) {
     /** 整本改去字方法（翻譯項；QUEUE 立即生效、TRANSLATING 停頁邊界以新法續傳）。重繪項、夜讀項不動。 */
     fun setMangaMethod(mangaId: Long, method: String) {
         synchronized(lock) {
-            entries.filter {
-                it.manga.id == mangaId && it.reRenderMethod == null && !it.nightRender &&
+            val changed = entries.filter {
+                it.manga.id == mangaId && it.kind == TranslationItem.Kind.TRANSLATE && it.method != method &&
                     (it.status == TranslationItem.Status.QUEUE || it.status == TranslationItem.Status.TRANSLATING)
-            }.forEach {
+            }
+            if (changed.isEmpty()) return
+            changed.forEach {
                 it.method = method
-                if (it.status == TranslationItem.Status.TRANSLATING) stopActiveTranslate = true
+                if (it.status == TranslationItem.Status.TRANSLATING) it.yieldAfterActivePages = true
             }
         }
         publish()
@@ -1294,6 +1604,7 @@ class TranslationManager(private val context: Context) {
             val removed = entries.filter { it.poolKey == key }
             entries.removeAll { it.poolKey == key }
             pausedMangaKeys.remove(key)
+            if (!restored) resumedMangaKeysBeforeRestore.add(key)
             dropPendingNightForCancelledLocked(removed)
             removed
         }
@@ -1304,21 +1615,28 @@ class TranslationManager(private val context: Context) {
         releasePendingNight(removed) // 翻譯項被取消、在等它的夜讀標記不再等
     }
 
-    /** 整本重試（只該 pool 那組）：該組所有 ERROR 章回 QUEUE、解除該 pool 的暫停（總開關關著會留在 QUEUE 等它再開）。 */
+    /** 整本重試（只該 pool 那組）：該組所有 ERROR 章回 QUEUE、解除整本與該 pool 的暫停（對應總開關關著時不動）。 */
     fun retryManga(mangaId: Long, night: Boolean) {
-        if (!anyEnabled()) return
+        if (!kindEnabled(night)) return
         val key = QueuePoolKey(mangaId, night)
-        synchronized(lock) {
-            entries.filter { it.poolKey == key && it.status == TranslationItem.Status.ERROR }
-                .forEach {
-                    it.status = TranslationItem.Status.QUEUE
-                    it.failureCode = null
-                    it.paused = false // 明確重試 → 連單章暫停一起解除
-                }
+        val retried = synchronized(lock) {
+            val targets = entries.filter { it.poolKey == key && it.status == TranslationItem.Status.ERROR }
+            if (targets.isEmpty()) return@synchronized false
+            pausedMangaKeys.remove(key)
+            if (!restored) resumedMangaKeysBeforeRestore.add(key)
+            targets.forEach {
+                it.status = TranslationItem.Status.QUEUE
+                it.failureCode = null
+                it.failureHttpCode = null
+                it.paused = false // 明確重試 → 連單章暫停一起解除
+            }
+            true
         }
+        if (!retried) return
+        publishPaused()
         publish()
         setPoolPaused(night, false)
-        ensureDrain()
+        if (night) ensureNightDrain() else ensureTranslateDrain()
         TranslationJob.start(context)
         persist()
     }
@@ -1343,22 +1661,42 @@ class TranslationManager(private val context: Context) {
         persist()
     }
 
-    /** 重試失敗的章（重新排隊；含夜讀項，總開關關著的那類會留在 QUEUE、等它再開才跑）。 */
-    fun retry(chapterIds: List<Long>) {
+    /** 重試失敗的章（重新排隊；含夜讀項，總開關關著的那類維持 ERROR 不動）。 */
+    fun retry(chapterIds: List<Long>, kind: TranslationItem.Kind? = null) {
+        if (chapterIds.isEmpty()) return
+        retryInternal(chapterIds.toHashSet(), kind)
+    }
+
+    /** Retry a single failed chapter item in its pool, clearing item and manga pause holds. */
+    fun retryChapter(chapterId: Long, kind: TranslationItem.Kind? = null) {
+        retryInternal(hashSetOf(chapterId), kind = kind)
+    }
+
+    private fun retryInternal(chapterIds: Set<Long>, kind: TranslationItem.Kind?) {
         if (!anyEnabled()) return // 兩個總開關都關：沒有消費者能動、不重試
-        val ids = chapterIds.toHashSet()
         val kinds = synchronized(lock) {
-            entries.filter { it.chapter.id in ids && it.status == TranslationItem.Status.ERROR }
+            entries.filter {
+                it.chapter.id in chapterIds &&
+                    (kind == null || it.kind == kind) &&
+                    it.status == TranslationItem.Status.ERROR &&
+                    kindEnabled(it.nightRender)
+            }
                 .onEach {
                     it.status = TranslationItem.Status.QUEUE
                     it.failureCode = null
+                    it.failureHttpCode = null
                     it.paused = false // 明確重試 → 連單章暫停一起解除
+                    pausedMangaKeys.remove(it.poolKey)
+                    if (!restored) resumedMangaKeysBeforeRestore.add(it.poolKey)
                 }
                 .mapTo(HashSet()) { it.nightRender }
         }
+        if (kinds.isEmpty()) return
+        publishPaused()
         publish()
         kinds.forEach { setPoolPaused(it, false) } // 重試 → 只解除被重試那類 pool 的暫停、直接開跑
-        ensureDrain()
+        if (true in kinds) ensureNightDrain()
+        if (false in kinds) ensureTranslateDrain()
         TranslationJob.start(context)
         persist()
     }
@@ -1398,7 +1736,10 @@ class TranslationManager(private val context: Context) {
         synchronized(lock) {
             entries.forEach { if (it.status == TranslationItem.Status.TRANSLATING) setStop(it.nightRender, true) }
             // 使用者清空整個佇列＝這些章什麼都不要了：在等翻譯的夜讀標記一起丟（還在下載、不在佇列裡的章不受影響）
-            entries.forEach { pendingNight.remove(it.chapter.id) }
+            entries.forEach {
+                if (!restored) clearedPendingNightBeforeRestore.add(it.chapter.id)
+                pendingNight.remove(it.chapter.id)
+            }
             entries.clear()
             pausedMangaKeys.clear() // 組都沒了，整本暫停鍵一起清（殘留會 hold 住下次自動排入的章）
         }
@@ -1433,7 +1774,10 @@ class TranslationManager(private val context: Context) {
      * [resumeForMasterOn] 續跑。**不碰夜讀那條**：它獨立於翻譯總開關，還有活就繼續跑、前景服務也跟著留住。
      */
     fun haltForMasterOff() {
-        synchronized(lock) { stopActiveTranslate = true }
+        synchronized(lock) {
+            masterHalted = true
+            stopActiveTranslate = true
+        }
         // 主動停前景服務（否則殘留「翻譯中」通知；翻譯 drain 自身已被 master gate 擋住不取新章）——但夜讀那條若還有活就別停。
         // 以「切換後」的開關值判斷（設定頁在 callback 之後才寫 pref，此刻讀 pref 可能還是舊值）。
         if (!hasRunnableWork(master = false, night = nightEnabled())) TranslationJob.stop(context)
@@ -1444,6 +1788,7 @@ class TranslationManager(private val context: Context) {
     /** Resume queued work and restore its worker even while an earlier stop is still joining native work. */
     fun resumeForMasterOn() {
         val hasRunnable = synchronized(lock) {
+            masterHalted = false
             entries.any {
                 (it.status == TranslationItem.Status.QUEUE || it.status == TranslationItem.Status.TRANSLATING) &&
                     !it.nightRender &&
@@ -1484,23 +1829,31 @@ class TranslationManager(private val context: Context) {
      */
     fun onNightEnabledChanged(enabled: Boolean) {
         if (enabled) {
-            val hasRunnable = synchronized(lock) {
-                entries.any {
-                    (it.status == TranslationItem.Status.QUEUE || it.status == TranslationItem.Status.TRANSLATING) &&
-                        it.nightRender &&
-                        it.poolKey !in pausedMangaKeys && !it.paused
-                }
-            }
-            if (hasRunnable && !_isNightPaused.value) {
-                ensureNightDrain()
-                TranslationJob.start(context)
-            }
+            resumeForNightOn()
         } else {
-            synchronized(lock) { stopActiveNight = true }
+            synchronized(lock) {
+                nightHalted = true
+                stopActiveNight = true
+            }
             // 設定 › 夜讀 的舊版頁掃描也停（大書庫要掃好幾分鐘，關了夜讀就別再佔儲存的 IO）；再開時重掃
             cancelOutdatedNightScan()
             // 以「切換後」的開關值判斷（同 haltForMasterOff）：翻譯那條還有活 → 前景服務留住。
             if (!hasRunnableWork(master = masterEnabled(), night = false)) TranslationJob.stop(context)
+        }
+    }
+
+    private fun resumeForNightOn() {
+        val hasRunnable = synchronized(lock) {
+            nightHalted = false
+            entries.any {
+                (it.status == TranslationItem.Status.QUEUE || it.status == TranslationItem.Status.TRANSLATING) &&
+                    it.nightRender &&
+                    it.poolKey !in pausedMangaKeys && !it.paused
+            }
+        }
+        if (hasRunnable && !_isNightPaused.value) {
+            ensureNightDrain()
+            TranslationJob.start(context)
         }
     }
 
@@ -1559,95 +1912,140 @@ class TranslationManager(private val context: Context) {
                 // 挑章、改 TRANSLATING、清這條的中止旗標＝同一把鎖下一氣完成，且鎖內重讀暫停：pause() 是「先寫 paused、
                 // 再取鎖設 stop」，若它搶在前面這裡必看到 paused 退出；若它在後面，其 setStop(true) 必落在這裡的清旗標之後
                 // （章會在下一頁邊界停）。分兩段鎖時 pause 可落在中間 → 旗標被清掉、整章跑完才停。cancel/clear 同理。
-                val entry = synchronized(lock) {
-                    if (isPoolPaused(night)) return@synchronized null
-                    pickNextQueuedLocked(night)?.also {
-                        it.status = TranslationItem.Status.TRANSLATING
-                        it.failureCode = null
-                        it.done = 0
-                        it.total = 0
-                        it.nightRerun = false
+                val activeRun = synchronized(lock) {
+                    if (isPoolPaused(night) || !isKindAllowedLocked(night)) return@synchronized null
+                    pickNextQueuedLocked(night)?.let { chosen ->
+                        chosen.status = TranslationItem.Status.TRANSLATING
+                        chosen.failureCode = null
+                        chosen.failureHttpCode = null
+                        chosen.done = 0
+                        chosen.total = 0
+                        chosen.nightRerun = false
+                        chosen.outputsForgotten = false
+                        chosen.yieldAfterActivePages = false
+                        chosen.yieldedWithRemainingPages = false
                         setStop(night, false)
+                        val doneSignal = CompletableDeferred<Unit>()
+                        val run = chosen to doneSignal
+                        setActiveRunLocked(night, run)
+                        run
                     }
                 } ?: break
-                publish()
-                TraceLog.log("queue", "chapter start m=${entry.manga.id} c=${entry.chapter.id} ${entry.chapter.name}")
-                val ok = try {
-                    // 翻譯／重繪項算進忙碌訊號（夜讀讓路）；夜讀項自己不算
-                    if (night) translateOne(entry) else TranslationBusy.track { translateOne(entry) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    logcat(LogPriority.ERROR, e) { "翻譯章失敗 ${entry.chapter.name}（原檔保留）" }
-                    TraceLog.log("queue", "chapter fail m=${entry.manga.id} c=${entry.chapter.id} ${e.message}")
-                    synchronized(lock) {
-                        entry.status = TranslationItem.Status.ERROR // 失敗 → 留佇列可重試
-                        entry.failureCode = entry.failureCode ?: TranslationFailureCode.UNKNOWN
-                        entry.nightRerun = false // 例外（缺模型等）再跑一輪也一樣，等使用者重試
-                    }
-                    nightStorage.chapterChanged(entry.manga, entry.chapter) // 做到一半的頁也可能動了夜讀檔
+                val (entry, activeDone) = activeRun
+                try {
                     publish()
-                    persist()
-                    if (!night) releasePendingNight() // 翻譯沒做成：在等它的夜讀標記不再等
-                    continue
-                }
-                // 這章的夜讀檔可能變了（夜讀做了頁；翻譯／重繪覆寫頁圖時作廢了舊夜讀版）：設定 › 夜讀「儲存空間」下次只重算這章
-                nightStorage.chapterChanged(entry.manga, entry.chapter)
-                // 停止判斷與離開佇列在同一把鎖裡：分兩段時，enqueueNight 的 TRANSLATING 分支（設 stop／再跑一輪／強制重做）
-                // 可能落在中間，這項卻照樣以成功被移除 → 補頁或強制重做的要求消失、stop 旗標殘留到下次挑章。
-                val stopped = synchronized(lock) {
-                    val rerun = entry.nightRerun
-                    entry.nightRerun = false
-                    when {
-                        // 被暫停/取消/清空/改法/總開關關打斷：還在佇列(暫停/改法/開關關)→回 QUEUE 等續傳；已被移除(取消/清空)→不動。
-                        isStop(night) -> {
-                            if (entries.contains(entry)) {
+                    TraceLog.log(
+                        "queue",
+                        "chapter start m=${entry.manga.id} c=${entry.chapter.id} ${entry.chapter.name}",
+                    )
+                    val ok = try {
+                        // 翻譯／重繪項算進忙碌訊號（夜讀讓路）；夜讀項自己不算
+                        if (night) translateOne(entry) else TranslationBusy.track { translateOne(entry) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (e !is Exception) stopAfterFatalFailure(entry, night, e)
+                        logcat(LogPriority.ERROR, e) { "翻譯章失敗 ${entry.chapter.name}（原檔保留）" }
+                        TraceLog.log("queue", "chapter fail m=${entry.manga.id} c=${entry.chapter.id} ${e.message}")
+                        synchronized(lock) {
+                            if (entries.any { it === entry }) {
+                                entry.status = TranslationItem.Status.ERROR // 失敗 → 留佇列可重試
+                                entry.failureCode = if (e is PageMaterialNameConflict) {
+                                    TranslationFailureCode.PAGE_NAME_CONFLICT
+                                } else {
+                                    entry.failureCode ?: TranslationFailureCode.UNKNOWN
+                                }
+                                entry.nightRerun = false // 例外（缺模型等）再跑一輪也一樣，等使用者重試
+                            }
+                        }
+                        nightStorage.chapterChanged(entry.manga, entry.chapter) // 做到一半的頁也可能動了夜讀檔
+                        publish()
+                        persist()
+                        if (!night) releasePendingNight() // 翻譯沒做成：在等它的夜讀標記不再等
+                        continue
+                    }
+                    // 這章的夜讀檔可能變了（夜讀做了頁；翻譯／重繪覆寫頁圖時作廢了舊夜讀版）：設定 › 夜讀「儲存空間」下次只重算這章
+                    nightStorage.chapterChanged(entry.manga, entry.chapter)
+                    // 停止判斷與離開佇列在同一把鎖裡：分兩段時，enqueueNight 的 TRANSLATING 分支（設 stop／再跑一輪／強制重做）
+                    // 可能落在中間，這項卻照樣以成功被移除 → 補頁或強制重做的要求消失、stop 旗標殘留到下次挑章。
+                    val refreshNight = night && synchronized(lock) { entry.done > 0 }
+                    val hasNightOutput = refreshNight && !isStop(night) && hasNightPages(entry.manga, entry.chapter)
+                    val stopped = synchronized(lock) {
+                        if ((ok || refreshNight) && !isStop(night) && !entry.outputsForgotten && entry in entries) {
+                            val id = entry.chapter.id
+                            when {
+                                night -> {
+                                    _nightDoneIds.update { if (hasNightOutput) it + id else it - id }
+                                    if (hasNightOutput) {
+                                        sessionChapterManga[id] = entry.manga.id
+                                    } else if (id !in _translatedIds.value) {
+                                        sessionChapterManga.remove(id)
+                                    }
+                                }
+                                // A successful rerender may cover just one page. The chapter list rescans its manifest.
+                                entry.reRenderMethod != null -> {
+                                    _translatedIds.update { it - id }
+                                    if (id !in _nightDoneIds.value) sessionChapterManga.remove(id)
+                                }
+                                else -> {
+                                    _translatedIds.update { it + id }
+                                    sessionChapterManga[id] = entry.manga.id
+                                }
+                            }
+                        }
+                        val rerun = entry.nightRerun
+                        entry.nightRerun = false
+                        val yieldedBeforeCompletion = shouldRequeueAfterYield(
+                            yieldAfterActivePages = entry.yieldAfterActivePages,
+                            ok = ok,
+                            yieldedWithRemainingPages = entry.yieldedWithRemainingPages,
+                            failureCode = entry.failureCode,
+                        )
+                        when {
+                            // 被暫停/取消/清空/改法/總開關關打斷：還在佇列(暫停/改法/開關關)→回 QUEUE 等續傳；已被移除(取消/清空)→不動。
+                            isStop(night) || yieldedBeforeCompletion -> {
+                                if (entries.contains(entry)) {
+                                    entry.status = TranslationItem.Status.QUEUE
+                                    entry.failureCode = null
+                                    entry.failureHttpCode = null
+                                }
+                                true
+                            }
+                            // 這一輪跑的時候有頁被作廢（見 [Entry.nightRerun]）→ 不離開佇列、回 QUEUE 再跑一輪補那些頁。成功的話
+                            // 下面照樣發「做完」（章節列／reader 先看到這輪做好的頁）；這輪沒做成也再跑一輪（例如單頁章那頁剛好在飛時
+                            // 被覆寫、這輪 0 頁），不標 ERROR。
+                            rerun && entries.contains(entry) -> {
                                 entry.status = TranslationItem.Status.QUEUE
                                 entry.failureCode = null
+                                entry.failureHttpCode = null
+                                false
                             }
-                            true
-                        }
-                        // 這一輪跑的時候有頁被作廢（見 [Entry.nightRerun]）→ 不離開佇列、回 QUEUE 再跑一輪補那些頁。成功的話
-                        // 下面照樣發「做完」（章節列／reader 先看到這輪做好的頁）；這輪沒做成也再跑一輪（例如單頁章那頁剛好在飛時
-                        // 被覆寫、這輪 0 頁），不標 ERROR。
-                        rerun && entries.contains(entry) -> {
-                            entry.status = TranslationItem.Status.QUEUE
-                            entry.failureCode = null
-                            false
-                        }
-                        ok -> {
-                            entries.remove(entry) // 真的做成 → 離開佇列
-                            // 使用者在閱讀器要的夜讀版做好了、也沒有翻譯在等著覆寫它 → 「下載完要產生夜讀版」標記功成身退
-                            if (night) settlePendingNightLocked(entry.chapter.id)
-                            false
-                        }
-                        else -> {
-                            // 沒下載 / 沒做成（部分失敗）→ 標 ERROR 留佇列可重試，不誤標「已翻」
-                            entry.status = TranslationItem.Status.ERROR
-                            entry.failureCode = entry.failureCode ?: TranslationFailureCode.UNKNOWN
-                            false
+                            ok -> {
+                                entries.remove(entry) // 真的做成 → 離開佇列
+                                // 使用者在閱讀器要的夜讀版做好了、也沒有翻譯在等著覆寫它 → 「下載完要產生夜讀版」標記功成身退
+                                if (night) settlePendingNightLocked(entry.chapter.id)
+                                false
+                            }
+                            else -> {
+                                // 沒下載 / 沒做成（部分失敗）→ 標 ERROR 留佇列可重試，不誤標「已翻」
+                                entry.status = TranslationItem.Status.ERROR
+                                entry.failureCode = entry.failureCode ?: TranslationFailureCode.UNKNOWN
+                                false
+                            }
                         }
                     }
-                }
-                if (stopped) {
-                    publish()
-                    persist()
-                    if (isPoolPaused(night)) break else continue
-                }
-                // 翻譯／重繪沒做成（ERROR）：在等它的夜讀標記不再等（[releasePendingNight] 自己會看這章還會不會再翻）
-                if (!ok && !night) releasePendingNight()
-                if (ok) {
-                    if (night) {
-                        // 夜讀版不是翻譯：不進 translatedIds、不動書庫「已翻」徽章；只進 nightDoneIds 給章節列夜讀指示器——
-                        // 但要真的有檔才算（全章彩頁被「略過彩色頁」跳掉＝成功離開佇列卻一張夜讀版都沒有，別亮 DONE）。
-                        if (hasNightPages(entry.manga, entry.chapter)) {
-                            _nightDoneIds.update { it + entry.chapter.id }
-                        }
+                    if (stopped) {
+                        publish()
+                        persist()
+                        if (isPoolPaused(night)) break else continue
+                    }
+                    // 翻譯／重繪沒做成（ERROR）：在等它的夜讀標記不再等（[releasePendingNight] 自己會看這章還會不會再翻）
+                    if (!ok && !night) releasePendingNight()
+                    if (refreshNight) {
                         _nightVersion.update { it + 1 }
                         _nightChapterDone.tryEmit(entry.chapter.id)
-                        TraceLog.log("queue", "night done m=${entry.manga.id} c=${entry.chapter.id}")
-                    } else {
-                        _translatedIds.update { it + entry.chapter.id }
+                        TraceLog.log("queue", "night pass m=${entry.manga.id} c=${entry.chapter.id} complete=$ok")
+                    } else if (ok && !night) {
                         translationCache.invalidate(entry.manga.id) // 已翻章數變 → 失效該本、刷新書庫徽章
                         // 頁圖剛被覆寫、舊夜讀版已被 invalidateNightPage 刪掉 → 這章的 session「已有夜讀版」作廢、
                         // 並叫章節列重掃磁碟（否則指示器留在 DONE、夜讀模式卻端出原圖）；接著自動排的夜讀項會再把它做回來。
@@ -1661,9 +2059,14 @@ class TranslationManager(private val context: Context) {
                             ensureNightDrain()
                         }
                     }
+                    publish()
+                    persist()
+                } finally {
+                    synchronized(lock) {
+                        if (activeRunLocked(night) === activeRun) setActiveRunLocked(night, null)
+                    }
+                    activeDone.complete(Unit)
                 }
-                publish()
-                persist()
             }
             // 迴圈退出（因「無 QUEUE 項」自然做完，或「總開關關」使 while 條件 false 退出；暫停則走另一分支不到這）：
             // 只有翻譯那條管 warm 引擎（夜讀不用它、模型每章自開自關）：「總開關開 + 即時翻開」才保 warm（reader 隨時要讀
@@ -1684,6 +2087,34 @@ class TranslationManager(private val context: Context) {
         }
     }
 
+    private fun stopAfterFatalFailure(entry: Entry, night: Boolean, failure: Throwable): Nothing {
+        synchronized(lock) {
+            setPoolPaused(night, true)
+            setStop(night, true)
+            if (entries.any { it === entry }) {
+                entry.status = TranslationItem.Status.ERROR
+                entry.failureCode = entry.failureCode ?: TranslationFailureCode.UNKNOWN
+                entry.nightRerun = false
+            }
+        }
+        preservingFatalCause(failure) {
+            logcat(LogPriority.ERROR, failure) { "Unrecoverable chapter translation failure; pool paused" }
+        }
+        preservingFatalCause(failure) { nightStorage.chapterChanged(entry.manga, entry.chapter) }
+        preservingFatalCause(failure) { publish() }
+        preservingFatalCause(failure) { persistBeforeFatalFailure() }
+        // Do not release pending night work after a failure that invalidated native resources.
+        throw failure
+    }
+
+    private inline fun preservingFatalCause(failure: Throwable, action: () -> Unit) {
+        try {
+            action()
+        } catch (secondary: Throwable) {
+            if (secondary !== failure) failure.addSuppressed(secondary)
+        }
+    }
+
     /**
      * 回傳「該章是否確實處理成」；沒下載/沒做成→false，drain 據此標 ERROR、不誤標已翻。
      *
@@ -1691,14 +2122,25 @@ class TranslationManager(private val context: Context) {
      *  - 夜讀：跑 [PageTranslator.renderNightChapter]（只鬆散夾），成功判準＝跑完後有夜讀版的頁數 >0。
      *    缺夜讀模型時它拋 IllegalStateException、CBZ/非目錄時這裡拋 → 皆由 [drainLoop] 的 catch 標 ERROR、訊息進日誌。
      *  - null＝翻譯：跑 [PageTranslator.translateChapter]，成功判準＝manifest 覆蓋全頁。
-     *  - 非 null＝重繪：跑 [PageTranslator.reRenderChapter]（復用素材換去字法），成功判準＝有重繪到頁（count>0）。
+     *  - 非 null＝重繪：跑 [PageTranslator.reRenderChapter]（復用素材換去字法），至少一頁有素材，且所有納入工作的頁都已重繪才算成功。
      * 三條共用同一組 [onProgress]/[shouldStop]（佇列進度 + 合作式中止對重繪/夜讀一樣生效）；[shouldStop] 讀的是
      * **這項所屬那條消費者**的旗標（夜讀項→[stopActiveNight]、其餘→[stopActiveTranslate]）。
      * 夜讀項的 [onProgress] 會從多條夜讀 worker 呼叫（多頁並行）：它只在 [lock] 內寫進度再 [publish]，本來就可重入。
      */
     private suspend fun translateOne(entry: Entry): Boolean {
+        if (entry.chapter.mangaId != entry.manga.id) {
+            synchronized(lock) {
+                entry.failureCode = TranslationFailureCode.GLOSSARY_CONTEXT_UNAVAILABLE
+                entry.failureHttpCode = null
+            }
+            return false
+        }
+        val glossaryKey = entry.manga.toGlossaryKey()
         val dir = chapterDir(entry.manga, entry.chapter) ?: run {
-            synchronized(lock) { entry.failureCode = TranslationFailureCode.NOT_DOWNLOADED }
+            synchronized(lock) {
+                entry.failureCode = TranslationFailureCode.NOT_DOWNLOADED
+                entry.failureHttpCode = null
+            }
             return false // 沒下載 → 不算做成
         }
         val onProgress: (Int, Int) -> Unit = { done, total ->
@@ -1721,44 +2163,87 @@ class TranslationManager(private val context: Context) {
                 entry.nightForce.coerceAtLeast(0L) to started
             }
             if (started) persist()
-            return pageTranslator.renderNightChapter(dir, nightGovernor, onProgress, shouldStop, forceBefore) > 0
+            val processed = pageTranslator.renderNightChapter(
+                dir,
+                nightGovernor,
+                onProgress,
+                shouldStop,
+                forceBefore,
+            ) { code ->
+                synchronized(lock) {
+                    entry.failureCode = code
+                    entry.failureHttpCode = null
+                }
+            }
+            return processed > 0 && synchronized(lock) { entry.failureCode == null }
         }
         val method = entry.reRenderMethod
+        val stopBeforeNextPage = { shouldStop() || entry.yieldAfterActivePages }
+        val abortBeforeCommit = { synchronized(lock) { entry.outputsForgotten } }
         return if (method != null) {
             // 重繪：素材在 chapterDir/.yakuyomi/ 下，只換去字法重做去字+排版（不跑 OCR/翻譯）。
-            // 一次性（不像翻譯有「剩頁可續傳」概念）：重繪到任一頁(count>0)＝既值得換檔、也算成功。
-            if (dir.isDirectory) {
-                pageTranslator.reRenderChapter(dir, method, onProgress, shouldStop) > 0 // 鬆散：原地重繪
-            } else {
-                processArchiveInPlace(dir, onProgress, shouldStop) { tmpU ->
-                    val n = pageTranslator.reRenderChapter(tmpU, method, onProgress, shouldStop)
-                    ProcessResult(swap = n > 0, success = n > 0) // CBZ：有重繪到才換檔、才算成功
+            // Commit successful pages even when another eligible page failed and the chapter needs a retry.
+            suspend fun reRender(chapterDir: UniFile): ProcessResult {
+                var failure: TranslationFailureCode? = null
+                val rendered = pageTranslator.reRenderChapter(chapterDir, method, onProgress, shouldStop) {
+                    failure = it
                 }
+                synchronized(lock) {
+                    entry.failureCode = failure
+                    entry.failureHttpCode = null
+                }
+                return ProcessResult(
+                    swap = !abortBeforeCommit() && rendered > 0,
+                    success = rendered > 0 && failure == null && !shouldStop(),
+                )
+            }
+            if (dir.isDirectory) {
+                reRender(dir).success
+            } else {
+                processArchiveInPlaceWithAbort(dir, onProgress, shouldStop, abortBeforeCommit, ::reRender)
             }
         } else if (dir.isDirectory) {
             // entry.method＝排入當下擷取（可在排隊時經 setItemMethod 改）；傳給引擎用、不再讀全域 pref。
-            val result = pageTranslator.translateChapterDetailed(dir, entry.method, onProgress, shouldStop) { name ->
+            val result = pageTranslator.translateQueuedChapter(
+                dir,
+                glossaryKey,
+                entry.method,
+                onProgress,
+                shouldStop,
+                stopBeforeNextPage = stopBeforeNextPage,
+            ) { name ->
                 _donePageEvents.tryEmit(entry.chapter.id to name) // 每翻好一頁就推給即時翻 loader 即時重畫該頁
             }
-            synchronized(lock) { entry.failureCode = result.failureCode }
-            pageTranslator.isChapterTranslated(dir)
+            synchronized(lock) {
+                entry.failureCode = result.failureCode
+                entry.failureHttpCode = result.failureHttpCode
+                entry.yieldedWithRemainingPages = result.stoppedBeforeAllPages
+            }
+            !shouldStop() && pageTranslator.isChapterTranslated(dir)
         } else {
             // CBZ 翻譯：保留舊 translateArchiveInPlace 的雙條件——
             //   換檔＝翻有進度 or manifest 已覆蓋（持久化部分成果、避免續傳重做）；
             //   成功＝manifest 全覆蓋（部分成功仍回 false → drain 標 ERROR 留佇列、下次補剩頁）。
-            processArchiveInPlace(dir, onProgress, shouldStop) { tmpU ->
+            processArchiveInPlaceWithAbort(dir, onProgress, shouldStop, abortBeforeCommit) { tmpU ->
                 // Night-only materials are not needed; original and re-render materials are retained in the ZIP.
-                val result = pageTranslator.translateChapterDetailed(
+                val result = pageTranslator.translateQueuedChapter(
                     tmpU,
+                    glossaryKey,
                     entry.method,
                     onProgress,
                     shouldStop,
                     nightMaterials = false,
+                    stopBeforeNextPage = stopBeforeNextPage,
                 )
-                synchronized(lock) { entry.failureCode = result.failureCode }
+                synchronized(lock) {
+                    entry.failureCode = result.failureCode
+                    entry.failureHttpCode = result.failureHttpCode
+                    entry.yieldedWithRemainingPages = result.stoppedBeforeAllPages
+                }
                 val done = pageTranslator.isChapterTranslated(tmpU)
                 ProcessResult(
-                    swap = result.translatedPages > 0 || done || pageTranslator.hasPartialProgress(tmpU),
+                    swap = !abortBeforeCommit() &&
+                        (result.hasNewCompletion || done || pageTranslator.hasPartialProgress(tmpU)),
                     success = done,
                 )
             }
@@ -1822,9 +2307,10 @@ class TranslationManager(private val context: Context) {
     /** [nightSummaryOf] 不再問 isDirectory 的版本：[dir] 已確定是鬆散圖夾。IO。 */
     private fun looseNightSummaryOf(dir: UniFile): NightPages.ChapterSummary {
         val matDir = dir.findFile(NightPages.DIR) ?: return NO_NIGHT
-        // 只比檔名、不問 isFile：SAF 上 isFile 是每檔一次 DocumentsContract 查詢，每章都掃會拖慢章節列
-        val names = matDir.listFiles()?.mapNotNull { it.name } ?: return NO_NIGHT
-        return NightPages.summarize(names)
+        val names = LocalChapterStorage.listContainedFileNames(matDir, allowDotFile = true, nameFilter = {
+            NightPages.isFinalNightFile(it) || NightPolicy.parse(it) != null
+        }) ?: return NO_NIGHT
+        return NightPages.summarizeChapter(dir, names)
     }
 
     /** 設定 › 夜讀「重新產生舊版夜讀頁」的掃描結果：一本書裡有舊版夜讀頁的已下載鬆散章。 */
@@ -1850,15 +2336,95 @@ class TranslationManager(private val context: Context) {
         data object Failed : OutdatedNightScan
     }
 
-    private val _outdatedNightScan = MutableStateFlow<OutdatedNightScan>(OutdatedNightScan.Idle)
+    internal class OutdatedNightScanCoordinator(
+        private val scope: CoroutineScope,
+        private val currentVersion: () -> Int,
+        private val scan: suspend (onProgress: (done: Int, total: Int) -> Unit) -> List<OutdatedNight>,
+    ) {
+        private val lock = Any()
+        private val _state = MutableStateFlow<OutdatedNightScan>(OutdatedNightScan.Idle)
+        val state: StateFlow<OutdatedNightScan> = _state.asStateFlow()
+        private var scanJob: Job? = null
+        private var scanVersion = -1
 
-    /** 設定 › 夜讀「重新產生舊版夜讀頁」的掃描狀態（[refreshOutdatedNight] 更新、[nightRenderOutdated] 排入後改成 Queued）。 */
-    val outdatedNightScan: StateFlow<OutdatedNightScan> = _outdatedNightScan.asStateFlow()
+        fun refresh(force: Boolean = false) {
+            val toStart = synchronized(lock) {
+                if (scanJob?.isActive == true) return
+                val version = currentVersion()
+                val current = _state.value
+                val reusable = current is OutdatedNightScan.Done || current is OutdatedNightScan.Queued
+                if (!force && reusable && scanVersion == version) return
+                scanVersion = version
+                _state.value = OutdatedNightScan.Scanning(0, 0)
+                lateinit var launched: Job
+                launched = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        val result = try {
+                            val targets = scan { done, total ->
+                                synchronized(lock) {
+                                    if (scanJob === launched) {
+                                        _state.value = OutdatedNightScan.Scanning(done, total)
+                                    }
+                                }
+                            }
+                            OutdatedNightScan.Done(targets)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Error) {
+                            throw e
+                        } catch (e: Throwable) {
+                            logcat(LogPriority.WARN, e) { "掃描舊版夜讀頁失敗" }
+                            OutdatedNightScan.Failed
+                        }
+                        synchronized(lock) {
+                            if (scanJob === launched) {
+                                _state.value = result
+                            }
+                        }
+                    } finally {
+                        synchronized(lock) {
+                            if (scanJob === launched) {
+                                scanJob = null
+                            }
+                        }
+                    }
+                }
+                scanJob = launched
+                launched
+            }
+            toStart.start()
+        }
 
-    private var outdatedScanJob: Job? = null
+        fun cancel() {
+            synchronized(lock) {
+                scanJob?.cancel()
+                scanJob = null
+                scanVersion = -1
+                _state.value = OutdatedNightScan.Idle
+            }
+        }
 
-    /** 上次掃描開始時的 [nightVersion]（-1＝沒有可沿用的結果）：沒變就沿用上次的結果，不再掃全庫。 */
-    private var outdatedScanVersion = -1
+        fun markQueued(count: Int) {
+            synchronized(lock) {
+                if (scanJob?.isActive != true) {
+                    _state.value = OutdatedNightScan.Queued(count)
+                }
+            }
+        }
+
+        suspend fun awaitCurrentScan() {
+            synchronized(lock) { scanJob }?.join()
+        }
+    }
+
+    private val outdatedNightCoordinator = OutdatedNightScanCoordinator(
+        scope = scope,
+        currentVersion = { _nightVersion.value },
+        scan = { onProgress -> scanOutdatedNight(onProgress) },
+    )
+
+    /** 設定 › 夜讀「重新產生舊版夜讀頁」那一列的狀態（[refreshOutdatedNight] 更新、[nightRenderOutdated] 排入後改成 Queued）。 */
+    val outdatedNightScan: StateFlow<OutdatedNightScan> = outdatedNightCoordinator.state
 
     /**
      * 背景掃一次舊版夜讀頁（[scanOutdatedNight]），結果放進 [outdatedNightScan]。設定 › 夜讀 頁**真的打開時**呼叫
@@ -1871,39 +2437,10 @@ class TranslationManager(private val context: Context) {
      * 跑在 manager 自己的 scope：離開設定頁不中斷（下次進來直接看結果）；夜讀總開關關掉時取消（[cancelOutdatedNightScan]）。
      * 已在掃就不重開。
      */
-    @Synchronized
-    fun refreshOutdatedNight(force: Boolean = false) {
-        if (outdatedScanJob?.isActive == true) return
-        val version = _nightVersion.value
-        val current = _outdatedNightScan.value
-        val reusable = current is OutdatedNightScan.Done || current is OutdatedNightScan.Queued
-        if (!force && reusable && outdatedScanVersion == version) return
-        outdatedScanVersion = version
-        _outdatedNightScan.value = OutdatedNightScan.Scanning(0, 0)
-        outdatedScanJob = scope.launch {
-            val result = try {
-                val targets = scanOutdatedNight { done, total ->
-                    _outdatedNightScan.value = OutdatedNightScan.Scanning(done, total)
-                }
-                OutdatedNightScan.Done(targets)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                logcat(LogPriority.WARN, e) { "掃描舊版夜讀頁失敗" }
-                OutdatedNightScan.Failed
-            }
-            _outdatedNightScan.value = result
-        }
-    }
+    fun refreshOutdatedNight(force: Boolean = false) = outdatedNightCoordinator.refresh(force)
 
     /** 取消進行中的舊版夜讀頁掃描、丟掉結果（夜讀總開關關掉時：之後再開會重掃）。 */
-    @Synchronized
-    private fun cancelOutdatedNightScan() {
-        outdatedScanJob?.cancel()
-        outdatedScanJob = null
-        outdatedScanVersion = -1
-        _outdatedNightScan.value = OutdatedNightScan.Idle
-    }
+    private fun cancelOutdatedNightScan() = outdatedNightCoordinator.cancel()
 
     /**
      * 設定 › 夜讀「儲存空間」（佔用空間、清除全部／已讀的話），見 [eu.kanade.tachiyomi.data.nightread.NightStorageService]。
@@ -1922,7 +2459,7 @@ class TranslationManager(private val context: Context) {
         },
         queuedMangas = { synchronized(lock) { entries.map { it.manga } } },
         chapterDirOf = { manga, chapter -> chapterDir(manga, chapter)?.takeIf { it.isDirectory } },
-        awaitOtherScan = { outdatedScanJob?.join() },
+        awaitOtherScan = { outdatedNightCoordinator.awaitCurrentScan() },
         onCleared = ::onNightStorageCleared,
     )
 
@@ -1934,7 +2471,7 @@ class TranslationManager(private val context: Context) {
     private fun onNightStorageCleared(clearedIds: Set<Long>, all: Boolean, keepIds: Set<Long>) {
         _nightDoneIds.update { ids -> if (all) ids.filterTo(HashSet()) { it in keepIds } else ids - clearedIds }
         _nightVersion.update { it + 1 }
-        if (_outdatedNightScan.value != OutdatedNightScan.Idle) {
+        if (outdatedNightScan.value != OutdatedNightScan.Idle) {
             cancelOutdatedNightScan()
             if (nightEnabled()) refreshOutdatedNight(force = true)
         }
@@ -2043,11 +2580,11 @@ class TranslationManager(private val context: Context) {
         if (count == 0) return 0
         publishPaused()
         publish()
-        _isNightPaused.value = false
+        setPoolPaused(night = true, paused = false)
         ensureDrain()
         TranslationJob.start(context)
         persist()
-        _outdatedNightScan.value = OutdatedNightScan.Queued(count)
+        outdatedNightCoordinator.markQueued(count)
         return count
     }
 
@@ -2059,7 +2596,7 @@ class TranslationManager(private val context: Context) {
         //    副檔名不變、libarchive 仍可讀）；換言之 rar/7z 透明地就地翻、檔名不變。
         //  - Epub＝結構化（OPF/xhtml）→ 攤平重壓會破壞它 → v1 不支援、回 null。
         if (source is LocalSource) {
-            return runCatching { source.getFormat(chapter.toSChapter()) }.getOrNull()?.let { fmt ->
+            return runCatching { source.getFormat(chapter.toSChapter(), manga.url) }.getOrNull()?.let { fmt ->
                 when (fmt) {
                     is Format.Directory -> fmt.file
                     is Format.Archive -> fmt.file
@@ -2081,6 +2618,14 @@ class TranslationManager(private val context: Context) {
         onProgress: (Int, Int) -> Unit,
         shouldStop: () -> Boolean,
         process: suspend (UniFile) -> ProcessResult,
+    ): Boolean = processArchiveInPlaceWithAbort(cbz, onProgress, shouldStop, { false }, process)
+
+    private suspend fun processArchiveInPlaceWithAbort(
+        cbz: UniFile,
+        onProgress: (Int, Int) -> Unit,
+        shouldStop: () -> Boolean,
+        abortBeforeCommit: () -> Boolean,
+        process: suspend (UniFile) -> ProcessResult,
     ): Boolean {
         // fromFile creates a root UniFile with no parent link. Resolve only local file URIs;
         // a content URI needs its provider-granted parent and must never be guessed from its path.
@@ -2094,45 +2639,70 @@ class TranslationManager(private val context: Context) {
             },
         ) { "Archive parent is unavailable" }
         val cbzName = checkNotNull(cbz.name) { "Archive name is unavailable" }
+        LocalChapterStorage.requireContainedFile(
+            parent,
+            cbz,
+            expectedName = cbzName,
+            allowDotFile = true,
+            message = "Archive path is outside its parent directory",
+        )
         val work = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "yakutr_").toFile()
+        var uncommittedBackup: Pair<UniFile, String>? = null
         try {
             val original = File(work, "original.archive")
-            context.contentResolver.openInputStream(cbz.uri).use { input ->
+            val originalInput = if (cbz.uri.scheme == "file") {
+                LocalChapterStorage.openInputStreamNoFollow(cbz)
+            } else {
+                context.contentResolver.openInputStream(cbz.uri)
+            }
+            originalInput.use { input ->
                 checkNotNull(input) { "Cannot read original archive" }
                 original.outputStream().use { SafeArchiveRewrite.copy(input, it, shouldStop) }
             }
             val pages = File(work, "pages").apply { check(mkdir()) { "Cannot create archive staging directory" } }
             val snapshot = checkNotNull(UniFile.fromFile(original))
-            snapshot.archiveReader(context).use { reader ->
+            val originalFiles = snapshot.archiveReader(context).use { reader ->
                 val entries = reader.useEntries { seq ->
                     seq.take(SafeArchiveRewrite.MAX_ENTRIES + 1).map { it.name to it.isFile }.toList()
                 }
-                SafeArchiveRewrite.extract(
-                    entries,
-                    pages,
-                    { name -> checkNotNull(reader.getInputStream(name)) { "Archive entry is unreadable" } },
-                    shouldStop,
+                SafeArchiveRewrite.extractSinglePass(
+                    entries = entries,
+                    directory = pages,
+                    forEachEntry = { visit ->
+                        reader.forEachEntry(SafeArchiveRewrite.MAX_ENTRIES) { entry, openCurrent ->
+                            visit(entry.name, entry.isFile, openCurrent)
+                        }
+                    },
+                    shouldStop = shouldStop,
                 )
             }
             val result = process(checkNotNull(UniFile.fromFile(pages)))
-            if (!result.swap) return false
-            val checkpointContext = kotlinx.coroutines.currentCoroutineContext()
+            if (!result.swap || abortBeforeCommit()) return false
+            val checkpointContext = currentCoroutineContext()
             checkpointContext.ensureActive()
             // A cooperative pause stops inference, but must still save completed pages and pending
-            // materials before this staging directory is removed. A hard coroutine cancellation
-            // still aborts packing/replacement; SafeArchiveRewrite finishes rollback if necessary.
+            // materials before this staging directory is removed. Deletion (outputsForgotten) and
+            // hard coroutine cancellation abort packing/replacement before touching the archive.
             val checkpointShouldStop: () -> Boolean = {
                 checkpointContext.ensureActive()
-                false
+                abortBeforeCommit()
             }
             try {
                 val replacement = File(work, "replacement.zip")
-                SafeArchiveRewrite.packAndVerify(pages, replacement, checkpointShouldStop)
+                if (!SafeArchiveRewrite.packAndVerify(pages, replacement, originalFiles, checkpointShouldStop)) {
+                    SafeArchiveRewrite.verifyOriginal(
+                        original,
+                        archiveStorage(cbz, parent, cbzName),
+                        checkpointShouldStop,
+                    )
+                    return result.success
+                }
                 checkpointContext.ensureActive()
+                if (abortBeforeCommit()) throw SafeArchiveRewrite.Stopped()
 
                 // Never delete a preexisting .yakutmp or the chapter. Keep an independently verified
                 // original next to it even when the SAF provider cannot roll back a failed write.
-                val backupName = "$cbzName.yomitori-original-${java.util.UUID.randomUUID()}.bak"
+                val backupName = buildArchiveBackupName(cbzName)
                 check(parent.findFile(backupName) == null) { "Archive backup path already exists" }
                 // UniFile infers a MIME type from .bak and strips that suffix before creating a
                 // tree document. Providers can then choose a different extension (for example ~).
@@ -2146,19 +2716,21 @@ class TranslationManager(private val context: Context) {
                             backupName,
                         )?.let { UniFile.fromUri(context, it) }
                     } else {
-                        parent.createFile(backupName)
+                        createRawArchiveBackupFile(parent, backupName)
                     },
                 ) { "Cannot create original archive backup" }
                 check(backup.uri != cbz.uri && backup.name == backupName && backup.isFile) {
                     "Archive provider did not create a distinct backup file"
                 }
+                uncommittedBackup = backup to backupName
                 SafeArchiveRewrite.commit(
                     original,
                     replacement,
-                    archiveStorage(cbz),
-                    archiveStorage(backup),
+                    archiveStorage(cbz, parent, cbzName),
+                    archiveStorage(backup, parent, backupName),
                     checkpointShouldStop,
                 )
+                uncommittedBackup = null
                 checkpointContext.ensureActive()
             } catch (failure: Exception) {
                 // Commit can wrap cancellation after completing rollback. Preserve that failure
@@ -2175,23 +2747,24 @@ class TranslationManager(private val context: Context) {
                 throw failure
             }
             return result.success
+        } catch (_: SafeArchiveRewrite.Stopped) {
+            // Stopped only escapes before target write starts; remove any pre-commit backup stub on deletion.
+            uncommittedBackup?.let { (backup, backupName) ->
+                runCatching { LocalChapterStorage.deleteContainedFile(parent, backup, backupName, allowDotFile = true) }
+            }
+            // Staging observed the queue's stop flag before any chapter bytes were replaced.
+            currentCoroutineContext().ensureActive()
+            return false
         } finally {
             work.deleteRecursively()
         }
     }
 
-    private fun archiveStorage(file: UniFile): SafeArchiveRewrite.Storage = object : SafeArchiveRewrite.Storage {
-        override fun read(): java.io.InputStream =
-            context.contentResolver.openInputStream(file.uri) ?: throw java.io.IOException("Cannot read archive file")
-
-        override fun write(): java.io.OutputStream =
-            if (file.uri.scheme == "file") {
-                java.io.FileOutputStream(checkNotNull(file.uri.path), false)
-            } else {
-                context.contentResolver.openOutputStream(file.uri, "wt")
-                    ?: throw java.io.IOException("Cannot write archive file")
-            }
-    }
+    private fun archiveStorage(
+        file: UniFile,
+        parent: UniFile,
+        expectedName: String = checkNotNull(file.name),
+    ): SafeArchiveRewrite.Storage = createArchiveStorage(context, file, parent, expectedName)
 
     /** Archive completion requires verified metadata covering every page, including checkpoint recovery. */
     private fun archiveHasMarker(cbz: UniFile): Boolean = pageTranslator.isArchiveTranslated(cbz)
@@ -2203,12 +2776,189 @@ class TranslationManager(private val context: Context) {
             // Every emitted TRUE can matter: conflation may hide the intervening FALSE.
             // Restoration resumes on its own after applying persisted pool/item pauses.
             translationPreferences.translationMasterEnabled.changes().collect { enabled ->
-                if (enabled && masterEnabled() && restored) resumeForMasterOn()
+                if (!enabled) {
+                    synchronized(lock) {
+                        if (!masterEnabled()) masterHalted = false
+                    }
+                } else if (masterEnabled() && restored && synchronized(lock) { !masterHalted }) {
+                    resumeForMasterOn()
+                }
+            }
+        }
+        scope.launch {
+            translationPreferences.nightReadEnabled.changes().collect { enabled ->
+                if (!enabled) {
+                    synchronized(lock) {
+                        if (!nightEnabled()) nightHalted = false
+                    }
+                } else if (nightEnabled() && restored && synchronized(lock) { !nightHalted }) {
+                    resumeForNightOn()
+                }
+            }
+        }
+        storageManager?.let { sm ->
+            scope.launch {
+                sm.changes.collect {
+                    cancelOutdatedNightScan()
+                    synchronized(lock) {
+                        resetSessionOutputsOnStorageChange(
+                            entries = entries,
+                            nightDoneIds = _nightDoneIds,
+                            translatedIds = _translatedIds,
+                            sessionChapterManga = sessionChapterManga,
+                        )
+                    }
+                    _nightVersion.update { it + 1 }
+                }
             }
         }
     }
 
     companion object {
+        internal const val ARCHIVE_BACKUP_MARKER = ".yomitori-original-"
+        internal const val ARCHIVE_BACKUP_EXT = ".bak"
+        internal const val MAX_ARCHIVE_BACKUP_STEM_BYTES = 190
+
+        internal fun archiveBackupPrefix(archiveFileName: String): String =
+            "${DiskUtil.truncateToLength(archiveFileName, MAX_ARCHIVE_BACKUP_STEM_BYTES)}$ARCHIVE_BACKUP_MARKER"
+
+        internal fun buildArchiveBackupName(
+            archiveFileName: String,
+            id: String = java.util.UUID.randomUUID().toString(),
+        ): String = "${archiveBackupPrefix(archiveFileName)}$id$ARCHIVE_BACKUP_EXT"
+
+        internal fun createRawArchiveBackupPath(
+            parentPath: java.nio.file.Path,
+            backupName: String,
+        ): java.nio.file.Path {
+            check(LocalSourcePath.isValidSegment(backupName, allowDotFile = true)) { "Unsafe archive backup path" }
+            check(!java.nio.file.Files.isSymbolicLink(parentPath)) { "Unsafe archive backup parent" }
+            val realParent = parentPath.toRealPath()
+            check(java.nio.file.Files.isDirectory(realParent, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                "Unsafe archive backup parent"
+            }
+            val targetPath = realParent.resolve(backupName).normalize()
+            check(
+                targetPath != realParent &&
+                    targetPath.parent == realParent &&
+                    targetPath.fileName?.toString() == backupName,
+            ) {
+                "Unsafe archive backup path"
+            }
+            java.nio.file.Files.newOutputStream(
+                targetPath,
+                java.nio.file.StandardOpenOption.CREATE_NEW,
+                java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS,
+            ).close()
+            return targetPath
+        }
+
+        internal fun createRawArchiveBackupFile(parent: UniFile, backupName: String): UniFile {
+            LocalChapterStorage.requireDirectory(parent, "Unsafe archive backup parent")
+            check(LocalSourcePath.isSafeWriteTarget(parent, backupName, allowDotFile = true)) {
+                "Unsafe archive backup path"
+            }
+            val parentPath = File(
+                checkNotNull(parent.filePath ?: parent.uri.path) { "Missing archive parent path" },
+            ).toPath()
+            val targetPath = createRawArchiveBackupPath(parentPath, backupName)
+            return checkNotNull(UniFile.fromFile(targetPath.toFile())) { "Cannot wrap archive backup file" }
+        }
+
+        internal fun createArchiveStorage(
+            context: Context,
+            file: UniFile,
+            parent: UniFile,
+            expectedName: String = checkNotNull(file.name),
+        ): SafeArchiveRewrite.Storage = object : SafeArchiveRewrite.Storage {
+            override fun read(): java.io.InputStream {
+                LocalChapterStorage.requireContainedFile(
+                    parent,
+                    file,
+                    expectedName = expectedName,
+                    allowDotFile = true,
+                    message = "Archive path is outside its parent directory",
+                )
+                return if (file.uri.scheme == "file") {
+                    LocalChapterStorage.openInputStreamNoFollow(file)
+                        ?: throw java.io.IOException("Cannot read archive file")
+                } else {
+                    context.contentResolver.openInputStream(file.uri)
+                        ?: throw java.io.IOException("Cannot read archive file")
+                }
+            }
+
+            override fun write(): java.io.OutputStream {
+                return LocalChapterStorage.openTruncatingOutputStream(
+                    context,
+                    parent,
+                    file,
+                    expectedName = expectedName,
+                    allowDotFile = true,
+                ) ?: throw java.io.IOException("Cannot write archive file")
+            }
+        }
+
+        /** Caller holds the queue lock. Storage root switch invalidates all session-cached chapter outputs. */
+        internal fun resetSessionOutputsOnStorageChange(
+            entries: List<Entry>,
+            nightDoneIds: MutableStateFlow<Set<Long>>,
+            translatedIds: MutableStateFlow<Set<Long>>,
+            sessionChapterManga: MutableMap<Long, Long>,
+        ) {
+            entries.forEach {
+                if (it.status == TranslationItem.Status.TRANSLATING) {
+                    it.outputsForgotten = true
+                }
+            }
+            nightDoneIds.value = emptySet()
+            translatedIds.value = emptySet()
+            sessionChapterManga.clear()
+        }
+
+        /** Caller holds the queue lock. A new menu selection retries a failed re-render in its original slot. */
+        internal fun enqueueReRendersAtEnd(
+            entries: MutableList<Entry>,
+            manga: Manga,
+            chapters: List<Chapter>,
+            method: String,
+        ) {
+            val requested = chapters.associateBy { it.id }
+            val scheduled = entries.filter { it.reRenderMethod != null && it.status != TranslationItem.Status.ERROR }
+                .mapTo(HashSet()) { it.chapter.id }
+            val iterator = entries.listIterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.reRenderMethod == null || entry.status != TranslationItem.Status.ERROR) continue
+                val chapter = requested[entry.chapter.id] ?: continue
+                if (scheduled.add(chapter.id)) {
+                    iterator.set(Entry(manga, chapter, reRenderMethod = method))
+                } else {
+                    iterator.remove() // An older queue can contain duplicate rows for one chapter.
+                }
+            }
+            for (chapter in requested.values) {
+                if (scheduled.add(chapter.id)) entries.add(Entry(manga, chapter, reRenderMethod = method))
+            }
+        }
+
+        private val REQUEUEABLE_YIELD_FAILURES = setOf(
+            null,
+            TranslationFailureCode.OCR_PENDING,
+            TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT,
+        )
+
+        internal fun shouldRequeueAfterYield(
+            yieldAfterActivePages: Boolean,
+            ok: Boolean,
+            yieldedWithRemainingPages: Boolean,
+            failureCode: TranslationFailureCode?,
+        ): Boolean = yieldAfterActivePages &&
+            !ok &&
+            yieldedWithRemainingPages &&
+            failureCode in REQUEUEABLE_YIELD_FAILURES
+
         /** Caller holds the queue lock. Explicit enqueue retries failures without replacing active entries. */
         internal fun enqueueTranslationsAtEnd(
             entries: MutableList<Entry>,
@@ -2219,12 +2969,13 @@ class TranslationManager(private val context: Context) {
             val ids = chapters.mapTo(HashSet()) { it.id }
             val present = HashSet<Long>()
             entries.forEach { entry ->
-                if (!entry.nightRender && entry.chapter.id in ids) {
+                if (entry.kind == TranslationItem.Kind.TRANSLATE && entry.chapter.id in ids) {
                     present.add(entry.chapter.id)
                     entry.paused = false // Keep the existing explicit-enqueue resume behavior.
                     if (entry.status == TranslationItem.Status.ERROR) {
                         entry.status = TranslationItem.Status.QUEUE
                         entry.failureCode = null
+                        entry.failureHttpCode = null
                         entry.method = method
                         entry.done = 0
                         entry.total = 0

@@ -271,10 +271,11 @@ object SettingsNightReadScreen : SearchableSettings {
         val modelDownloadManager = remember { Injekt.get<ModelDownloadManager>() }
         val downloadState by modelDownloadManager.state.collectAsState()
         val filesRevision by modelDownloadManager.filesRevision.collectAsState()
-        // 這組下載完 / 刪除後 → 重掃狀態（Done 是 data class、每次新物件；delete 後狀態回 Idle）。
+        val modelRefreshState = downloadState.takeUnless { it is ModelDownloadManager.State.Running }
+        // 這組下載完 / 刪除後 → 重掃狀態（非下載中狀態變化或檔案版本遞增時重算，避免每次百分比進度重掃磁碟/SAF）。
         val presence by produceState<List<TranslationEngineConfig.RolePresence>?>(
             initialValue = null,
-            downloadState,
+            modelRefreshState,
             filesRevision,
         ) {
             value = withContext(Dispatchers.IO) { TranslationEngineConfig.nightModelPresence(context) }
@@ -339,7 +340,12 @@ object SettingsNightReadScreen : SearchableSettings {
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.pref_nightread_delete_models),
                     subtitle = stringResource(MR.strings.pref_nightread_delete_models_summary),
-                    onClick = { modelDownloadManager.delete(ModelGroup.NIGHT) },
+                    enabled = downloadState !is ModelDownloadManager.State.Running,
+                    onClick = {
+                        scope.launch(Dispatchers.IO) {
+                            modelDownloadManager.delete(ModelGroup.NIGHT)
+                        }
+                    },
                 ),
             ).toImmutableList(),
         )

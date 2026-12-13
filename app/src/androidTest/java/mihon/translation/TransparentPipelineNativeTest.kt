@@ -76,15 +76,15 @@ class TransparentPipelineNativeTest {
             val translator = ScriptedTranslator()
             val paintConfig = fixedRender()
             val inpaintConfig = InpainterConfig(method = "aot", tileSize = 768, maskDilate = 8f, bboxPad = 8)
-            val detector = Detector(scope.models.file("dbnet_detect.ncnn.param").path)
+            val detector = Detector(scope.models.file("manga_det_v03.ncnn.param").path)
             try {
                 val ocr = Ocr(
-                    scope.models.file("ocr_48px_ctc.ncnn.param").path,
+                    scope.models.file("manga_rec_v03.ncnn.param").path,
                     scope.models.dictionary,
                     OcrConfig(concurrency = 1),
                 )
                 try {
-                    val inpainter = Inpainter(scope.models.file("mit_aot_fixed512.ncnn.param").path, inpaintConfig)
+                    val inpainter = Inpainter(scope.models.file("aot_1024.ncnn.param").path, inpaintConfig)
                     try {
                         val pipeline = Pipeline(
                             detector,
@@ -158,12 +158,15 @@ class TransparentPipelineNativeTest {
                             assertEquals(translator.batches[0], translator.batches[1])
                             assertTrue(translator.batches.flatten().all { it.isNotBlank() })
                             assertRegionsEquivalent(firstAnalysis, secondAnalysis)
-                            assertArrayEquals(
-                                "Pipeline must retain its raw detector mask",
-                                pixels(originalMask),
-                                pixels(firstAnalysis.mask),
+                            assertTrue(
+                                "Pipeline must return a non-empty segmentation mask",
+                                pixels(firstAnalysis.mask).any(::maskOn),
                             )
-                            assertArrayEquals(pixels(alphaMask), pixels(secondAnalysis.mask))
+                            assertArrayEquals(
+                                "Opaque and alpha Pipeline masks must be pixel-identical",
+                                pixels(firstAnalysis.mask),
+                                pixels(secondAnalysis.mask),
+                            )
                             scope.guard(firstAnalysis.mask)
                             scope.guard(secondAnalysis.mask)
 
@@ -423,7 +426,7 @@ class TransparentPipelineNativeTest {
             val whiteRegion = manualRegion()
             val alphaRegion = manualRegion()
             val inpainter = Inpainter(
-                scope.models.file("mit_aot_fixed512.ncnn.param").path,
+                scope.models.file("aot_1024.ncnn.param").path,
                 InpainterConfig(method = "boxfill", maskDilate = 4f, bboxPad = 4),
             )
             try {
@@ -529,7 +532,7 @@ class TransparentPipelineNativeTest {
                 }
             }
             val inpainter = Inpainter(
-                scope.models.file("mit_aot_fixed512.ncnn.param").path,
+                scope.models.file("aot_1024.ncnn.param").path,
                 InpainterConfig(method = "aot", tileSize = 768, maskDilate = 8f, bboxPad = 8),
             )
             try {
@@ -874,7 +877,7 @@ class TransparentPipelineNativeTest {
             expected.name to file
         }
         private val before = files.mapValues { (_, file) -> file.length() to digest(file) }
-        val dictionary: List<String> = context.assets.open("models/alphabet-all-v5.txt").bufferedReader().use {
+        val dictionary: List<String> = context.assets.open("models/ppocrv6-manga-v03-dict.txt").bufferedReader().use {
             it.readLines()
         }
         var unchanged = false
@@ -919,39 +922,49 @@ class TransparentPipelineNativeTest {
     companion object {
         private val REQUIRED = listOf(
             ExpectedModel(
-                "dbnet_detect.ncnn.param",
-                13_392,
-                "9e6db2f8c6b0662ab00eb2100b3373d3c984a235eaac0e61c0b2a484ee1ff7b5",
+                "manga_det_v03.ncnn.param",
+                36_832,
+                "9c68140cc80c9f911cb8ed0b7c291cf532b8f7820fb37ee9de2839c1f5070734",
             ),
             ExpectedModel(
-                "dbnet_detect.ncnn.bin",
-                153_010_556,
-                "f57bdbede7764a534c56e88be0269602259a7fcd47e54e8b7d954fd0fcc55c3d",
+                "manga_det_v03.ncnn.bin",
+                866_920,
+                "587ce5104f82da22f49e316fb2538811df4d0fed3ccd3f73123a7e96f615f952",
             ),
             ExpectedModel(
-                "ocr_48px_ctc.ncnn.param",
-                18_133,
-                "e701cfc5df9d3c55c9fd0a36725499d01d45c18e32946271fc26e580cd9901bd",
+                "manga_rec_v03.ncnn.param",
+                36_088,
+                "3aa5cbadea3cc86e74fdb9825a8af7bc7b339f81dc0512e0e700725519325ed3",
             ),
             ExpectedModel(
-                "ocr_48px_ctc_mixed.ncnn.param",
-                18_438,
-                "32e298deca3acb8ba95897ca8cccbd028582ae42a697c3c05b4eaefe198309e3",
+                "manga_rec_v03_mixed.ncnn.param",
+                37_614,
+                "79e38558d6017dbfc7aa865f0b7c7ee22f127c996e2518499d0fe68fe080e2df",
             ),
             ExpectedModel(
-                "ocr_48px_ctc.ncnn.bin",
-                83_037_664,
-                "3e0a809441f5284871d18a3d757a7ec098c4b9ee64bdfd7ac776a84aa057c7a9",
+                "manga_rec_v03.ncnn.bin",
+                10_685_156,
+                "7dd6ffa75592d190170151e4ceca1187cab8c9d5022cfd246205c4242e4c348b",
             ),
             ExpectedModel(
-                "mit_aot_fixed512.ncnn.param",
-                33_810,
-                "f21ef860d21a6cdf60dfb1742c08d1c0d98837bceeb2ee3fe9c2dbbeee7d32b5",
+                "mask_unet_s6.ncnn.param",
+                1_932,
+                "46ee7703f800c58a2813b7fc3a3c3a7c8fb654ef7cbee0cafeae5c132ef655b8",
             ),
             ExpectedModel(
-                "mit_aot_fixed512.ncnn.bin",
+                "mask_unet_s6.ncnn.bin",
+                60_320,
+                "f8615d151d73523e0b114061789ca1c778488a946c8fda3ca019568b2ba17f97",
+            ),
+            ExpectedModel(
+                "aot_1024.ncnn.param",
+                32_992,
+                "41214de5fe8e26e99ccc25b6aec816d309d868984ab35b6bb9115c46c5631237",
+            ),
+            ExpectedModel(
+                "aot_1024.ncnn.bin",
                 11_366_088,
-                "a52db45eafc1dd2aa4ce9a339c711917fa98fefb31ce4506d4c95e8b5e3560b6",
+                "1be429f884697bdf92acdcda470427f208cc93f6fe225025d270b4dc941bfb8d",
             ),
         )
 

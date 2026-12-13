@@ -1,15 +1,17 @@
 package eu.kanade.tachiyomi.ui.webview
 
 import android.content.Context
-import androidx.core.net.toUri
 import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import eu.kanade.presentation.more.stats.StatsScreenState
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.WebOrigin
+import eu.kanade.tachiyomi.network.WebViewRequestPolicy
+import eu.kanade.tachiyomi.network.sanitizeUrlForLog
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.util.system.openInBrowser
-import eu.kanade.tachiyomi.util.system.toShareIntent
+import eu.kanade.tachiyomi.util.system.toWebLinkShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import logcat.LogPriority
 import mihon.core.viewmodel.StateViewModel
@@ -38,11 +40,16 @@ class WebViewViewModel(
     }
 
     var headers = emptyMap<String, String>()
+    var trustedOrigin: WebOrigin? = null
+    var userAgent: String? = null
 
     init {
         sourceId?.let { sourceManager.get(it) as? HttpSource }?.let { source ->
             try {
-                headers = source.headers.toMultimap().mapValues { it.value.getOrNull(0) ?: "" }
+                val sourceHeaders = WebViewRequestPolicy.extractSourceHeaders(source.baseUrl, source.headers)
+                headers = sourceHeaders.sameOriginHeaders
+                trustedOrigin = sourceHeaders.trustedOrigin
+                userAgent = sourceHeaders.userAgent
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Failed to build headers" }
             }
@@ -51,7 +58,7 @@ class WebViewViewModel(
 
     fun shareWebpage(context: Context, url: String) {
         try {
-            context.startActivity(url.toUri().toShareIntent(context, type = "text/plain"))
+            url.toWebLinkShareIntent(context)?.let(context::startActivity)
         } catch (e: Exception) {
             context.toast(e.message)
         }
@@ -62,9 +69,9 @@ class WebViewViewModel(
     }
 
     fun clearCookies(url: String) {
-        url.toHttpUrlOrNull()?.let {
-            val cleared = network.cookieJar.remove(it)
-            logcat { "Cleared $cleared cookies for: $url" }
+        url.toHttpUrlOrNull()?.let { httpUrl ->
+            val cleared = network.cookieJar.remove(httpUrl)
+            logcat { "Cleared $cleared cookies for: ${sanitizeUrlForLog(httpUrl)}" }
         }
     }
 

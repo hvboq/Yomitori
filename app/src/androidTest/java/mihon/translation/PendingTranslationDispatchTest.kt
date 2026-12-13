@@ -276,7 +276,7 @@ private class PendingMasterFixture(private val target: Context) {
         // This singleton caches its first StoragePreferences. Bind it to the original dependency;
         // initialization alone does not inspect models or copy files from SAF.
         val originalStorage = Injekt.get<StoragePreferences>()
-        check(field(TranslationEngineConfig, "storagePreferences") === originalStorage) {
+        check(TranslationEngineConfig.storagePreferences === originalStorage) {
             "PENDING_ENGINE_CONFIG_MUST_RETAIN_ORIGINAL_STORAGE"
         }
         preferences = prepareReactivePreferences()

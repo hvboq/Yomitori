@@ -27,7 +27,13 @@ internal class CapturedSourceStore(private val io: Io) {
         fun replacePage(pageName: String, bytes: ByteArray): Boolean
     }
 
+    /** Optional prefix-filtered material listing avoiding full per-file containment checks on large chapters. */
+    interface PrefixListingIo : Io {
+        fun materialNamesWithPrefix(prefix: String): Set<String>
+    }
+
     data class Receipt(val epoch: String, val archiveId: String)
+    data class PageState(val epoch: String?, val hasPending: Boolean)
 
     @Serializable
     private data class Blob(val name: String, val length: Int, val sha256: String)
@@ -55,15 +61,39 @@ internal class CapturedSourceStore(private val io: Io) {
     private data class Scan(val epoch: String?, val sequence: Long, val entries: List<Entry>, val pending: Entry?)
 
     /** Null means no successful explicit recapture. Corrupt or pending authority is never ignored. */
-    fun sourceEpoch(pageName: String): String? = scan(pageName).also {
-        if (it.pending != null) fail("Captured source requires recovery")
-    }.epoch
+    fun sourceEpoch(pageName: String, preloadedCaptureNames: Set<String>? = null): String? {
+        val names = if (preloadedCaptureNames != null) {
+            if (preloadedCaptureNames.size > MAX_CAPTURE_FILES) fail("Too many captured source files")
+            preloadedCaptureNames
+        } else {
+            captureMaterialNames()
+        }
+        return scan(pageName, names).also {
+            if (it.pending != null) fail("Captured source requires recovery")
+        }.epoch
+    }
+
+    /** Single-scan inspection of [pageName]'s committed epoch and pending recovery state. */
+    fun pageState(pageName: String, preloadedCaptureNames: Set<String>? = null): PageState {
+        val names = if (preloadedCaptureNames != null) {
+            if (preloadedCaptureNames.size > MAX_CAPTURE_FILES) fail("Too many captured source files")
+            preloadedCaptureNames
+        } else {
+            captureMaterialNames()
+        }
+        return scan(pageName, names).let { PageState(it.epoch, it.pending != null) }
+    }
 
     fun hasPending(pageName: String): Boolean = scan(pageName).pending != null
 
     /** Metadata-only chapter guard; does not read any archived or active image. */
-    fun pendingPages(): Set<String> {
-        val names = materialNames()
+    fun pendingPages(preloadedCaptureNames: Set<String>? = null): Set<String> {
+        val names = if (preloadedCaptureNames != null) {
+            if (preloadedCaptureNames.size > MAX_CAPTURE_FILES) fail("Too many captured source files")
+            preloadedCaptureNames
+        } else {
+            captureMaterialNames()
+        }
         val prepares = names.filter { it.startsWith(PREFIX) && it.endsWith(".prepare") }
         val pages = prepares.map { name ->
             requireCaptureName(name)
@@ -243,7 +273,7 @@ internal class CapturedSourceStore(private val io: Io) {
         // Exact verified bytes are the commit point, even when the provider threw after writing.
     }
 
-    private fun scan(pageName: String, allNames: Set<String> = materialNames()): Scan {
+    private fun scan(pageName: String, allNames: Set<String> = captureMaterialNames()): Scan {
         requireName(pageName)
         val pagePrefix = prefix(pageName)
         val related = allNames.filter { it.startsWith(pagePrefix) }
@@ -371,6 +401,15 @@ internal class CapturedSourceStore(private val io: Io) {
         if (!io.deleteMaterial(name) || name in materialNames()) fail("Cannot retire captured material")
     }
 
+    private fun captureMaterialNames(): Set<String> {
+        val names = when (io) {
+            is PrefixListingIo -> io.materialNamesWithPrefix(PREFIX)
+            else -> io.materialNames().filterTo(LinkedHashSet()) { it.startsWith(PREFIX) }
+        }
+        if (names.size > MAX_CAPTURE_FILES) fail("Too many captured source files")
+        return names
+    }
+
     private fun materialNames(): Set<String> = io.materialNames().also {
         if (it.count { name -> name.startsWith(PREFIX) } > MAX_CAPTURE_FILES) fail("Too many captured source files")
     }
@@ -398,6 +437,11 @@ internal class CapturedSourceStore(private val io: Io) {
             "capture-[0-9a-f]{64}-[0-9a-f]{32}\\.(prepare|pending|commit|rollback|new|old-page|old-[0-9]{3})",
         )
         private val MARKER_SUFFIXES = listOf(".pending", ".commit", ".rollback")
+
+        fun hasArtifacts(pageName: String, names: Set<String>): Boolean {
+            val prefix = prefix(pageName)
+            return names.any { it.startsWith(prefix) }
+        }
 
         private fun prefix(pageName: String): String = PREFIX + digest(pageName.toByteArray(Charsets.UTF_8)) + "-"
 

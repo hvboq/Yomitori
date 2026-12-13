@@ -100,6 +100,12 @@ internal class NightPageStreams(
         return index.refreshPrepared(dir, registered)
     }
 
+    fun refreshSummary(dir: UniFile): NightPages.ChapterSummary {
+        chapterDir = dir
+        val materials = refresh()
+        return NightPages.summarizeChapter(dir, materials.keys, sources.values)
+    }
+
     private fun pageName(pageIndex: Int): String? {
         pageNames[pageIndex]?.let { return it }
         val n = runCatching { nameFns[pageIndex]?.invoke() }.getOrNull() ?: return null

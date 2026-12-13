@@ -90,6 +90,11 @@ class Kavita(id: Long) : BaseTracker(id, "Kavita"), EnhancedTracker {
         saveCredentials("user", "pass")
     }
 
+    override fun logout() {
+        super.logout()
+        authentications = null
+    }
+
     override fun getAcceptedSources() = listOf("eu.kanade.tachiyomi.extension.all.kavita.Kavita")
 
     override suspend fun match(manga: Manga): TrackSearch? =

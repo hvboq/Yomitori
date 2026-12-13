@@ -41,8 +41,35 @@ class DownloadStore(
      * @param downloads the list of downloads to add.
      */
     fun addAll(downloads: List<Download>) {
+        val entries = downloads.map { getKey(it) to serialize(it, counter++) }
         preferences.edit {
-            downloads.forEach { putString(getKey(it), serialize(it)) }
+            entries.forEach { (key, value) -> putString(key, value) }
+        }
+    }
+
+    /** Replaces a successful restore merge in one editor, retaining its exact queue order. */
+    fun replaceAll(downloads: List<Download>) {
+        val entries = downloads.mapIndexed { index, download ->
+            getKey(download) to serialize(download, index)
+        }
+        counter = entries.size
+        preferences.edit {
+            clear()
+            entries.forEach { (key, value) -> putString(key, value) }
+        }
+    }
+
+    /**
+     * Updates order for live entries while cold-start restoration is still pending, without
+     * wiping un-restored keys from disk. Negative orders keep live entries ahead of restored rows.
+     */
+    fun updateLiveOrderBeforeRestore(downloads: List<Download>) {
+        val base = -downloads.size
+        val entries = downloads.mapIndexed { index, download ->
+            getKey(download) to serialize(download, base + index)
+        }
+        preferences.edit {
+            entries.forEach { (key, value) -> putString(key, value) }
         }
     }
 
@@ -63,8 +90,24 @@ class DownloadStore(
      * @param downloads the download to remove.
      */
     fun removeAll(downloads: List<Download>) {
+        removeChapterIds(downloads.mapTo(mutableSetOf<Long>()) { it.chapter.id })
+    }
+
+    /** Removes serialized rows even when their Downloads have not reached the live queue. */
+    fun removeChapterIds(chapterIds: Set<Long>) {
         preferences.edit {
-            downloads.forEach { remove(getKey(it)) }
+            chapterIds.forEach { remove(it.toString()) }
+        }
+    }
+
+    /** Resolves only stored identities; this does not perform source, provider, or DB lookups. */
+    fun removeMangaId(mangaId: Long) {
+        val keys = preferences.all.mapNotNull { (key, value) ->
+            val download = (value as? String)?.let(::deserialize)
+            key.takeIf { download?.mangaId == mangaId }
+        }
+        preferences.edit {
+            keys.forEach { remove(it) }
         }
     }
 
@@ -72,6 +115,7 @@ class DownloadStore(
      * Removes all the downloads from the store.
      */
     fun clear() {
+        counter = 0
         preferences.edit {
             clear()
         }
@@ -87,7 +131,8 @@ class DownloadStore(
     }
 
     /**
-     * Returns the list of downloads to restore. It should be called in a background thread.
+     * Loads a serialized snapshot without changing it. It should be called in a background thread.
+     * The Downloader commits a successful live/snapshot merge separately under its own monitor.
      */
     fun restore(): List<Download> {
         val objs = preferences.all
@@ -108,8 +153,6 @@ class DownloadStore(
             }
         }
 
-        // Clear the store, downloads will be added again immediately.
-        clear()
         return downloads
     }
 
@@ -118,8 +161,8 @@ class DownloadStore(
      *
      * @param download the download to serialize.
      */
-    private fun serialize(download: Download): String {
-        val obj = DownloadObject(download.manga.id, download.chapter.id, counter++)
+    private fun serialize(download: Download, order: Int): String {
+        val obj = DownloadObject(download.manga.id, download.chapter.id, order)
         return json.encodeToString(obj)
     }
 

@@ -1,20 +1,33 @@
 package mihon.translation
 
+import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.provider.DocumentsContract
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import eu.kanade.tachiyomi.data.translation.MangaGlossaryKey
+import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
 import eu.kanade.tachiyomi.data.translation.StoredTranslationContext
+import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import li.joye.yakuyomi.engine.HorizontalOcrContextPolicy
 import li.joye.yakuyomi.engine.OcrConfig
@@ -23,12 +36,16 @@ import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageProgress
 import li.joye.yakuyomi.engine.PageResult
 import li.joye.yakuyomi.engine.PageStats
+import li.joye.yakuyomi.engine.PromptOptionsTranslationEngine
 import li.joye.yakuyomi.engine.Pt
 import li.joye.yakuyomi.engine.RegionProgress
 import li.joye.yakuyomi.engine.RegionState
 import li.joye.yakuyomi.engine.TranslationContext
 import li.joye.yakuyomi.engine.TranslationEngine
+import li.joye.yakuyomi.engine.TranslationPromptOptions
 import li.joye.yakuyomi.engine.TranslatorConfig
+import li.joye.yakuyomi.engine.promptoptions.fromTranslator
+import mihon.testprovider.SafAliasDocumentsProvider
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -39,7 +56,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import tachiyomi.core.common.preference.AndroidPreferenceStore
+import tachiyomi.core.common.preference.InMemoryPreferenceStore
+import tachiyomi.core.common.storage.FolderProvider
+import tachiyomi.domain.storage.service.StoragePreferences
 import tachiyomi.domain.translation.service.TranslationPreferences
+import java.io.Closeable
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -47,6 +69,13 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(AndroidJUnit4::class)
 class ResumeContextServiceTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val glossaryRoot by lazy {
+        java.io.File(context.cacheDir.canonicalFile, "glossary-${java.util.UUID.randomUUID()}")
+    }
+    private val glossaryStore by lazy {
+        check(glossaryRoot.mkdir())
+        eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore(glossaryRoot) { null }
+    }
     private val isolatedPreferenceNames = mutableListOf<String>()
 
     @After
@@ -57,6 +86,78 @@ class ResumeContextServiceTest {
             assertTrue("Cannot delete isolated preference XML", context.deleteSharedPreferences(name))
         }
         isolatedPreferenceNames.clear()
+        if (glossaryRoot.exists()) check(glossaryRoot.deleteRecursively())
+    }
+
+    @Test
+    fun glossaryAdmissionPinsEachOwnerUntilBothCallsDrain(): Unit = runBlocking {
+        val owner = "a".repeat(64)
+        val store = MangaTranslationGlossaryStore(glossaryRoot.apply { check(mkdir()) }) { owner }
+        val a = MangaGlossaryKey(1, owner)
+        val b = MangaGlossaryKey(2, owner)
+        val first = TranslationPromptOptions(styleNote = "admitted")
+        val edited = TranslationPromptOptions(styleNote = "edited")
+        val alternate = TranslationPromptOptions(styleNote = "second")
+        store.save(a, null, first)
+        store.save(b, null, alternate)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val cfg = TranslatorConfig()
+        val fake = object : CountingEngine(semantic(cfg)), PromptOptionsTranslationEngine {
+            override fun contextForOptions(
+                options: TranslationPromptOptions,
+            ) = TranslationContext.fromTranslator(cfg, options)
+            override suspend fun translatePageWithOptions(page: Bitmap, options: TranslationPromptOptions): PageResult {
+                if (options == first) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                return translatePage(page)
+            }
+            override suspend fun resumePageWithOptions(
+                original: Bitmap,
+                analysis: PageAnalysis,
+                options: TranslationPromptOptions,
+            ): PageResult =
+                error("Stale targets passed to resume")
+        }
+        val service = isolatedService(fake, preferences("Korean"), store = store)
+        withInput { bitmap, analysis ->
+            try {
+                val old = async(Dispatchers.Default) {
+                    service.translateStoredPage(bitmap, null, null, "boxfill", key = a)
+                }
+                withTimeout(5000) { entered.await() }
+                store.save(a, store.openEditor(a).revision, edited)
+                val second = service.translateStoredPage(bitmap, null, null, "boxfill", key = b)
+                assertEquals(
+                    fake.contextForOptions(alternate),
+                    StoredTranslationContext.decode(second.contextPayload!!),
+                )
+                release.complete(Unit)
+                val historical = old.await()
+                assertEquals(
+                    fake.contextForOptions(first),
+                    StoredTranslationContext.decode(historical.contextPayload!!),
+                )
+                val restarted = service.translateStoredPage(
+                    bitmap,
+                    analysis,
+                    historical.contextPayload,
+                    "boxfill",
+                    key = a,
+                )
+                assertTrue(restarted.restarted && restarted.result is PageResult.Skipped)
+                assertEquals(
+                    fake.contextForOptions(edited),
+                    StoredTranslationContext.decode(restarted.contextPayload!!),
+                )
+                assertEquals(0, fake.resumed.get())
+            } finally {
+                release.complete(Unit)
+                service.shutdown()
+            }
+        }
     }
 
     @Test
@@ -213,7 +314,7 @@ class ResumeContextServiceTest {
     @Test
     fun malformedAndUnknownPayloadsFailBeforeEngineCreationOrNativeWarmup() = runBlocking {
         withInput { source, analysis ->
-            val service = TranslationEngineService(context)
+            val service = TranslationEngineService(context, glossaryStore)
             try {
                 val valid = StoredTranslationContext.encode(semantic(TranslatorConfig(toLangName = "Korean")))
                 val payloads = listOf(
@@ -232,6 +333,40 @@ class ResumeContextServiceTest {
                     assertFalse(service.loading.value)
                     assertFalse(analysis.mask.isRecycled)
                 }
+            } finally {
+                service.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun glossaryRejectionsClassifyStorageFutureStaleAndUnknownContextsWithoutInference(): Unit = runBlocking {
+        withInput { bitmap, analysis ->
+            val owner = "a".repeat(64)
+            val store = MangaTranslationGlossaryStore(glossaryRoot.apply { check(mkdir()) }) { owner }
+            val fake = CountingEngine(null)
+            val service = isolatedService(fake, preferences("Korean"), store = store)
+            try {
+                val key = MangaGlossaryKey(1L, owner)
+                val legacy = service.translateStoredPage(bitmap, analysis, null, "boxfill", key = key)
+                assertTrue(legacy.result is PageResult.Failed)
+                assertNull(legacy.setupFailure)
+                store.save(null, null, TranslationPromptOptions(styleNote = "private-style"))
+                suspend fun rejected(scope: MangaGlossaryKey, code: TranslationFailureCode) {
+                    val result = service.translateStoredPage(bitmap, analysis, null, "boxfill", key = scope)
+                    assertEquals(code, result.setupFailure)
+                    assertNull(result.contextPayload)
+                    assertTrue(result.result is PageResult.Failed)
+                }
+                rejected(key, TranslationFailureCode.GLOSSARY_CONTEXT_UNAVAILABLE)
+                rejected(MangaGlossaryKey(1L, "b".repeat(64)), TranslationFailureCode.GLOSSARY_CONTEXT_UNAVAILABLE)
+                val file = File(glossaryRoot, "translation-glossaries/global.json")
+                file.writeText("""{"schemaVersion":2}""")
+                rejected(key, TranslationFailureCode.GLOSSARY_CONTEXT_UNAVAILABLE)
+                file.writeText("{")
+                rejected(key, TranslationFailureCode.STORAGE)
+                assertEquals(0, fake.full.get())
+                assertEquals(0, fake.resumed.get())
             } finally {
                 service.shutdown()
             }
@@ -302,44 +437,8 @@ class ResumeContextServiceTest {
 
     @Test
     fun changedSettingsDrainOldRegistrationAndUseTheEngineActuallySelectedAfterDrain() = runBlocking {
-        withInput { source, analysis ->
-            val actual = semantic(TranslatorConfig(toLangName = "Korean"))
-            val entered = CompletableDeferred<Unit>()
-            val finish = CompletableDeferred<Unit>()
-            val sequence = AtomicInteger()
-            val fake = object : CountingEngine(actual) {
-                override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult {
-                    if (sequence.getAndIncrement() == 0) {
-                        entered.complete(Unit)
-                        finish.await()
-                    }
-                    return super.resumePage(original, analysis)
-                }
-            }
-            val preferences = preferences("Korean")
-            val service = isolatedService(fake, preferences)
-            val initialSignature = field("builtSignature").get(service)
-            suspend fun <T> stage(name: String, block: suspend () -> T): T {
-                println("RESUME_CONTEXT_DRAIN_STAGE=$name")
-                return try {
-                    withTimeout(10_000) { block() }
-                } catch (timeout: TimeoutCancellationException) {
-                    val snapshotTarget = preferences.snapshot().targetLangName.get()
-                    val changed = signature(service, preferences.snapshot()) != initialSignature
-                    val locked = (field("mutex").get(service) as Mutex).isLocked
-                    val active = (field("inFlight").get(service) as AtomicInteger).get()
-                    throw AssertionError(
-                        "Drain fixture timed out at $name: snapshotTarget=$snapshotTarget signatureChanged=$changed " +
-                            "mutexLocked=$locked inFlight=$active entered=${sequence.get()} closed=${fake.closed.get()}",
-                        timeout,
-                    )
-                }
-            }
-            try {
-                val first = async(Dispatchers.Default) {
-                    service.translateStoredPage(source, analysis, StoredTranslationContext.encode(actual), "boxfill")
-                }
-                stage("first-inference-entered") { entered.await() }
+        assertDrainAfterRestoration(
+            mutate = { service, preferences, initialSignature ->
                 preferences.targetLangName.set("French")
                 assertEquals("French", preferences.targetLangName.get())
                 assertEquals(
@@ -352,17 +451,8 @@ class ResumeContextServiceTest {
                     signature(service, preferences.snapshot()) == initialSignature,
                 )
                 println("RESUME_CONTEXT_DRAIN_STAGE=french-snapshot-and-signature-verified")
-                val second = async(Dispatchers.Default) {
-                    service.translateStoredPage(source, analysis, StoredTranslationContext.encode(actual), "boxfill")
-                }
-                val mutex = field("mutex").get(service) as Mutex
-                stage("registration-mutex-held-during-drain") { while (!mutex.isLocked) delay(10) }
-                delay(100)
-                assertFalse(second.isCompleted)
-                assertEquals("Changed settings must not reuse an engine before its old page drains", 1, sequence.get())
-                assertEquals(1, (field("inFlight").get(service) as AtomicInteger).get())
-                assertSame(fake, field("engine").get(service))
-                assertEquals(0, fake.closed.get())
+            },
+            restore = { service, preferences, initialSignature ->
                 // The drain path must re-snapshot settings. Restore the old signature before the
                 // old page finishes so the selected engine remains this same injected instance.
                 preferences.targetLangName.set("Korean")
@@ -373,20 +463,43 @@ class ResumeContextServiceTest {
                     signature(service, preferences.snapshot()),
                 )
                 println("RESUME_CONTEXT_DRAIN_STAGE=korean-snapshot-and-signature-restored")
-                finish.complete(Unit)
-                val results =
-                    stage("both-inferences-finished-after-restored-snapshot") { listOf(first.await(), second.await()) }
-                results.forEach {
-                    assertFalse(it.restarted)
-                    assertEquals(actual, StoredTranslationContext.decode(requireNotNull(it.contextPayload)))
-                }
-                assertEquals(2, sequence.get())
-                assertEquals(2, fake.resumed.get())
-                assertEquals(0, fake.closed.get())
-            } finally {
-                finish.complete(Unit)
-                service.shutdown()
+            },
+        )
+    }
+
+    @Test
+    fun changedStorageTreeDrainsOldRegistrationAndReusesOriginalEngineWhenRestored() = runBlocking {
+        val treeA = "content://mihon.translation.unused-saf.invalid/tree/folder-a"
+        val treeB = "content://mihon.translation.unused-saf.invalid/tree/folder-b"
+        val safAccesses = AtomicInteger()
+        val unusedFiles = File(context.cacheDir, "unused-models-${UUID.randomUUID()}")
+        val noSafContext = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = unusedFiles
+            override fun getContentResolver(): ContentResolver {
+                safAccesses.incrementAndGet()
+                throw AssertionError("Unexpected SAF provider access during warm drain reuse")
             }
+        }
+        withIsolatedStoragePreferences(treeA) { storage ->
+            assertDrainAfterRestoration(
+                serviceContext = noSafContext,
+                builtSafTree = treeA,
+                mutate = { service, preferences, initialSignature ->
+                    storage.baseStorageDirectory.set(treeB)
+                    assertEquals(
+                        "Storage-only switch must leave TranslationPreferences signature unchanged",
+                        initialSignature,
+                        signature(service, preferences.snapshot()),
+                    )
+                    println("RESUME_CONTEXT_DRAIN_STAGE=storage-tree-switched-to-b")
+                },
+                restore = { _, _, _ ->
+                    storage.baseStorageDirectory.set(treeA)
+                    println("RESUME_CONTEXT_DRAIN_STAGE=storage-tree-restored-to-a")
+                },
+            )
+            assertEquals("An engine reused after draining must not open a provider", 0, safAccesses.get())
         }
     }
 
@@ -398,6 +511,7 @@ class ResumeContextServiceTest {
             val finish = List(2) { CompletableDeferred<Unit>() }
             val sequence = AtomicInteger()
             val fake = object : CountingEngine(actual) {
+                override fun warmUp() = error("Synthetic warm-up failure retains cold serialization")
                 override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult {
                     val index = sequence.getAndIncrement()
                     entered[index].complete(Unit)
@@ -432,6 +546,278 @@ class ResumeContextServiceTest {
                 finish.forEach { it.complete(Unit) }
                 service.shutdown()
             }
+        }
+    }
+
+    @Test
+    fun failedModelPreflightDuringInFlightCallPreservesActivePageAndBlocksRestoredSafReuse() = runBlocking {
+        withOwnedEmptyModelRoot { files, original, empty ->
+            withIsolatedStoragePreferences(original) { storage ->
+                assertDrainAfterRestoration(
+                    serviceContext = files,
+                    builtSafTree = original,
+                    expectReuse = false,
+                    mutate = { service, _, _ ->
+                        storage.baseStorageDirectory.set(empty)
+                        assertFalse(service.ensureModelsResolvable(files))
+                        assertTrue(service.warm.value)
+                    },
+                    restore = { _, _, _ -> storage.baseStorageDirectory.set(original) },
+                )
+            }
+        }
+    }
+
+    @Test
+    fun failedModelPreflightInvalidatesSameSafOwnerButPreservesReplacementAndDownloadedOwners() = runBlocking {
+        withOwnedEmptyModelRoot { emptyModelContext, treeA, _ ->
+            withIsolatedStoragePreferences(treeA) { _ ->
+                withInput { source, analysis ->
+                    val actual = semantic(TranslatorConfig(toLangName = "Korean"))
+                    val encoded = StoredTranslationContext.encode(actual)
+
+                    // Same idle SAF owner with original folder still selected must not be reused after failed check.
+                    val staleSaf = CountingEngine(actual)
+                    val staleService = isolatedService(
+                        staleSaf,
+                        preferences("Korean"),
+                        serviceContext = emptyModelContext,
+                        builtSafTree = treeA,
+                    )
+                    try {
+                        assertFalse(staleService.ensureModelsResolvable(emptyModelContext))
+                        val retryResult = staleService.translateStoredPage(source, analysis, encoded, "boxfill")
+                        assertTrue(retryResult.result is PageResult.Failed)
+                        assertEquals(0, staleSaf.resumed.get())
+                        assertEquals(0, staleSaf.full.get())
+                        assertEquals(1, staleSaf.closed.get())
+                        assertNull(field("engine").get(staleService))
+                        assertFalse(staleService.warm.value)
+                    } finally {
+                        withContext(NonCancellable) { staleService.shutdown() }
+                    }
+
+                    // A different SAF owner built since the preflight started must survive.
+                    val originalSaf = CountingEngine(actual)
+                    val replacementSaf = CountingEngine(actual)
+                    val racedService = isolatedService(
+                        originalSaf,
+                        preferences("Korean"),
+                        serviceContext = emptyModelContext,
+                        builtSafTree = treeA,
+                    )
+                    val swaps = AtomicInteger()
+                    val replacingContext = object : ContextWrapper(emptyModelContext) {
+                        override fun getApplicationContext(): Context = this
+                        override fun getContentResolver(): ContentResolver {
+                            if (swaps.compareAndSet(0, 1)) {
+                                field("engine").set(racedService, replacementSaf)
+                            }
+                            return super.getContentResolver()
+                        }
+                    }
+                    try {
+                        assertFalse(racedService.ensureModelsResolvable(replacingContext))
+                        assertEquals(
+                            "SAF preflight must exercise provider lookup before checking owner",
+                            1,
+                            swaps.get(),
+                        )
+                        assertSame(replacementSaf, field("engine").get(racedService))
+                        assertEquals(0, replacementSaf.closed.get())
+                        assertTrue(racedService.warm.value)
+                        val reused = racedService.translateStoredPage(source, analysis, encoded, "boxfill")
+                        assertTrue(reused.result is PageResult.Skipped)
+                        assertEquals(1, replacementSaf.resumed.get())
+                        assertEquals(0, replacementSaf.closed.get())
+                    } finally {
+                        withContext(NonCancellable) { racedService.shutdown() }
+                    }
+
+                    // A purely downloaded warm owner (builtSafTree == null) must survive.
+                    val downloaded = CountingEngine(actual)
+                    val downloadedService = isolatedService(
+                        downloaded,
+                        preferences("Korean"),
+                        serviceContext = emptyModelContext,
+                        builtSafTree = null,
+                    )
+                    try {
+                        assertFalse(downloadedService.ensureModelsResolvable(emptyModelContext))
+                        assertSame(downloaded, field("engine").get(downloadedService))
+                        assertEquals(0, downloaded.closed.get())
+                        assertTrue(downloadedService.warm.value)
+                        val reused = downloadedService.translateStoredPage(source, analysis, encoded, "boxfill")
+                        assertTrue(reused.result is PageResult.Skipped)
+                        assertEquals(1, downloaded.resumed.get())
+                        assertEquals(0, downloaded.closed.get())
+                    } finally {
+                        withContext(NonCancellable) { downloadedService.shutdown() }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun assertDrainAfterRestoration(
+        serviceContext: Context = context,
+        builtSafTree: String? = null,
+        expectReuse: Boolean = true,
+        mutate: suspend (TranslationEngineService, TranslationPreferences, String) -> Unit,
+        restore: (TranslationEngineService, TranslationPreferences, String) -> Unit,
+    ) = withInput { source, analysis ->
+        coroutineScope {
+            val actual = semantic(TranslatorConfig(toLangName = "Korean"))
+            val entered = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            val sequence = AtomicInteger()
+            val fake = object : CountingEngine(actual) {
+                override suspend fun resumePage(original: Bitmap, analysis: PageAnalysis): PageResult {
+                    if (sequence.getAndIncrement() == 0) {
+                        entered.complete(Unit)
+                        finish.await()
+                    }
+                    return super.resumePage(original, analysis)
+                }
+            }
+            val preferences = preferences("Korean")
+            val service = isolatedService(
+                fake,
+                preferences,
+                serviceContext = serviceContext,
+                builtSafTree = builtSafTree,
+            )
+            val initialSignature = field("builtSignature").get(service) as String
+            suspend fun <T> stage(name: String, block: suspend () -> T): T {
+                println("RESUME_CONTEXT_DRAIN_STAGE=$name")
+                return try {
+                    withTimeout(10_000) { block() }
+                } catch (timeout: TimeoutCancellationException) {
+                    val snapshotTarget = preferences.snapshot().targetLangName.get()
+                    val changed = signature(service, preferences.snapshot()) != initialSignature
+                    val storageCurrent = TranslationEngineConfig.isCurrentModelStorage(builtSafTree)
+                    val locked = (field("mutex").get(service) as Mutex).isLocked
+                    val active = (field("inFlight").get(service) as AtomicInteger).get()
+                    throw AssertionError(
+                        "Drain fixture timed out at $name: snapshotTarget=$snapshotTarget signatureChanged=$changed " +
+                            "storageCurrent=$storageCurrent mutexLocked=$locked inFlight=$active " +
+                            "entered=${sequence.get()} closed=${fake.closed.get()}",
+                        timeout,
+                    )
+                }
+            }
+            var second: Deferred<*>? = null
+            try {
+                val first = async(Dispatchers.Default) {
+                    service.translateStoredPage(source, analysis, StoredTranslationContext.encode(actual), "boxfill")
+                }
+                stage("first-inference-entered") { entered.await() }
+                mutate(service, preferences, initialSignature)
+                val queued = async(Dispatchers.Default) {
+                    service.translateStoredPage(source, analysis, StoredTranslationContext.encode(actual), "boxfill")
+                }.also { second = it }
+                val mutex = field("mutex").get(service) as Mutex
+                stage("registration-mutex-held-during-drain") { while (!mutex.isLocked) delay(10) }
+                delay(100)
+                assertFalse(queued.isCompleted)
+                assertEquals("Changed settings must not reuse an engine before its old page drains", 1, sequence.get())
+                assertEquals(1, (field("inFlight").get(service) as AtomicInteger).get())
+                assertSame(fake, field("engine").get(service))
+                assertEquals(0, fake.closed.get())
+                restore(service, preferences, initialSignature)
+                finish.complete(Unit)
+                val results =
+                    stage("both-inferences-finished-after-restored-snapshot") { listOf(first.await(), queued.await()) }
+                val resumedPages = if (expectReuse) 2 else 1
+                results.take(resumedPages).forEach {
+                    assertTrue(it.result is PageResult.Skipped)
+                    assertFalse(it.restarted)
+                    assertEquals(actual, StoredTranslationContext.decode(requireNotNull(it.contextPayload)))
+                }
+                assertEquals(resumedPages, sequence.get())
+                assertEquals(resumedPages, fake.resumed.get())
+                assertEquals(0, fake.full.get())
+                if (expectReuse) {
+                    assertSame(fake, field("engine").get(service))
+                    assertEquals(0, fake.closed.get())
+                } else {
+                    assertTrue(results.last().result is PageResult.Failed)
+                    assertNull(field("engine").get(service))
+                    assertFalse(service.warm.value)
+                    assertEquals(1, fake.closed.get())
+                }
+            } finally {
+                second?.cancel()
+                finish.complete(Unit)
+                withContext(NonCancellable) {
+                    service.shutdown()
+                }
+            }
+        }
+    }
+
+    private suspend fun withOwnedEmptyModelRoot(
+        block: suspend (Context, String, String) -> Unit,
+    ) {
+        val authority = context.packageManager.getProviderInfo(
+            ComponentName(context, SafAliasDocumentsProvider::class.java),
+            0,
+        ).authority
+        val session = SafAliasDocumentsProvider.createSession(context)
+        Closeable { session.close() }.use {
+            fun tree(
+                alias: String,
+            ) = DocumentsContract.buildTreeDocumentUri(authority, "${session.id}|$alias").toString()
+            val emptyModelContext = object : ContextWrapper(context) {
+                override fun getApplicationContext(): Context = this
+                override fun getFilesDir(): File = session.chapter
+            }
+            block(emptyModelContext, tree("root-a"), tree("root-b"))
+        }
+    }
+
+    private suspend fun withIsolatedStoragePreferences(
+        initialTree: String,
+        block: suspend (StoragePreferences) -> Unit,
+    ) {
+        val original = TranslationEngineConfig.storagePreferencesOverride
+        val leased = StoragePreferences(
+            object : FolderProvider {
+                override fun directory(): File = context.cacheDir
+                override fun path(): String = ""
+            },
+            InMemoryPreferenceStore(),
+        ).apply {
+            baseStorageDirectory.set(initialTree)
+            assertEquals(initialTree, baseStorageDirectory.get())
+        }
+        var failure: Throwable? = null
+        try {
+            TranslationEngineConfig.storagePreferencesOverride = leased
+            assertSame(leased, TranslationEngineConfig.storagePreferences)
+            block(leased)
+        } catch (error: Throwable) {
+            failure = error
+        } finally {
+            try {
+                TranslationEngineConfig.storagePreferencesOverride = original
+                assertSame(original, TranslationEngineConfig.storagePreferencesOverride)
+            } catch (cleanup: Throwable) {
+                failure = retainFailure(failure, cleanup)
+            }
+        }
+        failure?.let { throw it }
+    }
+
+    private fun retainFailure(prior: Throwable?, next: Throwable): Throwable {
+        if (prior == null) return next
+        if (prior === next) return prior
+        val priorCritical = prior is CancellationException || prior is Error
+        val nextCritical = next is CancellationException || next is Error
+        return if (nextCritical && !priorCritical) {
+            next.apply { addSuppressed(prior) }
+        } else {
+            prior.apply { addSuppressed(next) }
         }
     }
 
@@ -515,12 +901,16 @@ class ResumeContextServiceTest {
         engine: TranslationEngine,
         preferences: TranslationPreferences,
         warmed: Boolean = true,
+        serviceContext: Context = context,
+        builtSafTree: String? = null,
+        store: MangaTranslationGlossaryStore = glossaryStore,
     ): TranslationEngineService {
-        val service = TranslationEngineService(context)
+        val service = TranslationEngineService(serviceContext, store)
         field("translationPreferences").set(service, preferences)
         val signature = signature(service, preferences.snapshot())
         field("engine").set(service, engine)
         field("builtSignature").set(service, signature)
+        field("builtSafTree").set(service, builtSafTree)
         field("warmedUp").setBoolean(service, warmed)
         @Suppress("UNCHECKED_CAST")
         (field("_warm").get(service) as MutableStateFlow<Boolean>).value = true

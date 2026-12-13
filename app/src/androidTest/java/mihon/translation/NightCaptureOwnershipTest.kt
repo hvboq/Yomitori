@@ -7,6 +7,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.nightread.NightLevel
 import eu.kanade.tachiyomi.data.nightread.NightPages
+import eu.kanade.tachiyomi.data.nightread.NightPolicy
+import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -29,6 +31,7 @@ class NightCaptureOwnershipTest {
         withFixture { fixture ->
             val originalPage = fixture.page.readBytes()
             val oldRound = fixture.round()
+            val oldWitness = fixture.witness()
             fixture.write(oldRound, NightLevel.STANDARD, Color.BLUE)
             val oldTemporary = fixture.temporary.readBytes()
             val sibling = fixture.sibling.readBytes()
@@ -36,6 +39,7 @@ class NightCaptureOwnershipTest {
             fixture.translator.replaceCapturedSource(fixture.chapter, PAGE, originalPage)
 
             assertArrayEquals(originalPage, fixture.page.readBytes())
+            assertTrue("Recapture must change the night source witness", oldWitness != fixture.witness())
             assertFalse("Capture must retire the old night temporary", fixture.temporary.exists())
             val archives = fixture.archives()
             assertTrue(
@@ -55,6 +59,7 @@ class NightCaptureOwnershipTest {
             val newRound = fixture.round()
             fixture.write(newRound, NightLevel.STANDARD, Color.GREEN)
             val newerTemporary = fixture.temporary.readBytes()
+            val newWitness = fixture.witness()
             assertFalse(oldTemporary.contentEquals(newerTemporary))
 
             oldRound.call("discard")
@@ -65,6 +70,7 @@ class NightCaptureOwnershipTest {
             assertArrayEquals(sibling, fixture.sibling.readBytes())
             fixture.assertArchivesPreserved(archives)
             assertArrayEquals(originalPage, fixture.page.readBytes())
+            assertEquals("Stale discard must preserve the current source witness", newWitness, fixture.witness())
             // A second stale cleanup must remain harmless after its internal ownership is cleared.
             oldRound.call("discard")
             assertArrayEquals(newerTemporary, fixture.temporary.readBytes())
@@ -152,14 +158,22 @@ class NightCaptureOwnershipTest {
             )
             val round = Round(instance)
             owned(round) {
+                NightSourceRevision.ensureCommitted(
+                    InstrumentationRegistry.getInstrumentation().targetContext,
+                    chapter,
+                    materialDirectory,
+                    PAGE,
+                )
+                val witness = witness()
                 val source = PageTranslator::class.java.getDeclaredMethod(
                     "sourceToken",
                     UniFile::class.java,
                     UniFile::class.java,
                     String::class.java,
                 ).apply { isAccessible = true }.invoke(translator, chapter, sourcePage, PAGE)
-                type.getDeclaredMethod("bindSource", source.javaClass).apply { isAccessible = true }
-                    .invoke(instance, source)
+                type.getDeclaredMethod("bindSource", source.javaClass, NightPolicy.Witness::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(instance, source, witness)
             }
             return round
         }
@@ -167,11 +181,16 @@ class NightCaptureOwnershipTest {
         fun write(round: Round, level: NightLevel, color: Int) {
             val bitmap = image(color)
             try {
-                owned(round) { round.call("write", level, bitmap) }
+                owned(round) {
+                    round.call("record", level, true)
+                    round.call("write", level, bitmap)
+                }
             } finally {
                 bitmap.recycle()
             }
         }
+
+        fun witness(): NightPolicy.Witness = NightPolicy.snapshot(chapter, materialDirectory, PAGE)
 
         fun owned(round: Round, block: () -> Unit) {
             check(lock.tryLock(round.instance)) { "Unexpected busy fixture page lock" }
@@ -201,7 +220,9 @@ class NightCaptureOwnershipTest {
 
     private class Round(val instance: Any) {
         fun call(name: String, vararg arguments: Any): Any? {
-            val parameters = arguments.map { it.javaClass }.toTypedArray()
+            val parameters = arguments.map {
+                if (it is Boolean) Boolean::class.javaPrimitiveType!! else it.javaClass
+            }.toTypedArray()
             val method = instance.javaClass.getDeclaredMethod(name, *parameters).apply { isAccessible = true }
             return try {
                 method.invoke(instance, *arguments)

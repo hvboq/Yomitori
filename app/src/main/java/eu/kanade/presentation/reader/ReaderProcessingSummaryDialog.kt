@@ -26,98 +26,115 @@ fun ReaderProcessingSummaryDialog(
     onDismissRequest: () -> Unit,
     details: PageProcessingDetails?,
     isLoading: Boolean,
+    onSaveDiagnostic: (() -> Unit)? = null,
+    isPreparingDiagnostic: Boolean = false,
 ) {
     AlertDialog(
         onDismissRequest = onDismissRequest,
         title = { Text(stringResource(MR.strings.reader_processing_record)) },
         text = {
-            when {
-                isLoading -> Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CircularProgressIndicator()
-                    Text(stringResource(MR.strings.loading))
-                }
-                details == null -> Text(stringResource(MR.strings.reader_processing_record_missing))
-                else -> Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = stringResource(MR.strings.reader_processing_record_saved_snapshot),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    val recordedAt = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM)
-                        .format(Date(details.recordedAtEpochMs))
-                    Text(stringResource(MR.strings.reader_processing_record_time, recordedAt))
-                    val reason = when (details.outcome.reason) {
-                        PageProcessingReason.TRANSLATED -> MR.strings.reader_processing_record_translated
-                        PageProcessingReason.PARTIAL -> MR.strings.reader_processing_record_partial
-                        PageProcessingReason.NO_TEXT -> MR.strings.reader_processing_record_no_text
-                        PageProcessingReason.OCR_POLICY_KEPT -> MR.strings.reader_processing_record_ocr_kept
-                        PageProcessingReason.RESPONSE_FILTERED -> MR.strings.reader_processing_record_response_kept
-                        PageProcessingReason.MIXED_KEPT -> MR.strings.reader_processing_record_mixed_kept
-                        PageProcessingReason.UNKNOWN -> MR.strings.reader_processing_record_unknown
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                when {
+                    isPreparingDiagnostic -> Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator()
+                        Text(stringResource(MR.strings.reader_diagnostic_preparing))
                     }
-                    Text(stringResource(reason))
-                    details.outcome.counts?.let { counts ->
-                        counts.detectedLines?.let { lines ->
-                            Text(stringResource(MR.strings.reader_processing_record_detected_lines, lines))
-                        }
-                        Text(stringResource(MR.strings.reader_processing_record_regions, counts.regions))
+                    isLoading -> Row(
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator()
+                        Text(stringResource(MR.strings.loading))
+                    }
+                    details == null -> Text(stringResource(MR.strings.reader_processing_record_missing))
+                    else -> Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
-                            stringResource(
-                                MR.strings.reader_processing_record_translated_regions,
-                                counts.translatedRegions,
-                            ),
+                            text = stringResource(MR.strings.reader_processing_record_saved_snapshot),
+                            style = MaterialTheme.typography.bodySmall,
                         )
-                        Text(
-                            stringResource(
-                                MR.strings.reader_processing_record_ocr_kept_regions,
-                                counts.ocrPolicyKeptRegions,
-                            ),
-                        )
-                        Text(
-                            stringResource(
-                                MR.strings.reader_processing_record_ocr_kept_lines,
-                                counts.ocrPolicyKeptLines,
-                            ),
-                        )
-                        Text(
-                            stringResource(
-                                MR.strings.reader_processing_record_response_kept_regions,
-                                counts.responseFilteredRegions,
-                            ),
-                        )
-                        Text(stringResource(MR.strings.reader_processing_record_pending_regions, counts.pendingRegions))
-                        if (details.outcome.reason == PageProcessingReason.PARTIAL && counts.pendingRegions > 0) {
-                            val pendingOcr = details.outcome.pendingOcr
-                            if (pendingOcr != null) {
+                        val recordedAt = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM)
+                            .format(Date(details.recordedAtEpochMs))
+                        Text(stringResource(MR.strings.reader_processing_record_time, recordedAt))
+                        Text(stringResource(details.outcome.reason.readerMessage()))
+                        details.outcome.counts?.let { counts ->
+                            counts.detectedLines?.let { lines ->
+                                Text(stringResource(MR.strings.reader_processing_record_detected_lines, lines))
+                            }
+                            Text(stringResource(MR.strings.reader_processing_record_regions, counts.regions))
+                            Text(
+                                stringResource(
+                                    MR.strings.reader_processing_record_translated_regions,
+                                    counts.translatedRegions,
+                                ),
+                            )
+                            Text(
+                                stringResource(
+                                    MR.strings.reader_processing_record_ocr_kept_regions,
+                                    counts.ocrPolicyKeptRegions,
+                                ),
+                            )
+                            Text(
+                                stringResource(
+                                    MR.strings.reader_processing_record_ocr_kept_lines,
+                                    counts.ocrPolicyKeptLines,
+                                ),
+                            )
+                            Text(
+                                stringResource(
+                                    MR.strings.reader_processing_record_response_kept_regions,
+                                    counts.responseFilteredRegions,
+                                ),
+                            )
+                            Text(
+                                stringResource(
+                                    MR.strings.reader_processing_record_pending_regions,
+                                    counts.pendingRegions,
+                                ),
+                            )
+                            if (details.outcome.reason == PageProcessingReason.PARTIAL && counts.pendingRegions > 0) {
+                                val pendingOcr = details.outcome.pendingOcr
+                                if (pendingOcr != null) {
+                                    Text(
+                                        stringResource(
+                                            MR.strings.reader_processing_record_unrecognized_lines,
+                                            pendingOcr.unrecognizedLines,
+                                        ),
+                                    )
+                                    Text(
+                                        stringResource(
+                                            MR.strings.reader_processing_record_held_recognized_lines,
+                                            pendingOcr.heldRecognizedLines,
+                                        ),
+                                    )
+                                } else {
+                                    Text(
+                                        text = stringResource(
+                                            MR.strings.reader_processing_record_pending_ocr_unavailable,
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
                                 Text(
-                                    stringResource(
-                                        MR.strings.reader_processing_record_unrecognized_lines,
-                                        pendingOcr.unrecognizedLines,
-                                    ),
-                                )
-                                Text(
-                                    stringResource(
-                                        MR.strings.reader_processing_record_held_recognized_lines,
-                                        pendingOcr.heldRecognizedLines,
-                                    ),
-                                )
-                            } else {
-                                Text(
-                                    text = stringResource(MR.strings.reader_processing_record_pending_ocr_unavailable),
+                                    text = stringResource(MR.strings.reader_processing_record_pending_ocr_explanation),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
-                            Text(
-                                text = stringResource(MR.strings.reader_processing_record_pending_ocr_explanation),
-                                style = MaterialTheme.typography.bodySmall,
-                            )
                         }
                     }
+                }
+                if (onSaveDiagnostic != null && !isLoading && !isPreparingDiagnostic) {
+                    Text(
+                        text = stringResource(MR.strings.reader_diagnostic_description),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
             }
         },
@@ -126,5 +143,22 @@ fun ReaderProcessingSummaryDialog(
                 Text(stringResource(MR.strings.action_ok))
             }
         },
+        dismissButton = {
+            onSaveDiagnostic?.let { save ->
+                TextButton(onClick = save, enabled = !isLoading && !isPreparingDiagnostic) {
+                    Text(stringResource(MR.strings.reader_diagnostic_save))
+                }
+            }
+        },
     )
+}
+
+internal fun PageProcessingReason.readerMessage() = when (this) {
+    PageProcessingReason.TRANSLATED -> MR.strings.reader_processing_record_translated
+    PageProcessingReason.PARTIAL -> MR.strings.reader_processing_record_partial
+    PageProcessingReason.NO_TEXT -> MR.strings.reader_processing_record_no_text
+    PageProcessingReason.OCR_POLICY_KEPT -> MR.strings.reader_processing_record_ocr_kept
+    PageProcessingReason.RESPONSE_FILTERED -> MR.strings.reader_processing_record_response_kept
+    PageProcessingReason.MIXED_KEPT -> MR.strings.reader_processing_record_mixed_kept
+    PageProcessingReason.UNKNOWN -> MR.strings.reader_processing_record_unknown
 }

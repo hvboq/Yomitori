@@ -23,6 +23,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.FormBody
 import okhttp3.Headers.Companion.headersOf
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -30,6 +31,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.injectLazy
+import java.io.IOException
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import tachiyomi.domain.track.model.Track as DomainTrack
@@ -39,6 +41,7 @@ class KitsuApi(private val client: OkHttpClient, interceptor: KitsuInterceptor) 
     private val json: Json by injectLazy()
 
     private val authClient = client.newBuilder().addInterceptor(interceptor).build()
+    private val algoliaClient = createAlgoliaClient(client)
 
     suspend fun addLibManga(track: Track, userId: String): Track {
         return withIOContext {
@@ -149,7 +152,7 @@ class KitsuApi(private val client: OkHttpClient, interceptor: KitsuInterceptor) 
             }
 
             with(json) {
-                client.newCall(
+                algoliaClient.newCall(
                     POST(
                         ALGOLIA_URL,
                         headers = headersOf(
@@ -260,6 +263,28 @@ class KitsuApi(private val client: OkHttpClient, interceptor: KitsuInterceptor) 
 
         private const val VND_API_JSON = "application/vnd.api+json"
         private val VND_JSON_MEDIA_TYPE = VND_API_JSON.toMediaType()
+
+        internal fun isAllowedAlgoliaUrl(url: HttpUrl): Boolean {
+            if (!url.isHttps) return false
+            val host = url.host.lowercase()
+            return host == "algolia.net" ||
+                host.endsWith(".algolia.net") ||
+                host == "algolianet.com" ||
+                host.endsWith(".algolianet.com")
+        }
+
+        internal fun createAlgoliaClient(baseClient: OkHttpClient): OkHttpClient {
+            return baseClient.newBuilder()
+                .followSslRedirects(false)
+                .addNetworkInterceptor { chain ->
+                    val request = chain.request()
+                    if (!isAllowedAlgoliaUrl(request.url)) {
+                        throw IOException("Refusing to send Algolia API key to untrusted URL")
+                    }
+                    chain.proceed(request)
+                }
+                .build()
+        }
 
         fun mangaUrl(remoteId: Long): String {
             return BASE_MANGA_URL + remoteId

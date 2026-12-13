@@ -1,6 +1,7 @@
 package mihon.translation
 
 import android.os.Process
+import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import androidx.preference.PreferenceManager
@@ -10,6 +11,7 @@ import androidx.work.WorkManager
 import app.cash.sqldelight.async.coroutines.awaitAsList
 import app.cash.sqldelight.async.coroutines.awaitAsOneOrNull
 import eu.kanade.tachiyomi.crash.TraceLog
+import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -27,6 +29,63 @@ import java.util.concurrent.TimeUnit
 /** Explicit recovery of one abandoned synthetic fixture; no Activity, model or server is started. */
 @RunWith(AndroidJUnit4::class)
 class OnlineReaderFlowCleanupTest {
+    @Test
+    fun refusedPreparationHasNothingToRelease() = runBlocking<Unit> {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        val scope = OnlineReaderFlowScope(context)
+        val denied = runCatching {
+            scope.prepare(TranslationEngineService.DiagnosticCapture.transportOnly {}, onEngineCreated = {})
+        }.exceptionOrNull()
+        check(denied is IllegalStateException && denied.message == "ONE_EXPLICIT_DIAGNOSTIC_MODE_REQUIRED")
+        check(scope.closeVerified(denied).getBoolean("noResourcesAcquired"))
+        val missing = runCatching { scope.closeVerified(null) }.exceptionOrNull()
+        check(missing is IllegalStateException && missing.message == "Expected a prepared reader fixture")
+    }
+
+    @Test
+    fun scopedPreferenceInspectionHandlesPresentAbsentAndInvalidEntries() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        val cache = context.cacheDir.canonicalFile
+        val testDir = File(cache, "scoped-pref-inspect-${UUID.randomUUID()}")
+        check(testDir.parentFile == cache && testDir.canonicalFile == testDir.absoluteFile && testDir.mkdir())
+        val prefix = "online-reader-flow-${UUID.randomUUID()}"
+        try {
+            val settingsFile = File(testDir, "$prefix-settings.xml").apply { writeText("<map/>") }
+            val downloadsFile = File(testDir, "$prefix-active_downloads.xml").apply { writeText("<map/>") }
+            val partial = inspectScopedPreferences(testDir, prefix)
+            check(partial.keys.toList() == listOf("$prefix-settings", "$prefix-active_downloads"))
+            check(partial.values.all { it.size == 6L && it.inode > 0L })
+
+            val dangling = File(testDir, "$prefix-active_translations.xml")
+            Os.symlink(File(testDir, "missing-${UUID.randomUUID()}").absolutePath, dangling.absolutePath)
+            check(!dangling.exists())
+            check(runCatching { inspectScopedPreferences(testDir, prefix) }.isFailure)
+            check(dangling.delete())
+
+            val orphanBackup = File(testDir, "$prefix-active_translations.xml.bak").apply { writeText("<map/>") }
+            check(runCatching { inspectScopedPreferences(testDir, prefix) }.isFailure)
+            check(orphanBackup.delete())
+
+            val presentBackup = File(testDir, "$prefix-settings.xml.bak").apply { writeText("<map/>") }
+            check(runCatching { inspectScopedPreferences(testDir, prefix) }.isFailure)
+            check(presentBackup.delete())
+
+            val tempFile = File(testDir, "$prefix-settings.xml.tmp").apply { writeText("<map/>") }
+            check(runCatching { inspectScopedPreferences(testDir, prefix) }.isFailure)
+            check(tempFile.delete())
+
+            val unrelated = File(testDir, "unrelated.xml").apply { writeText("<map/>") }
+            check(settingsFile.delete() && downloadsFile.delete())
+            check(inspectScopedPreferences(testDir, prefix).isEmpty())
+            check(unrelated.delete())
+        } finally {
+            testDir.list()?.forEach { name -> File(testDir, name).delete() }
+            check(testDir.delete() && !testDir.exists())
+        }
+    }
+
     @Test(timeout = 120_000)
     fun removeOwnedAbandonedSession() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -48,8 +107,7 @@ class OnlineReaderFlowCleanupTest {
             .put("originalPreferenceWrites", false).put("modelFilesWritten", false)
             .put("protectedBytesRequireIndependentHostCheck", true)
         try {
-            NativeDiagnosticIdleGuard.requireIdle(context)
-            prewarm = OnlineReaderFlowPrewarmLease()
+            prewarm = OnlineReaderFlowPrewarmLease.acquire(context)
             check(!TraceLog.isEnabled && EngineTrace.sink == null)
             val original = PreferenceManager.getDefaultSharedPreferences(context).all.toMap()
             check(original["translation_diagnostic_log"] != true)
@@ -80,14 +138,7 @@ class OnlineReaderFlowCleanupTest {
             val chapterId = ledger.getLong("chapterId")
             check(mangaId > 0 && chapterId > 0)
             val preferenceDirectory = File(context.applicationInfo.dataDir, "shared_prefs").canonicalFile
-            val preferenceNames = listOf("settings", "active_downloads", "active_translations", "chapters_to_delete")
-                .map { "$prefix-$it" }
-            for (name in preferenceNames) {
-                val file = File(preferenceDirectory, "$name.xml")
-                val stat = Os.lstat(file.absolutePath)
-                check(OsConstants.S_ISREG(stat.st_mode) && stat.st_uid == Process.myUid() && stat.st_nlink == 1L)
-                check(file.canonicalFile == file.absoluteFile && file.length() <= 256 * 1024)
-            }
+            val scopedPreferences = inspectScopedPreferences(preferenceDirectory, prefix)
             stage = "owned_database_rows_remove"
             val database = Injekt.get<Database>()
             database.transaction {
@@ -113,16 +164,13 @@ class OnlineReaderFlowCleanupTest {
                 .put("otherMangaRowsUnchanged", true)
             stage = "owned_preferences_remove"
             NativeDiagnosticIdleGuard.requireIdle(context)
-            for (name in preferenceNames) {
-                check(name.startsWith("$prefix-"))
-                check(context.getSharedPreferences(name, 0).edit().clear().commit())
+            check(inspectScopedPreferences(preferenceDirectory, prefix) == scopedPreferences)
+            for (name in scopedPreferences.keys) {
                 check(context.deleteSharedPreferences(name))
-                check(
-                    !File(preferenceDirectory, "$name.xml").exists() &&
-                        !File(preferenceDirectory, "$name.xml.bak").exists(),
-                )
             }
-            report.put("ownedPreferenceStoresRemoved", preferenceNames.size)
+            check(inspectScopedPreferences(preferenceDirectory, prefix).isEmpty())
+            report.put("ownedPreferenceStoresRemoved", scopedPreferences.size)
+                .put("ownedPreferenceStoresAbsent", ALLOWED_PREFERENCE_SUFFIXES.size - scopedPreferences.size)
             check(PreferenceManager.getDefaultSharedPreferences(context).all == original)
             for ((name, rows) in beforeWork) {
                 check(
@@ -207,5 +255,42 @@ class OnlineReaderFlowCleanupTest {
         }
         check(OsConstants.S_ISDIR(Os.lstat(root.absolutePath).st_mode))
         return result
+    }
+
+    private data class PreferenceFileFact(val device: Long, val inode: Long, val size: Long)
+
+    private fun inspectScopedPreferences(dir: File, prefix: String): Map<String, PreferenceFileFact> {
+        check(dir == dir.canonicalFile)
+        val directory = Os.lstat(dir.path)
+        check(OsConstants.S_ISDIR(directory.st_mode) && directory.st_uid == Process.myUid())
+        val actual = checkNotNull(dir.list()).filter { it.startsWith("$prefix-") }.toSet()
+        val present = mutableMapOf<String, PreferenceFileFact>()
+        for (suffix in ALLOWED_PREFERENCE_SUFFIXES) {
+            val name = "$prefix-$suffix"
+            val file = File(dir, "$name.xml")
+            val stat = try {
+                Os.lstat(file.path)
+            } catch (error: ErrnoException) {
+                if (error.errno != OsConstants.ENOENT) throw error
+                continue
+            }
+            check(OsConstants.S_ISREG(stat.st_mode) && stat.st_uid == Process.myUid() && stat.st_nlink == 1L)
+            check(file == file.canonicalFile && stat.st_dev == directory.st_dev && stat.st_size in 0L..256L * 1024)
+            present[name] = PreferenceFileFact(stat.st_dev, stat.st_ino, stat.st_size)
+        }
+        // A backup can replace its XML when Android opens the preferences. Refuse unexpected sidecars.
+        check(actual == present.keys.map { "$it.xml" }.toSet()) { "UNEXPECTED_SCOPED_PREFERENCE_ENTRY" }
+        return present
+    }
+
+    private companion object {
+        val ALLOWED_PREFERENCE_SUFFIXES = listOf(
+            "settings",
+            "active_downloads",
+            "active_translations",
+            "chapters_to_delete",
+            "translation_stats",
+            "model-storage",
+        )
     }
 }

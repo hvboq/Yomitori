@@ -168,6 +168,21 @@ class NightPolicyTest {
     }
 
     @Test
+    fun `openCurrent preserves primary witness failure when untransferred stream close also throws`() {
+        val io = MemoryIo()
+        io.publish("8".repeat(32), moreDistinct = true)
+        val primary = IOException("primary-witness-failure")
+        val secondary = IOException("secondary-close")
+        io.closeFailure = secondary
+        io.onOpen = { io.witnessFailure = primary }
+
+        val actual = assertThrows<IOException> { NightPolicy.openCurrent(io.names, page, NightLevel.MORE, io) }
+        (actual === primary) shouldBe true
+        actual.suppressed.toList() shouldBe listOf(secondary)
+        io.imageCloses shouldBe 1
+    }
+
+    @Test
     fun `bounded record read accepts its limit and rejects one extra byte including zero reads`() {
         val bytes = ByteArray(512) { 42 }
         NightPolicy.readBounded(ByteArrayInputStream(bytes), 512).toList() shouldBe bytes.toList()
@@ -243,6 +258,7 @@ class NightPolicyTest {
     private inner class MemoryIo : NightPolicy.ReadIo {
         var currentWitness = NightPolicy.Witness("1".repeat(64))
         var witnessFailure: IOException? = null
+        var closeFailure: IOException? = null
         var imageBytes = byteArrayOf(2, 4, 6, 8)
         val names = linkedSetOf<String>()
         val proofs = linkedMapOf<String, ByteArray>()
@@ -293,6 +309,7 @@ class NightPolicyTest {
                     if (!closed) imageCloses++
                     closed = true
                     super.close()
+                    closeFailure?.let { throw it }
                 }
             }
         }

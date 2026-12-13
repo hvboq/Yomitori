@@ -3,6 +3,7 @@ package mihon.backup
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import android.content.pm.PackageInfo
 import android.net.Uri
 import android.util.Xml
 import androidx.preference.PreferenceScreen
@@ -14,7 +15,10 @@ import com.eygraber.sqldelight.androidx.driver.AndroidxSqliteConfiguration
 import com.eygraber.sqldelight.androidx.driver.AndroidxSqliteDatabaseType
 import com.eygraber.sqldelight.androidx.driver.AndroidxSqliteDriver
 import com.eygraber.sqldelight.androidx.driver.FileProvider
+import eu.kanade.domain.extension.interactor.TrustExtension
 import eu.kanade.domain.manga.interactor.UpdateManga
+import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.presentation.more.settings.screen.advanced.clearNonLibraryMangaAndGlossaries
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.data.backup.BackupDecoder
 import eu.kanade.tachiyomi.data.backup.BackupFileValidator
@@ -26,6 +30,8 @@ import eu.kanade.tachiyomi.data.backup.create.creators.MangaBackupCreator
 import eu.kanade.tachiyomi.data.backup.create.creators.PreferenceBackupCreator
 import eu.kanade.tachiyomi.data.backup.create.creators.SourcesBackupCreator
 import eu.kanade.tachiyomi.data.backup.models.Backup
+import eu.kanade.tachiyomi.data.backup.models.BackupChapter
+import eu.kanade.tachiyomi.data.backup.models.BackupManga
 import eu.kanade.tachiyomi.data.backup.models.BooleanPreferenceValue
 import eu.kanade.tachiyomi.data.backup.models.FloatPreferenceValue
 import eu.kanade.tachiyomi.data.backup.models.IntPreferenceValue
@@ -39,6 +45,11 @@ import eu.kanade.tachiyomi.data.backup.restore.restorers.CategoriesRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.ExtensionStoreRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.PreferenceRestorer
+import eu.kanade.tachiyomi.data.translation.GlossaryError
+import eu.kanade.tachiyomi.data.translation.GlossarySaveResult
+import eu.kanade.tachiyomi.data.translation.GlossaryStoreException
+import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
+import eu.kanade.tachiyomi.data.translation.toGlossaryKey
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.NetworkPreferences
 import eu.kanade.tachiyomi.source.ConfigurableSource
@@ -68,6 +79,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.protobuf.ProtoBuf
+import li.joye.yakuyomi.engine.GlossaryEntry
+import li.joye.yakuyomi.engine.TranslationPromptOptions
 import mihon.data.extension.repository.ExtensionStoreRepositoryImpl
 import mihon.data.extension.service.ExtensionStoreService
 import mihon.domain.extension.interactor.GetExtensionStores
@@ -114,6 +127,7 @@ import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.domain.track.interactor.InsertTrack
 import tachiyomi.domain.track.model.Track
+import tachiyomi.source.local.LocalSource
 import java.io.File
 import java.util.Date
 import java.util.UUID
@@ -132,6 +146,67 @@ import java.util.zip.GZIPOutputStream
 @OptIn(ExperimentalSerializationApi::class)
 @RunWith(AndroidJUnit4::class)
 class BackupRoundTripIntegrationTest {
+    @Test
+    fun restoringLibraryWithReassignedIdsDoesNotTransferPrivateGlossaries(): Unit = runBlocking {
+        Fixture().use { fixture ->
+            fixture.seedSource()
+            val source = fixture.source
+            val destination = fixture.destination
+            val row = checkNotNull(source.mangaRepository.getMangaByUrlAndSourceId(FAVORITE, SOURCE_ID))
+            val store = MangaTranslationGlossaryStore(source.context.filesDir, source.database)
+            val terms =
+                TranslationPromptOptions(
+                    listOf(GlossaryEntry("source-canary", "target-canary", "note-canary")),
+                    "style-canary",
+                )
+            store.save(null, null, terms)
+            store.save(row.toGlossaryKey(), null, terms)
+            destination.mangaRepository.insertNetworkManga(
+                listOf(Manga.create().copy(source = SOURCE_ID, url = "/glossary-sentinel", title = "Fixture sentinel")),
+            )
+            val backup = fixture.createBackup()
+            val typed = fixture.verifyFile(backup)
+            // Search decoded, uncompressed fields, including the byte-valued memo fields.
+            val fields = ProtoBuf.encodeToByteArray(Backup.serializer(), typed).toString(Charsets.ISO_8859_1)
+            check("Fixture favorite" in fields)
+            check(listOf("source-canary", "target-canary", "note-canary", "style-canary").none { it in fields })
+            assertSuccessful(destination.restore(backup))
+            val restored = checkNotNull(destination.mangaRepository.getMangaByUrlAndSourceId(FAVORITE, SOURCE_ID))
+            check(row.id != restored.id)
+            val fresh = MangaTranslationGlossaryStore(destination.context.filesDir, destination.database)
+            check(fresh.effective(restored.id).isEmpty() && fresh.effective(null).isEmpty())
+            check(!File(destination.context.filesDir, "translation-glossaries").exists())
+            check(store.openEditor(row.toGlossaryKey()).own == terms)
+        }
+    }
+
+    @Test
+    fun clearingSourceWithKeepReadPrunesOnlyDeletedOwnersAndRejectsStaleEditor(): Unit = runBlocking {
+        Fixture().use { fixture ->
+            fixture.seedSource()
+            val state = fixture.source
+            val store = MangaTranslationGlossaryStore(state.context.filesDir, state.database)
+            val (favorite, read, unread) = listOf(FAVORITE, READ_OUTSIDE, UNREAD_OUTSIDE).map {
+                checkNotNull(state.mangaRepository.getMangaByUrlAndSourceId(it, SOURCE_ID)?.toGlossaryKey())
+            }
+            val options = TranslationPromptOptions(styleNote = "fixture-style")
+            for (owner in listOf(null, favorite, read, unread)) {
+                check(store.save(owner, null, options) == GlossarySaveResult.SAVED)
+            }
+            val stale = store.openEditor(unread)
+            check(clearNonLibraryMangaAndGlossaries(state.database, store, listOf(SOURCE_ID), true) == 0)
+            check(state.mangaRepository.getMangaByUrlAndSourceId(UNREAD_OUTSIDE, SOURCE_ID) == null)
+            check(store.candidates().first.map { it.id }.toSet() == setOf(favorite.mangaId, read.mangaId))
+            check(
+                runCatching { store.save(unread, stale.revision, options) }.exceptionOrNull()
+                    .let { it is GlossaryStoreException && it.error == GlossaryError.STALE_OWNER },
+            )
+            check(clearNonLibraryMangaAndGlossaries(state.database, store, listOf(SOURCE_ID), false) == 0)
+            check(store.candidates().first.single().id == favorite.mangaId)
+            check(store.openEditor(favorite).own == options && store.openEditor(null).own == options)
+        }
+    }
+
     @Test
     fun actualGzipBackupRestoresAllSectionsAndIsDurableAndIdempotent() = runBlocking {
         Fixture().use { fixture ->
@@ -154,6 +229,221 @@ class BackupRoundTripIntegrationTest {
             fixture.assertDestination()
             assertEquals(2, fixture.destination.invalidations.get())
             assertEquals(2, fixture.destination.reschedules.get())
+        }
+    }
+
+    @Test
+    fun defaultRestorePreservesPrivateSecurityAndDiagnosticPreferencesUntilExplicitlyEnabled() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.seedSource()
+            fixture.seedDestination()
+            val trackerTokenKey = Preference.privateKey("track_token_1")
+            val trackerPasswordKey = Preference.privateKey("pref_mangasync_password_1")
+            val sourcePrivateKey = Preference.privateKey("fixture_source_private")
+            val appStateKey = Preference.appStateKey("fixture_state")
+            assertTrue(
+                fixture.source.appPreferences.edit()
+                    .putString(trackerTokenKey, "source-fixture-tracker-token")
+                    .putString(trackerPasswordKey, "source-fixture-tracker-password")
+                    .putBoolean("use_biometric_lock", false)
+                    .putBoolean("verbose_logging", true)
+                    .putString("translation_api_key_enc__openai", "source-fixture-openai-key")
+                    .commit(),
+            )
+            assertTrue(
+                fixture.source.sourcePreferences.edit()
+                    .putString(sourcePrivateKey, "source-fixture-private-cookie")
+                    .commit(),
+            )
+            assertTrue(
+                fixture.destination.appPreferences.edit()
+                    .putString(trackerTokenKey, "destination-fixture-tracker-token")
+                    .putString(trackerPasswordKey, "destination-fixture-tracker-password")
+                    .putBoolean("use_biometric_lock", true)
+                    .putBoolean("verbose_logging", false)
+                    .putString(appStateKey, "destination-fixture-state")
+                    .putString("translation_api_key_enc__openai", "destination-fixture-openai-key")
+                    .commit(),
+            )
+            assertTrue(
+                fixture.destination.sourcePreferences.edit()
+                    .putString(sourcePrivateKey, "destination-fixture-private-cookie")
+                    .commit(),
+            )
+
+            val file = fixture.createBackup()
+            val decoded = fixture.verifyFile(file)
+            val backedUpApp = decoded.backupPreferences.associate { it.key to it.value }
+            assertEquals(StringPreferenceValue("source-fixture-tracker-token"), backedUpApp[trackerTokenKey])
+            assertEquals(BooleanPreferenceValue(false), backedUpApp["use_biometric_lock"])
+            assertEquals(BooleanPreferenceValue(true), backedUpApp["verbose_logging"])
+            assertEquals(
+                StringPreferenceValue("source-fixture-private-cookie"),
+                decoded.backupSourcePreferences.single().prefs.associate { it.key to it.value }[sourcePrivateKey],
+            )
+
+            val defaultRestore = fixture.destination.restore(file)
+            assertSuccessful(defaultRestore)
+            fixture.assertDestination()
+            assertEquals(
+                "destination-fixture-tracker-token",
+                fixture.destination.appPreferences.getString(trackerTokenKey, null),
+            )
+            assertEquals(
+                "destination-fixture-tracker-password",
+                fixture.destination.appPreferences.getString(trackerPasswordKey, null),
+            )
+            assertFalse(fixture.destination.appPreferences.contains(Preference.privateKey("fixture_private")))
+            assertTrue(fixture.destination.appPreferences.getBoolean("use_biometric_lock", false))
+            assertFalse(fixture.destination.appPreferences.getBoolean("verbose_logging", true))
+            assertEquals(
+                "destination-fixture-private-cookie",
+                fixture.destination.sourcePreferences.getString(sourcePrivateKey, null),
+            )
+            assertEquals(
+                "destination-fixture-state",
+                fixture.destination.appPreferences.getString(appStateKey, null),
+            )
+            assertEquals(
+                "destination-fixture-openai-key",
+                fixture.destination.appPreferences.getString("translation_api_key_enc__openai", null),
+            )
+
+            val privateRestore = fixture.destination.restore(file, RestoreOptions(privateSettings = true))
+            assertSuccessful(privateRestore)
+            fixture.assertDestination()
+            assertEquals(
+                "source-fixture-tracker-token",
+                fixture.destination.appPreferences.getString(trackerTokenKey, null),
+            )
+            assertEquals(
+                "source-fixture-tracker-password",
+                fixture.destination.appPreferences.getString(trackerPasswordKey, null),
+            )
+            assertEquals(
+                "fixture-private-preference",
+                fixture.destination.appPreferences.getString(Preference.privateKey("fixture_private"), null),
+            )
+            assertFalse(fixture.destination.appPreferences.getBoolean("use_biometric_lock", true))
+            assertTrue(fixture.destination.appPreferences.getBoolean("verbose_logging", false))
+            assertEquals(
+                "source-fixture-private-cookie",
+                fixture.destination.sourcePreferences.getString(sourcePrivateKey, null),
+            )
+            assertEquals(
+                "destination-fixture-state",
+                fixture.destination.appPreferences.getString(appStateKey, null),
+            )
+            assertEquals(
+                "destination-fixture-openai-key",
+                fixture.destination.appPreferences.getString("translation_api_key_enc__openai", null),
+            )
+        }
+    }
+
+    @Test
+    fun restoringAnExistingStoreKeepsOnlyItsLocalSignerTrusted() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.seedSource()
+            val incoming = fixture.verifyFile(fixture.createBackup()).backupExtensionStores.single()
+            val replacementSigner = "b2".repeat(32)
+            incoming.signingKey = replacementSigner
+            val state = fixture.source
+            assertTrue(state.trustsSigner(FIXTURE_SIGNER))
+            ExtensionStoreRestorer(state.database)(incoming)
+            state.reopenDatabase()
+            assertTrue(state.trustsSigner(FIXTURE_SIGNER))
+            assertFalse(state.trustsSigner(replacementSigner))
+        }
+    }
+
+    @Test
+    fun restoredLocalChapterBelongsToItsOwnBook() = runBlocking {
+        Fixture().use { fixture ->
+            fun book(directory: String, chapterUrl: String) = BackupManga(
+                source = LocalSource.ID,
+                url = directory,
+                title = "표시 제목",
+                chapters = listOf(BackupChapter(url = chapterUrl, name = "회차")),
+            )
+
+            val valid = book("책 A", "책 A/1화.cbz")
+            val inconsistent = book("책 B", valid.chapters.single().url)
+            val backup = Backup(listOf(valid, inconsistent))
+            val file = File(fixture.root, "local-books.tachibk").apply {
+                writeBytes(ProtoBuf.encodeToByteArray(Backup.serializer(), backup))
+            }
+            val state = fixture.destination
+            val result = state.restore(file)
+            assertEquals(listOf(1), result.completions)
+            state.reopenDatabase()
+            val restored = checkNotNull(state.mangaRepository.getMangaByUrlAndSourceId(valid.url, LocalSource.ID))
+            assertEquals(
+                valid.chapters.single().url,
+                state.chapterRepository.getChapterByMangaId(restored.id).single().url,
+            )
+            assertNull(state.mangaRepository.getMangaByUrlAndSourceId(inconsistent.url, LocalSource.ID))
+        }
+    }
+
+    @Test
+    fun restoredThumbnailUrlsDropLocalAndNonHttpSchemesAcrossDatabaseReopen() = runBlocking {
+        Fixture().use { fixture ->
+            val backup = Backup(
+                backupManga = listOf(
+                    BackupManga(
+                        source = LocalSource.ID,
+                        url = "책 썸네일",
+                        title = "로컬",
+                        thumbnailUrl = "file:///storage/emulated/0/outside.jpg",
+                    ),
+                    BackupManga(
+                        source = SOURCE_ID,
+                        url = "/remote/local-file-cover",
+                        title = "Remote File Cover",
+                        thumbnailUrl = "file:///data/user/0/secret.png",
+                    ),
+                    BackupManga(
+                        source = SOURCE_ID,
+                        url = "/remote/path-cover",
+                        title = "Remote Path Cover",
+                        thumbnailUrl = "/storage/emulated/0/DCIM/private.jpg",
+                    ),
+                    BackupManga(
+                        source = SOURCE_ID,
+                        url = "/remote/content-cover",
+                        title = "Remote Content Cover",
+                        thumbnailUrl = "content://com.android.externalstorage.documents/document/primary%3Asecret.jpg",
+                    ),
+                    BackupManga(
+                        source = SOURCE_ID,
+                        url = "/remote/https-cover",
+                        title = "Remote HTTPS Cover",
+                        thumbnailUrl = "https://cdn.example.invalid/covers/1.jpg",
+                    ),
+                ),
+            )
+            val file = File(fixture.root, "thumbnail-normalization.tachibk").apply {
+                GZIPOutputStream(outputStream()).use {
+                    it.write(ProtoBuf.encodeToByteArray(Backup.serializer(), backup))
+                }
+            }
+            val state = fixture.destination
+            assertSuccessful(state.restore(file))
+            state.reopenDatabase()
+
+            assertNull(state.mangaRepository.getMangaByUrlAndSourceId("책 썸네일", LocalSource.ID)!!.thumbnailUrl)
+            assertNull(
+                state.mangaRepository.getMangaByUrlAndSourceId("/remote/local-file-cover", SOURCE_ID)!!.thumbnailUrl,
+            )
+            assertNull(state.mangaRepository.getMangaByUrlAndSourceId("/remote/path-cover", SOURCE_ID)!!.thumbnailUrl)
+            assertNull(
+                state.mangaRepository.getMangaByUrlAndSourceId("/remote/content-cover", SOURCE_ID)!!.thumbnailUrl,
+            )
+            assertEquals(
+                "https://cdn.example.invalid/covers/1.jpg",
+                state.mangaRepository.getMangaByUrlAndSourceId("/remote/https-cover", SOURCE_ID)!!.thumbnailUrl,
+            )
         }
     }
 
@@ -794,11 +1084,13 @@ class BackupRoundTripIntegrationTest {
             )
             source.trackRepository.insert(expectedTrack(favorite.id))
             source.database.excluded_scanlatorsQueries.insert(favorite.id, EXCLUDED)
-            source.database.extension_storeQueries.upsert(
+            source.database.extension_storeQueries.save(
                 indexUrl = EXTENSION_INDEX,
                 name = "Backup fixture store",
                 badgeLabel = "Fixture",
-                signingKey = "fixture-not-a-real-signing-key",
+                signingKey = FIXTURE_SIGNER,
+                isSigningKeyTrusted = true,
+                pendingSigningKey = null,
                 contactWebsite = "https://backup-fixture.invalid",
                 contactDiscord = "https://backup-fixture.invalid/community",
                 isLegacy = false,
@@ -865,11 +1157,13 @@ class BackupRoundTripIntegrationTest {
             destination.historyRepository.upsertHistory(HistoryUpdate(chapter.id, Date(HISTORY_AT - 1), 123))
             destination.trackRepository.insert(expectedTrack(manga.id).copy(remoteId = 303))
             destination.database.excluded_scanlatorsQueries.insert(manga.id, "Sentinel excluded")
-            destination.database.extension_storeQueries.upsert(
+            destination.database.extension_storeQueries.save(
                 indexUrl = "https://destination-fixture.invalid/index.json",
                 name = "Destination sentinel",
                 badgeLabel = "Sentinel",
                 signingKey = "fixture-destination-signing-marker",
+                isSigningKeyTrusted = false,
+                pendingSigningKey = null,
                 contactWebsite = "https://destination-fixture.invalid",
                 contactDiscord = null,
                 isLegacy = true,
@@ -1057,7 +1351,7 @@ class BackupRoundTripIntegrationTest {
             assertEquals(EXTENSION_INDEX, extension.indexUrl)
             assertEquals("Backup fixture store", extension.name)
             assertEquals("Fixture", extension.badgeLabel)
-            assertEquals("fixture-not-a-real-signing-key", extension.signingKey)
+            assertFalse(destination.trustsSigner(FIXTURE_SIGNER))
             assertEquals("https://backup-fixture.invalid", extension.contact.website)
             assertEquals("https://backup-fixture.invalid/community", extension.contact.discord)
             assertFalse(extension.isLegacy)
@@ -1099,6 +1393,7 @@ class BackupRoundTripIntegrationTest {
     private class IsolatedState(base: Context, root: File, private val namespace: String) : AutoCloseable {
         private val cache = File(root, namespace).apply { check(mkdirs()) }
         val context: Context = object : ContextWrapper(base) {
+            override fun getFilesDir(): File = File(cache, "files").apply { check(isDirectory || mkdir()) }
             override fun getCacheDir(): File = cache
             override fun getExternalCacheDir(): File = cache
         }
@@ -1124,6 +1419,12 @@ class BackupRoundTripIntegrationTest {
             ExtensionStoreService(network, Json { ignoreUnknownKeys = true }, ProtoBuf),
             database,
         )
+
+        suspend fun trustsSigner(fingerprint: String): Boolean {
+            val candidate = PackageInfo().apply { packageName = "fixture.extension" }
+            val trust = TrustExtension(extensionRepository, SourcePreferences(store))
+            return trust.isTrusted(candidate, listOf(fingerprint))
+        }
 
         private fun openDriver(): AndroidxSqliteDriver {
             context.getDatabasePath(databaseName).parentFile!!.mkdirs()
@@ -1192,9 +1493,10 @@ class BackupRoundTripIntegrationTest {
             )
         }
 
-        suspend fun restore(file: File): RecordingCallbacks = RecordingCallbacks().also {
-            withContext(Dispatchers.IO) { restorer(it).restore(Uri.fromFile(file), RestoreOptions()) }
-        }
+        suspend fun restore(file: File, options: RestoreOptions = RestoreOptions()): RecordingCallbacks =
+            RecordingCallbacks().also {
+                withContext(Dispatchers.IO) { restorer(it).restore(Uri.fromFile(file), options) }
+            }
 
         suspend fun snapshot(): List<Any> {
             val mangas = database.mangasQueries.getAllManga().awaitAsList()
@@ -1331,6 +1633,7 @@ class BackupRoundTripIntegrationTest {
         private const val HISTORY_DURATION = 2_700L
         private const val ENDPOINT = "https://backup-fixture.invalid/v1/"
         private const val EXTENSION_INDEX = "https://backup-fixture.invalid/index.json"
+        private val FIXTURE_SIGNER = "a1".repeat(32)
         private const val DISK_BARRIER = "__APP_STATE_fixture_disk_barrier"
         private val MANGA_MEMO = buildJsonObject { put("fixture", "manga-memo") }
         private val CHAPTER_MEMO = buildJsonObject { put("fixture", "chapter-memo") }

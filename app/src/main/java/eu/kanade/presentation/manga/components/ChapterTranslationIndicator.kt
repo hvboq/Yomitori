@@ -31,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -58,13 +59,23 @@ fun ChapterTranslationIndicator(
     modifier: Modifier = Modifier,
 ) {
     val state = stateProvider()
-    if (state == ChapterTranslationState.HIDDEN) return // 未下載 → 不畫指示器
+    val description = stringResource(
+        when (state) {
+            ChapterTranslationState.HIDDEN -> return
+            ChapterTranslationState.NONE -> MR.strings.translation_status_not_translated
+            ChapterTranslationState.QUEUED -> MR.strings.translation_status_queued
+            ChapterTranslationState.TRANSLATING -> MR.strings.translation_status_translating
+            ChapterTranslationState.TRANSLATED -> MR.strings.action_filter_translated
+            ChapterTranslationState.ERROR -> MR.strings.translation_status_error
+        },
+    )
     when (state) {
         ChapterTranslationState.TRANSLATING -> {
             Box(
                 modifier = modifier.size(40.dp),
                 contentAlignment = Alignment.Center,
             ) {
+                val progressModifier = Modifier.size(20.dp).semantics { contentDescription = description }
                 val progress = progressProvider() // 0-100（頁 done/total）
                 if (progress > 0) {
                     val animated by animateFloatAsState(
@@ -74,12 +85,12 @@ fun ChapterTranslationIndicator(
                     )
                     CircularProgressIndicator(
                         progress = { animated },
-                        modifier = Modifier.size(20.dp),
+                        modifier = progressModifier,
                         strokeWidth = 2.dp,
                     )
                 } else {
                     CircularProgressIndicator( // 剛開始(0)→不定轉圈
-                        modifier = Modifier.size(20.dp),
+                        modifier = progressModifier,
                         strokeWidth = 2.dp,
                     )
                 }
@@ -89,7 +100,7 @@ fun ChapterTranslationIndicator(
             IconButton(
                 onClick = onClick,
                 enabled = enabled,
-                modifier = modifier.size(40.dp),
+                modifier = modifier.size(40.dp).semantics { stateDescription = description },
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(

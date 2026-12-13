@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import li.joye.yakuyomi.engine.OcrLineProgress
 import li.joye.yakuyomi.engine.PageAnalysis
 import li.joye.yakuyomi.engine.PageProgress
@@ -43,11 +44,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.chapter.repository.ChapterRepository
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaUpdate
 import tachiyomi.domain.manga.repository.MangaRepository
+import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
@@ -66,7 +69,12 @@ class OnlineSelectedPageReopenDisplayTest {
     private val context get() = instrumentation.targetContext
 
     @Test(timeout = 120_000)
-    fun reopeningAfterOriginalRenderedDisplaysTheStoredTranslationWithLiveOff() = runBlocking<Unit> {
+    fun reopeningAfterOriginalRenderedDisplaysTheStoredTranslationWithLiveOff() = checkReopen(partial = false)
+
+    @Test(timeout = 120_000)
+    fun reopeningAPartialOnlinePageShowsPendingWithoutInference() = checkReopen(partial = true)
+
+    private fun checkReopen(partial: Boolean) = runBlocking<Unit> {
         check(context.packageName == "app.yomitori.yakuyomi.audit") { "ISOLATED_AUDIT_REQUIRED" }
         check(InstrumentationRegistry.getArguments().getString("onlineSelectedPageReopenDisplay") == "true") {
             "ONLINE_SELECTED_REOPEN_OPT_IN_REQUIRED"
@@ -128,11 +136,15 @@ class OnlineSelectedPageReopenDisplayTest {
                 check(ownedDirectory?.parentFile == cacheRoot.canonicalFile)
                 assertTrue(
                     "SCRIPTED_TRANSLATED_PAGE_PERSISTED",
-                    firstLoader.withPageOperation(firstPage) { seed(translator, it) },
+                    firstLoader.withPageOperation(firstPage) { seed(translator, it, partial) },
                 )
                 savedBytes = stored.pageFile.openInputStream().use { it.readBytes() }
                 assertFalse(original.contentEquals(savedBytes))
-                assertTrue(translator.isPageTranslated(stored.chapterDir, checkNotNull(stored.pageFile.name)))
+                assertEquals(
+                    !partial,
+                    translator.isPageTranslated(stored.chapterDir, checkNotNull(stored.pageFile.name)),
+                )
+                assertEquals(partial, PageTranslator.hasPendingOcr(context, stored.chapterDir, stored.pageFile))
                 first.onActivity { firstPage.reload() }
                 assertTrue("SEEDED_TRANSLATION_RENDERED_POSITIVE_CONTROL", rendered(first, firstPage, true))
             }
@@ -160,7 +172,7 @@ class OnlineSelectedPageReopenDisplayTest {
                         processorCalls.incrementAndGet()
                         error("REOPEN_MUST_NOT_PROCESS_A_PAGE")
                     }
-                loader.javaClass.getDeclaredField("translatePage").apply { isAccessible = true }
+                loader.javaClass.getDeclaredField("translate").apply { isAccessible = true }
                     .set(loader, neverTranslate)
                 assertTrue("HTTP_ORIGINAL_RENDERED_BEFORE_CACHE_ATTACH", rendered(reopened, page, false))
                 assertEquals("CACHE_NOT_ATTACHED_WHILE_GATE_HELD", null, page.uri)
@@ -176,12 +188,16 @@ class OnlineSelectedPageReopenDisplayTest {
                     File(checkNotNull(stored.chapterDir.uri.path)),
                 )
                 assertArrayEquals("REOPEN_STREAM_IS_SAVED_TRANSLATION", savedBytes, stream(page))
-                assertTrue(
-                    "REOPEN_STILL_COMPLETED",
+                assertEquals(
+                    "REOPEN_RETAINS_COMPLETION_STATE",
+                    !partial,
                     translator.isPageTranslated(stored.chapterDir, stored.pageFile.name!!),
                 )
                 val visible = rendered(reopened, page, true)
-                report.put("savedTranslationStreamExact", true).put("storedCompletionRetained", true)
+                report.put(
+                    "savedTranslationStreamExact",
+                    true,
+                ).put("storedPageComplete", !partial).put("storedCompletionRetained", true)
                     .put("savedTranslationRenderedAfterAttach", visible)
                     .put("reloadDeltaOnAttach", page.reloadFlow.value - reloadBeforeAttach)
                     .put("processorCallsOnReopen", processorCalls.get())
@@ -195,6 +211,18 @@ class OnlineSelectedPageReopenDisplayTest {
                 assertEquals(0, TranslationBusy.active.value)
                 assertEquals(null, fieldNullable(scope.engine, "engine"))
                 assertTrue("SAVED_TRANSLATION_MUST_REPLACE_RENDERED_ORIGINAL_ON_REOPEN", visible)
+
+                reopened.onActivity { if (it.viewModel.state.value.menuVisible) it.toggleMenu() }
+                assertPendingHint(reopened, loader, page, partial, "reopen")
+                if (partial) {
+                    scope.set(scope.preferences.translationMasterEnabled, false)
+                    assertPendingHint(reopened, loader, page, false, "master off")
+                    scope.set(scope.preferences.translationMasterEnabled, true)
+                    assertPendingHint(reopened, loader, page, true, "master on")
+                    assertEquals("PASSIVE_HINT_DOES_NOT_PROCESS", 0, processorCalls.get())
+                    assertEquals("PASSIVE_HINT_PRESERVES_PROGRESS", diskBefore, snapshot(checkNotNull(ownedDirectory)))
+                    report.put("passivePendingHiddenAndRestoredWithMaster", true)
+                }
 
                 val attachedReload = page.reloadFlow.value
                 repeat(3) { checkNotNull(loader.ensurePage(page)) }
@@ -274,14 +302,53 @@ class OnlineSelectedPageReopenDisplayTest {
         scope.set(scope.readerPreferences.invertedColors, false)
     }
 
-    private suspend fun seed(translator: PageTranslator, stored: OnlineTranslatedPageLoader.StoredPage): Boolean {
+    private suspend fun assertPendingHint(
+        scenario: ActivityScenario<ReaderActivity>,
+        loader: OnlineTranslatedPageLoader,
+        page: ReaderPage,
+        expected: Boolean,
+        phase: String,
+    ) {
+        val label = context.stringResource(MR.strings.translation_status_ocr_pending)
+        var partialState = false
+        var menuVisible = false
+        var visibleLabel: Boolean? = null
+        val shown = withTimeoutOrNull(8000) {
+            while (true) {
+                var correctState = false
+                scenario.onActivity {
+                    val state = it.viewModel.state.value
+                    partialState = state.onlinePagePartial
+                    menuVisible = state.menuVisible
+                    correctState =
+                        state.onlinePagePartial == expected && !state.menuVisible && state.onlinePageProgress == null
+                }
+                val progress = loader.progress.value
+                val pending =
+                    progress?.page === page && progress.stage == OnlineTranslatedPageLoader.Stage.STORED_PARTIAL
+                visibleLabel = visibleReaderLabel(label)
+                if (correctState && pending == expected && visibleLabel == expected) break
+                delay(50)
+            }
+            true
+        }
+        assertTrue(
+            "Expected passive OCR pending=$expected at $phase. Stage=${loader.progress.value?.stage}, " +
+                "partial=$partialState, menu=$menuVisible, label=$visibleLabel",
+            shown == true,
+        )
+    }
+
+    private suspend fun seed(
+        translator: PageTranslator,
+        stored: OnlineTranslatedPageLoader.StoredPage,
+        partial: Boolean,
+    ): Boolean {
         val original = bitmap(false)
         val output = bitmap(true)
         val mask = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
-        val progress = PageProgress(
-            WIDTH,
-            HEIGHT,
-            listOf(
+        val regions = buildList {
+            add(
                 RegionProgress(
                     0,
                     RegionState.TRANSLATED,
@@ -296,8 +363,18 @@ class OnlineSelectedPageReopenDisplayTest {
                     "h",
                     translatedText = "중립",
                 ),
-            ),
-        )
+            )
+            if (partial) {
+                val pending = OcrLineProgress(
+                    listOf(Pt(20f, 60f), Pt(80f, 60f), Pt(80f, 80f), Pt(20f, 80f)),
+                    .9f,
+                    "h",
+                    "",
+                )
+                add(RegionProgress(1, RegionState.OCR_PENDING, listOf(pending), "h"))
+            }
+        }
+        val progress = PageProgress(WIDTH, HEIGHT, regions)
         return try {
             translator.persistLivePage(
                 stored.chapterDir,

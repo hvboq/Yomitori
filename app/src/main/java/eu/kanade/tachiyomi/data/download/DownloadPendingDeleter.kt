@@ -37,6 +37,7 @@ class DownloadPendingDeleter(
      */
     @Synchronized
     fun addChapters(chapters: List<Chapter>, manga: Manga) {
+        if (chapters.isEmpty()) return
         val lastEntry = lastAddedEntry
 
         val newEntry = if (lastEntry != null && lastEntry.manga.id == manga.id) {
@@ -50,10 +51,14 @@ class DownloadPendingDeleter(
             lastEntry.copy(chapters = newChapters)
         } else {
             val existingEntry = preferences.getString(manga.id.toString(), null)
-            if (existingEntry != null) {
-                // Existing entry found on preferences, decode json and add the new chapter
-                val savedEntry = json.decodeFromString<Entry>(existingEntry)
-
+            val savedEntry = existingEntry?.let { raw ->
+                try {
+                    json.decodeFromString<Entry>(raw)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (savedEntry != null) {
                 // Append new chapters
                 val newChapters = savedEntry.chapters.addUniqueById(chapters)
 
@@ -73,6 +78,52 @@ class DownloadPendingDeleter(
             putString(newEntry.manga.id.toString(), json)
         }
         lastAddedEntry = newEntry
+    }
+
+    /**
+     * Removes chapters from pending deletion (e.g. when the user re-queues them for download).
+     */
+    @Synchronized
+    fun removeChapters(chapterIds: Collection<Long>, mangaId: Long) {
+        if (chapterIds.isEmpty()) return
+        val ids = chapterIds.toSet()
+        val key = mangaId.toString()
+        val existingRaw = preferences.getString(key, null) ?: return
+        val savedEntry = try {
+            json.decodeFromString<Entry>(existingRaw)
+        } catch (_: Exception) {
+            return
+        }
+        val remaining = savedEntry.chapters.filterNot { it.id in ids }
+        if (remaining.size == savedEntry.chapters.size) return
+        if (remaining.isEmpty()) {
+            preferences.edit { remove(key) }
+            if (lastAddedEntry?.manga?.id == mangaId) lastAddedEntry = null
+        } else {
+            val updated = savedEntry.copy(chapters = remaining)
+            preferences.edit { putString(key, json.encodeToString(updated)) }
+            if (lastAddedEntry?.manga?.id == mangaId) lastAddedEntry = updated
+        }
+    }
+
+    /**
+     * Returns pending chapters without clearing storage so entries whose sources are not loaded yet
+     * survive until they can be processed.
+     */
+    @Synchronized
+    fun peekPendingChapters(): Map<Manga, List<Chapter>> {
+        return decodeAll().associate { (chapters, manga) ->
+            manga.toModel() to chapters.map { it.toModel() }
+        }
+    }
+
+    /**
+     * Removes a single manga's pending deletion record after its source has been resolved.
+     */
+    @Synchronized
+    fun removeManga(mangaId: Long) {
+        preferences.edit { remove(mangaId.toString()) }
+        if (lastAddedEntry?.manga?.id == mangaId) lastAddedEntry = null
     }
 
     /**

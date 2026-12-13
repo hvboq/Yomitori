@@ -216,6 +216,20 @@ FROM mangas
 WHERE favorite = 0
 GROUP BY source;
 
+deletableGlossaryOwners:
+SELECT _id, source, url FROM mangas
+WHERE _id IN :candidateIds AND favorite = 0
+AND source IN :sourceIds
+AND (
+    :keepReadManga = 0
+    OR _id NOT IN (
+        SELECT DISTINCT manga_id
+        FROM chapters
+        WHERE read = 1
+        OR last_page_read != 0
+    )
+);
+
 deleteNonLibraryManga:
 DELETE FROM mangas
 WHERE favorite = 0

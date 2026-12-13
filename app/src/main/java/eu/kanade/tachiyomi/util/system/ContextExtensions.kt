@@ -56,11 +56,43 @@ fun Context.copyToClipboard(label: String, content: String) {
 val Context.powerManager: PowerManager
     get() = getSystemService()!!
 
+private val BROWSER_ALLOWED_SCHEMES = setOf("http", "https")
+
+internal fun isSafeBrowserUri(uri: Uri): Boolean {
+    return isSafeBrowserSchemeAndHost(uri.scheme, uri.host)
+}
+
+internal fun isSafeBrowserSchemeAndHost(scheme: String?, host: String?): Boolean {
+    return scheme?.lowercase() in BROWSER_ALLOWED_SCHEMES && !host.isNullOrBlank()
+}
+
+internal fun isValidCacheFileName(name: String): Boolean {
+    return name.isNotBlank() &&
+        !name.contains('/') &&
+        !name.contains('\\') &&
+        !name.contains('\u0000') &&
+        name != "." &&
+        name != ".."
+}
+
 fun Context.openInBrowser(url: String, forceDefaultBrowser: Boolean = false) {
-    this.openInBrowser(url.toUri(), forceDefaultBrowser)
+    if (url.any { it.isISOControl() }) {
+        logcat(LogPriority.WARN) { "Blocked browser launch for control-character URL" }
+        return
+    }
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) {
+        logcat(LogPriority.WARN) { "Blocked browser launch for blank URL" }
+        return
+    }
+    this.openInBrowser(trimmed.toUri(), forceDefaultBrowser)
 }
 
 fun Context.openInBrowser(uri: Uri, forceDefaultBrowser: Boolean = false) {
+    if (!isSafeBrowserUri(uri)) {
+        logcat(LogPriority.WARN) { "Blocked browser launch for unsupported URI scheme: ${uri.scheme}" }
+        return
+    }
     try {
         val intent = Intent(Intent.ACTION_VIEW, uri).apply {
             // Force default browser so that verified extensions don't re-open Tachiyomi
@@ -90,7 +122,9 @@ private fun Context.defaultBrowserPackageName(): String? {
 }
 
 fun Context.createFileInCacheDir(name: String): File {
-    val file = File(externalCacheDir, name)
+    require(isValidCacheFileName(name)) { "Invalid cache file name: $name" }
+    val sharedLogsDir = File(cacheDir, "shared_logs").apply { mkdirs() }
+    val file = File(sharedLogsDir, name)
     if (file.exists()) {
         file.delete()
     }

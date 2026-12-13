@@ -75,13 +75,16 @@ internal object HitomiProtocol {
     data class Node(val keys: List<ByteArray>, val values: List<Value>, val children: List<Long>)
 
     fun node(bytes: ByteArray): Node {
-        require(bytes.size <= 464)
+        require(bytes.size in 4..464) { "Invalid B-tree node size" }
         val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
         val count = buffer.int.also { require(it in 0..16) }
         val keys = List(count) {
+            require(buffer.remaining() >= 4) { "Truncated B-tree key length" }
             val length = buffer.int.also { require(it in 1..32) }
+            require(buffer.remaining() >= length) { "Truncated B-tree key" }
             ByteArray(length).also(buffer::get)
         }
+        require(buffer.remaining() >= 4 + count * 12 + 17 * 8) { "Truncated B-tree node body" }
         require(buffer.int == count)
         val values = List(count) {
             Value(buffer.long.also { require(it >= 0) }, buffer.int.also { require(it in 1..MAX_BYTES) })
@@ -98,33 +101,37 @@ internal object HitomiProtocol {
         return 0 // The published index uses prefix comparison.
     }
 
+    class Slice(val bytes: ByteArray, val mayHaveMore: Boolean = false)
+
     /** Validate 206 offsets; mirrors returning 200 must be sliced at the requested offset. */
-    fun range(bytes: ByteArray, code: Int, header: String?, first: Long, last: Long, allowEnd: Boolean): ByteArray {
+    fun range(bytes: ByteArray, code: Int, header: String?, first: Long, last: Long, allowEnd: Boolean): Slice {
         require(first >= 0 && last >= first && last - first < MAX_BYTES && bytes.size <= MAX_BYTES)
         if (code == 416 && allowEnd) {
-            val total = header?.removePrefix("bytes */")?.toLongOrNull()
-            require(header?.startsWith("bytes */") == true && total != null && first >= total)
-            return byteArrayOf()
+            val match = requireNotNull(Regex("""bytes \*/(\d+)""").matchEntire(header.orEmpty()))
+            val total = match.groupValues[1].toLong()
+            require(first >= total)
+            return Slice(byteArrayOf())
         }
         if (code == 200) {
             if (first >= bytes.size) {
                 require(allowEnd)
-                return byteArrayOf()
+                return Slice(byteArrayOf())
             }
-            val result = bytes.copyOfRange(first.toInt(), minOf(last + 1, bytes.size.toLong()).toInt())
+            val end = minOf(last + 1, bytes.size.toLong()).toInt()
+            val result = bytes.copyOfRange(first.toInt(), end)
             require(allowEnd || result.size.toLong() == last - first + 1)
-            return result
+            return Slice(result, end < bytes.size)
         }
         require(code == 206) { "Index request failed (HTTP $code)" }
         val match = requireNotNull(Regex("bytes (\\d+)-(\\d+)/(\\d+|\\*)").matchEntire(header.orEmpty()))
         val returnedFirst = match.groupValues[1].toLong()
         val returnedLast = match.groupValues[2].toLong()
-        val total = match.groupValues[3].toLongOrNull()
+        val total = match.groupValues[3].takeUnless { it == "*" }?.toLong()
         require(
             returnedFirst == first && returnedLast in first..last && returnedLast - first + 1 == bytes.size.toLong(),
         )
         require(total == null || returnedLast < total)
         require(returnedLast == last || (allowEnd && total != null && returnedLast == total - 1))
-        return bytes
+        return Slice(bytes, total == null || returnedLast < total - 1)
     }
 }

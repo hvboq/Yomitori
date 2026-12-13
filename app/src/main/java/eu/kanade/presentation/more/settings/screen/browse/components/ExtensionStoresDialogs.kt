@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -20,6 +21,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import mihon.domain.extension.model.ExtensionStore
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -121,6 +123,79 @@ fun ExtensionStoreDeleteDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismissRequest) {
+                Text(text = stringResource(MR.strings.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+fun ExtensionStoreTrustDialog(
+    onDismissRequest: () -> Unit,
+    onTrust: () -> Unit,
+    store: ExtensionStore,
+    expectedSigningKey: String,
+    processing: Boolean,
+    errorMessage: String?,
+) {
+    AlertDialog(
+        onDismissRequest = {
+            if (!processing) {
+                onDismissRequest()
+            }
+        },
+        title = {
+            Text(text = stringResource(MR.strings.extensionStoresScreen_trustStore_title))
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val body = if (store.isSigningKeyTrusted) {
+                    stringResource(
+                        MR.strings.extensionStoresScreen_trustStore_bodyChanged,
+                        store.name,
+                        store.indexUrl,
+                        store.signingKey,
+                        expectedSigningKey,
+                    )
+                } else {
+                    stringResource(
+                        MR.strings.extensionStoresScreen_trustStore_bodyUntrusted,
+                        store.name,
+                        store.indexUrl,
+                        expectedSigningKey,
+                    )
+                }
+                Text(text = body)
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onTrust,
+                enabled = !processing,
+            ) {
+                Text(
+                    text = stringResource(
+                        resource = if (processing) {
+                            MR.strings.extensionStoresScreen_addStore_processing
+                        } else {
+                            MR.strings.ext_trust
+                        },
+                    ),
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismissRequest,
+                enabled = !processing,
+            ) {
                 Text(text = stringResource(MR.strings.action_cancel))
             }
         },

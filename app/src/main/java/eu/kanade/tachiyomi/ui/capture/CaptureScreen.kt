@@ -2,6 +2,8 @@ package eu.kanade.tachiyomi.ui.capture
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Handler
@@ -29,6 +31,7 @@ import eu.kanade.presentation.capture.CaptureReviewScreenContent
 import eu.kanade.presentation.capture.CaptureScreenContent
 import eu.kanade.presentation.capture.awaitOwnedCaptureBitmap
 import eu.kanade.presentation.util.Screen
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
 import eu.kanade.tachiyomi.data.translation.PageTranslator
 import eu.kanade.tachiyomi.ui.manga.MangaScreen
 import eu.kanade.tachiyomi.util.storage.DiskUtil
@@ -55,10 +58,13 @@ import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.i18n.MR
+import tachiyomi.source.local.LocalSource
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.OutputStream
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -70,6 +76,10 @@ import kotlin.math.roundToLong
  * （PixelCopy 走主執行緒 Handler），model 端用 suspend 包裝統一在主執行緒發起。
  */
 typealias FrameGrabber = (onResult: (Bitmap?) -> Unit) -> Unit
+
+internal interface CancellableFrameGrabber : FrameGrabber {
+    fun cancelPending()
+}
 
 // ── 半自動連續截圖的可調常數（好調、集中放頂層）───────────────────────────────
 // 抓幀頻率：500ms 一次（全螢幕 PixelCopy，別更密以免發熱/卡）。
@@ -99,6 +109,7 @@ private const val MAX_WEBVIEW_URL_HISTORY = 20
 // 封面檔名：對齊 LocalCoverManager 的 DEFAULT_COVER_NAME＝存書名夾根的 `cover.jpg`，LocalSource 才認得
 // （find() 找 nameWithoutExtension=="cover" 的圖）。存這個名字 → 書櫃自動顯示封面。
 private const val COVER_NAME = "cover.jpg"
+internal const val MAX_CAPTURE_COVER_BYTES = 32 * 1024 * 1024
 
 // ── 逐站設定（畫布寬度% + 去頭去尾裁切）的可調常數 ──────────────────────────────
 // 畫布寬度可調範圍（%）：低於 50% 內容太小、高於 100% 沒有意義（100＝網站原本的 fit 寬度）。
@@ -124,6 +135,9 @@ private const val CAPTURE_TAP_GRACE_MS = 3000L
 
 // 連續幾次點擊都沒讓畫面換頁就自動停止（到最後一頁 / 位置點錯 / 頁數填錯時的保險，避免無限空轉）。
 private const val CAPTURE_MAX_IDLE_TAPS = 2
+
+// 畫面已換但持續載入/動畫時最多延長幾次寬限（每次 3s）；超過或落在已拒絕的空白頁則計入無效點擊，避免無限空轉。
+private const val CAPTURE_MAX_TAP_EXTENSIONS = 3
 
 // 連續幾頁「存檔失敗」就自動停止（避免整話翻完才發現一張都沒存）。1 次可能只是偶發的 SAF 失敗，
 // 2 次就該停下來告訴使用者；書名/章名沒填那種「設定不完整」不吃這個門檻、直接停。
@@ -203,10 +217,8 @@ enum class CaptureMode { CAPTURING, REVIEW, SINGLE_SHOT }
  */
 class CaptureScreen(
     private val initialUrl: String = "",
-    // 「繼續擷取」帶入的書名（詳情頁 overflow 入口）：非空時進畫面即設 [CaptureViewModel.bookName]，
-    // 漸進解鎖直接到 S2（書名已定、只差設話數）；null/空＝全新擷取（走 S0）。★ 這個書名必須讓
-    // saveCapture 的 safeBook=buildValidFilename(book) 對回原夾（詳見詳情頁 MangaViewModel.buildContinueCaptureArgs）。
     private val initialBook: String? = null,
+    private val initialBookFolder: String? = null,
 ) : Screen() {
 
     @Composable
@@ -219,7 +231,7 @@ class CaptureScreen(
 
         // 「繼續擷取」：進畫面把帶入的書名塞進 model（一次性；bookName 非空 → 漸進解鎖到 S2）。
         LaunchedEffect(Unit) {
-            initialBook?.trim()?.takeIf { it.isNotEmpty() }?.let { viewModel.bookName = it }
+            viewModel.initializeBook(initialBook, initialBookFolder)
         }
         // 確認面板的 model 與擷取畫面同壽命（不再是獨立 Screen 的 model）：邏輯完全沿用，
         // 只在每次進入確認模式時 configure 目標章夾 + 本次 session 頁碼。
@@ -245,8 +257,8 @@ class CaptureScreen(
             insertTarget = null
             mode = CaptureMode.REVIEW
             reviewModel.configure(
-                viewModel.bookName,
-                viewModel.chapterName,
+                viewModel.book,
+                viewModel.chapter,
                 viewModel.sessionPages,
                 stopReason,
                 stopDetail,
@@ -305,7 +317,7 @@ class CaptureScreen(
             bookName = viewModel.bookName,
             onBookNameChange = { viewModel.bookName = it },
             chapterName = viewModel.chapterName,
-            onChapterNameChange = { viewModel.chapterName = it },
+            onChapterNameChange = viewModel::selectChapter,
             // 「新話數」panel 的已截話數總覽 / 話數建議來源：掃該書夾下的話夾名稱。
             existingChaptersProvider = { book -> viewModel.existingChapters(book) },
             onCapture = when {
@@ -316,7 +328,15 @@ class CaptureScreen(
                 }
                 insert != null -> {
                     { bitmap, url ->
-                        viewModel.saveInsert(bitmap, url, insert.safeBook, insert.safeChapter, insert.insertAtPage)
+                        viewModel.saveInsert(
+                            bitmap,
+                            url,
+                            insert.safeBook,
+                            insert.safeChapter,
+                            insert.insertAtPage,
+                            insert.anchorName,
+                            insert.before,
+                        )
                     }
                 }
                 else -> viewModel::saveCapture
@@ -401,28 +421,29 @@ class CaptureScreen(
 /**
  * 重截目標：確認頁點某頁重截時帶進 [CaptureScreen] 的參數。null＝正常擷取模式（完全不變）。
  * [url]＝該頁存檔當下記錄的網址（可能為 null＝當初取不到），[pageName]＝要覆蓋的檔名（如 `003.png`）。
- * 章夾用已 sanitise 的 [safeBook] / [safeChapter] 定位（與存檔時同一套安全檔名）。
+ * [safeBook] / [safeChapter] are the directory names used when saving.
  */
 data class ReCaptureTarget(
     val url: String?,
     val safeBook: String,
     val safeChapter: String,
     val pageName: String,
-) {
-    val pageNumber: Int get() = pageName.substringBeforeLast('.').toIntOrNull() ?: 0
-}
+    val pageNumber: Int = pageName.substringBeforeLast('.').toIntOrNull() ?: 0,
+)
 
 /**
  * 插入目標：確認頁長按某頁選「在此頁前/後插入」時帶進 [CaptureScreen] 的參數。null＝非插入模式。
- * [insertAtPage]＝新頁要落的頁碼；存檔時把該頁碼（含）以上的既有頁 +1 騰位（見 [CaptureViewModel.saveInsert]）。
+ * [insertAtPage] 是顯示的頁碼，存檔時用 [anchorName] 重新定位，保留其他頁的檔名與原圖。
  * [url]＝被長按那頁記錄的網址（相鄰頁 URL，供插入時開回附近；可能為 null＝該頁當初取不到網址）。
- * 章夾用已 sanitise 的 [safeBook] / [safeChapter] 定位（與存檔時同一套安全檔名）。
+ * [safeBook] / [safeChapter] are the directory names used when saving.
  */
 data class InsertTarget(
     val safeBook: String,
     val safeChapter: String,
     val insertAtPage: Int,
     val url: String? = null,
+    val anchorName: String? = null,
+    val before: Boolean = true,
 )
 
 /**
@@ -500,15 +521,58 @@ data class CaptureUrlEntry(
     val title: String,
 )
 
+/** A new capture name is normalized once. An existing folder keeps its exact name and must still exist. */
+internal data class CaptureFolder(val title: String, private val existingFolder: String? = null) {
+    val folderName = existingFolder ?: DiskUtil.buildValidFilename(title.trim())
+
+    fun directory(base: UniFile, create: Boolean = false): UniFile? =
+        if (create && existingFolder == null) {
+            LocalChapterStorage.findOrCreateContainedDirectory(base, folderName, allowDotFile = false)
+        } else {
+            LocalChapterStorage.findContainedDirectory(base, folderName, allowDotFile = false)
+        }
+}
+
 class CaptureViewModel(
     private val context: Application = Injekt.get(),
     private val storageManager: StorageManager = Injekt.get(),
     private val uiPreferences: UiPreferences = Injekt.get(),
 ) : ViewModel() {
 
-    // 書名 / 章名手動輸入（此步先不做選書流程）。
-    var bookName by mutableStateOf("")
-    var chapterName by mutableStateOf("")
+    internal var book by mutableStateOf(CaptureFolder(""))
+        private set
+
+    var bookName: String
+        get() = book.title
+        set(value) {
+            val target = targetBook(value)
+            if (target != book) chapter = CaptureFolder("")
+            book = target
+        }
+
+    internal var chapter by mutableStateOf(CaptureFolder(""))
+        private set
+
+    val chapterName get() = chapter.title
+
+    internal fun selectChapter(name: String, existing: Boolean) {
+        chapter = when {
+            existing -> CaptureFolder(name, name)
+            name == chapter.title -> chapter
+            else -> CaptureFolder(name.trim())
+        }
+    }
+
+    internal fun initializeBook(title: String?, folder: String?) {
+        if (bookName.isEmpty() && title != null) {
+            book = CaptureFolder(title.trim().ifEmpty { folder.orEmpty() }, folder)
+        }
+    }
+
+    private fun targetBook(title: String): CaptureFolder {
+        val name = title.trim()
+        return book.takeIf { it.title == name } ?: CaptureFolder(name)
+    }
 
     // Yakuyomi：擷取畫面網址列的輸入歷史（**帶頁面標題**）——存 UiPreferences.captureUrlHistory，JSON 陣列
     // `[{"url":..,"title":..}]`、最近的在最前。與 More 共用的純 url 歷史（lastWebViewUrls）分開（見 UiPreferences
@@ -729,12 +793,12 @@ class CaptureViewModel(
      * 中間產生的 bitmap 用完即回收，原圖（呼叫端還要用）不動；每一層都可能回傳上一層的同一顆物件
      * （`Bitmap.createBitmap` 覆蓋整張時回傳原物件）⇒ 一律用 `!==` 判斷才 recycle。
      */
-    private fun writePage(file: UniFile, bitmap: Bitmap, url: String?) {
+    private fun writePage(chapterDir: UniFile, file: UniFile, expectedName: String, bitmap: Bitmap, url: String?) {
         val setting = settingForSave(url)
         val cropped = cropForSave(bitmap, setting)
         val out = if (setting.autoTrim) autoTrimForSave(cropped) else cropped
         try {
-            openTruncating(file).use {
+            openTruncating(chapterDir, file, expectedName).use {
                 check(out.compress(Bitmap.CompressFormat.PNG, 100, it)) { "Cannot encode captured page" }
             }
         } finally {
@@ -762,20 +826,24 @@ class CaptureViewModel(
 
     /**
      * 掃 `<local>/<safeBook>/` 下的**話夾名稱**（給「新話數」panel 的「已截話數總覽 + 話數建議」用）。
-     * 只列目錄、不看內容；書名空 / 該書還沒有夾子 / local 目錄不可用 → 空清單。
+     * Returns exact names, an empty list for a new book, or null if the listing failed.
      * 排序見 [CHAPTER_ORDER]（數字話照數值、非數字話排後面）。
      */
-    suspend fun existingChapters(book: String = bookName): List<String> = withIOContext {
-        val safeBook = DiskUtil.buildValidFilename(book.trim())
-        if (safeBook.isEmpty()) return@withIOContext emptyList()
-        runCatching {
-            storageManager.getLocalSourceDirectory()
-                ?.findFile(safeBook)?.takeIf { it.isDirectory }
-                ?.listFiles().orEmpty()
-                .filter { it.isDirectory }
-                .mapNotNull { it.name?.trim()?.takeIf(String::isNotEmpty) }
-                .sortedWith(CHAPTER_ORDER)
-        }.getOrElse { emptyList() }
+    suspend fun existingChapters(book: String = bookName): List<String>? = withIOContext {
+        val target = targetBook(book)
+        if (target.title.isEmpty()) return@withIOContext emptyList()
+        try {
+            val base = storageManager.getLocalSourceDirectory() ?: return@withIOContext null
+            val dir = LocalChapterStorage.findExistingDirectoryStrict(base, target.folderName, allowDotFile = false)
+                ?: return@withIOContext emptyList()
+            dir.listFiles()?.mapNotNull { child ->
+                child.name?.takeIf { LocalChapterStorage.isContainedDirectory(dir, child, it, allowDotFile = false) }
+            }?.sortedWith(CHAPTER_ORDER)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**
@@ -784,11 +852,11 @@ class CaptureViewModel(
      * LocalCoverManager，書櫃自動顯示。書名夾不存在就建。回傳 cover 檔 uri 字串（供縮圖預覽）；失敗回 null。
      *
      * [cropRect] 再 clamp 一次（呼叫端已 clamp、這裡防禦性再守）；裁切範圍面積 <=0 → null。
-     * SAF 走 ContentResolver `"wt"` 截斷寫（覆蓋舊封面不留舊尾）。
+     * 先合成至自有白色底圖再編碼 JPEG，並於書鎖內寫入與驗證，寫入失敗時還原舊封面或清理半成品。
      */
     suspend fun saveCover(bitmap: Bitmap, cropRect: Rect, book: String): String? = withIOContext {
-        val safeBook = DiskUtil.buildValidFilename(book.trim())
-        if (safeBook.isEmpty() || bitmap.isRecycled) return@withIOContext null
+        val target = targetBook(book)
+        if (target.title.isEmpty() || bitmap.isRecycled) return@withIOContext null
         val left = cropRect.left.coerceIn(0, bitmap.width)
         val top = cropRect.top.coerceIn(0, bitmap.height)
         val right = cropRect.right.coerceIn(0, bitmap.width)
@@ -796,64 +864,119 @@ class CaptureViewModel(
         val w = right - left
         val h = bottom - top
         if (w <= 0 || h <= 0) return@withIOContext null
-        runCatching {
-            val base = storageManager.getLocalSourceDirectory()
-                ?: error("Local source directory unavailable")
-            val mangaDir = base.findFile(safeBook)?.takeIf { it.isDirectory }
-                ?: base.createDirectory(safeBook)
-                ?: error("Cannot create manga directory")
-            // createBitmap(src, 0,0,W,H) 覆蓋整張時會回傳同一物件；用完別 recycle 掉呼叫端還要用的 bitmap。
-            val cropped = Bitmap.createBitmap(bitmap, left, top, w, h)
-            val file = mangaDir.findFile(COVER_NAME)?.takeIf { it.isFile }
-                ?: mangaDir.createFile(COVER_NAME)
-                ?: error("Cannot create cover file")
-            openTruncating(file).use { cropped.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            if (cropped != bitmap && !cropped.isRecycled) cropped.recycle()
-            file.uri.toString()
-        }.getOrNull()
+        try {
+            val jpegBytes = encodeCoverJpeg(bitmap, left, top, w, h)
+            check(jpegBytes.size <= MAX_CAPTURE_COVER_BYTES) {
+                "Encoded cover exceeds maximum size ($MAX_CAPTURE_COVER_BYTES bytes)"
+            }
+            withCaptureBookLock(target.folderName) {
+                val base = storageManager.getLocalSourceDirectory()
+                    ?: error("Local source directory unavailable")
+                val mangaDir = target.directory(base, create = true) ?: error("Cannot create manga directory")
+                val existing = LocalChapterStorage.findExistingFileStrict(
+                    mangaDir,
+                    COVER_NAME,
+                    allowDotFile = false,
+                    message = "Invalid cover file",
+                )
+                val previousBytes = existing?.let { old -> readBoundedCaptureCoverBytes(mangaDir, old) }
+                val target = existing
+                    ?: LocalChapterStorage.createNewContainedFile(mangaDir, COVER_NAME, allowDotFile = false)
+                    ?: error("Cannot create cover file")
+                try {
+                    openTruncating(mangaDir, target, COVER_NAME).use { it.write(jpegBytes) }
+                    val written = readBoundedCaptureCoverBytes(mangaDir, target)
+                    check(written.contentEquals(jpegBytes)) { "Could not verify saved cover" }
+                } catch (failure: Throwable) {
+                    if (failure !is VirtualMachineError) {
+                        val cleanup = runCatching {
+                            if (previousBytes != null) {
+                                openTruncating(mangaDir, target, COVER_NAME).use { it.write(previousBytes) }
+                            } else if (existing == null) {
+                                LocalChapterStorage.deleteContainedFile(
+                                    mangaDir,
+                                    target,
+                                    COVER_NAME,
+                                    allowDotFile = false,
+                                )
+                            }
+                        }.exceptionOrNull()
+                        if (cleanup != null && cleanup !== failure) failure.addSuppressed(cleanup)
+                    }
+                    throw failure
+                }
+                target.uri.toString()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encodeCoverJpeg(bitmap: Bitmap, left: Int, top: Int, w: Int, h: Int): ByteArray {
+        // createBitmap(src, 0,0,W,H) 覆蓋整張時會回傳同一物件；用完別 recycle 掉呼叫端還要用的 bitmap。
+        val cropped = Bitmap.createBitmap(bitmap, left, top, w, h)
+        try {
+            val rgb = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
+            try {
+                rgb.density = cropped.density
+                val canvas = Canvas(rgb)
+                canvas.drawColor(Color.WHITE)
+                val bounds = Rect(0, 0, cropped.width, cropped.height)
+                canvas.drawBitmap(cropped, bounds, bounds, null)
+                return ByteArrayOutputStream().use { out ->
+                    check(rgb.compress(Bitmap.CompressFormat.JPEG, 90, out)) { "Cannot encode cover JPEG" }
+                    out.toByteArray().also { check(it.isNotEmpty()) { "Encoded cover JPEG is empty" } }
+                }
+            } finally {
+                if (!rgb.isRecycled) rgb.recycle()
+            }
+        } finally {
+            if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
+        }
     }
 
     /** 找該書已存的封面 uri（`<local>/<safeBook>/cover.jpg`）供重進「新漫畫」panel 時顯示縮圖；沒有回 null。 */
     suspend fun findCoverUri(book: String): String? = withIOContext {
-        val safeBook = DiskUtil.buildValidFilename(book.trim())
-        if (safeBook.isEmpty()) return@withIOContext null
+        val target = targetBook(book)
+        if (target.title.isEmpty()) return@withIOContext null
         runCatching {
             storageManager.getLocalSourceDirectory()
-                ?.findFile(safeBook)?.takeIf { it.isDirectory }
+                ?.let { target.directory(it) }
                 ?.findFile(COVER_NAME)?.takeIf { it.isFile }
                 ?.uri?.toString()
         }.getOrNull()
     }
 
     /**
-     * 記漫畫來源網址到**書名夾根**的 [MANGA_META_FILE]（供日後「繼續擷取」開回原站；這批只寫、不接讀取入口）。
+     * 記漫畫來源網址到**書名夾根**的 [MANGA_META_FILE]，供「繼續擷取」開回原站。
      * fire-and-forget（IO thread）；書名夾不存在就建。[url] 空白＝不寫（不建空夾）。
      */
     fun writeMangaMeta(book: String, url: String?) {
-        val trimmed = url?.trim().orEmpty()
-        // about:blank／空白＝不是有效來源網址，寫了會讓「繼續擷取」開回 about:blank（等於沒修）。
-        if (trimmed.isEmpty() || trimmed == "about:blank") return
-        val safeBook = DiskUtil.buildValidFilename(book.trim())
-        if (safeBook.isEmpty()) return
+        val safeUrl = sanitizeCaptureWebUrl(url) ?: return
+        val target = targetBook(book)
+        if (target.title.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val base = storageManager.getLocalSourceDirectory() ?: return@launch
-                val mangaDir = base.findFile(safeBook)?.takeIf { it.isDirectory }
-                    ?: base.createDirectory(safeBook)
-                    ?: return@launch
-                writeMangaMeta(context, mangaDir, trimmed)
+                withCaptureBookLock(target.folderName) {
+                    val mangaDir = target.directory(base, create = true)
+                        ?: return@withCaptureBookLock
+                    writeMangaMeta(context, mangaDir, safeUrl)
+                }
             }
         }
     }
 
     /** 讀某書記下的來源網址（下批「繼續擷取」用；這批先建好、不接入口）。找不到回 null。 */
     suspend fun readMangaMeta(book: String): String? = withIOContext {
-        val safeBook = DiskUtil.buildValidFilename(book.trim())
-        if (safeBook.isEmpty()) return@withIOContext null
+        val target = targetBook(book)
+        if (target.title.isEmpty()) return@withIOContext null
         runCatching {
             storageManager.getLocalSourceDirectory()
-                ?.findFile(safeBook)?.takeIf { it.isDirectory }
-                ?.let { readMangaMeta(it) }
+                ?.let { target.directory(it) }
+                ?.let { withCaptureBookLock(target.folderName) { readMangaMeta(context, it) } }
         }.getOrNull()
     }
 
@@ -920,6 +1043,7 @@ class CaptureViewModel(
             // 自動翻頁：派送點擊後「還在等新頁」的截止時刻（null＝沒在等）＋連續無效點擊次數。
             var tapDeadline: Long? = null
             var idleTaps = 0
+            var tapExtensions = 0
             // 迴圈自己停下來（截滿頁數 / 點了沒反應 / 存檔失敗）→ finally 把它落進 state 給畫面層進確認頁。
             var stopReason: CaptureStopReason? = null
             var stopDetail: CaptureSaveError? = null
@@ -957,7 +1081,8 @@ class CaptureViewModel(
                     // 若其實已經變了（新頁還在載 / 還沒穩定）就只延長等待、**絕不重點**（重點會直接跳掉一頁）。
                     val deadline = tapDeadline
                     if (autoTap != null && deadline != null && SystemClock.elapsedRealtime() > deadline) {
-                        if (changed) {
+                        if (changed && notRejected && tapExtensions < CAPTURE_MAX_TAP_EXTENSIONS) {
+                            tapExtensions++
                             tapDeadline = SystemClock.elapsedRealtime() + CAPTURE_TAP_GRACE_MS
                         } else {
                             idleTaps++
@@ -966,6 +1091,7 @@ class CaptureViewModel(
                                 break
                             }
                             // 還沒到上限＝再點一次（第一次可能剛好沒點中 / 頁面沒反應）。
+                            tapExtensions = 0
                             tapDeadline = dispatchAutoTap(autoTap, tapDelay)
                             prev = null // 重點後重建穩定基準
                             delay(CAPTURE_INTERVAL_MS)
@@ -1028,6 +1154,7 @@ class CaptureViewModel(
                         // 這一頁是真的翻過來的 ⇒ 自動翻頁的「無效點擊」計數歸零。
                         tapDeadline = null
                         idleTaps = 0
+                        tapExtensions = 0
                         delay(CAPTURE_PAUSE_MS)
                         _continuous.update { it.copy(justCapturedPage = null) }
                         // ★ 停止條件①：截滿使用者填的本話頁數 → 自動停（畫面層進確認頁）。
@@ -1131,16 +1258,24 @@ class CaptureViewModel(
 
     /** 把 [FrameGrabber] 的 callback 包成 suspend；在主執行緒發起（讀 view 屬性 / fallback draw 需主執行緒）。 */
     private suspend fun grabFrame(grabber: FrameGrabber): Bitmap? = withUIContext {
-        awaitOwnedCaptureBitmap(grabber)
+        try {
+            awaitOwnedCaptureBitmap(grabber)
+        } catch (cancelled: CancellationException) {
+            (grabber as? CancellableFrameGrabber)?.cancelPending()
+            throw cancelled
+        }
     }
 
     /** 把整張 [bitmap] 縮成 [THUMB_SIZE]² 灰階亮度陣列（0–255）；縮圖及時 recycle、不動原圖。 */
     private fun thumbLuma(bitmap: Bitmap): IntArray {
         val scaled = Bitmap.createScaledBitmap(bitmap, THUMB_SIZE, THUMB_SIZE, true)
         val px = IntArray(THUMB_SIZE * THUMB_SIZE)
-        scaled.getPixels(px, 0, THUMB_SIZE, 0, 0, THUMB_SIZE, THUMB_SIZE)
-        // createScaledBitmap 目標尺寸==原尺寸時會回傳同一物件；此處縮到 32² 幾乎不可能相等，仍防禦性判斷。
-        if (scaled != bitmap && !scaled.isRecycled) scaled.recycle()
+        try {
+            scaled.getPixels(px, 0, THUMB_SIZE, 0, 0, THUMB_SIZE, THUMB_SIZE)
+        } finally {
+            // createScaledBitmap 目標尺寸==原尺寸時會回傳同一物件；此處縮到 32² 幾乎不可能相等，仍防禦性判斷。
+            if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+        }
         return IntArray(px.size) { i ->
             val c = px[i]
             val r = (c shr 16) and 0xFF
@@ -1176,49 +1311,32 @@ class CaptureViewModel(
      * I/O 全在 IO thread；SAF 走 ContentResolver "wt" 截斷寫（file:// 用一般串流）。
      */
     suspend fun saveCapture(bitmap: Bitmap, url: String?): CaptureSaveResult = withIOContext {
-        val book = bookName.trim()
-        val chapter = chapterName.trim()
-        if (book.isEmpty() || chapter.isEmpty()) {
+        val target = book
+        val targetChapter = chapter
+        if (target.title.isEmpty() || targetChapter.title.isEmpty()) {
             return@withIOContext CaptureSaveResult.MissingName
         }
         runCatching {
             val base = storageManager.getLocalSourceDirectory()
                 ?: throw CaptureSaveException(CaptureSaveError.NO_STORAGE)
-            val safeBook = DiskUtil.buildValidFilename(book)
-            val safeChapter = DiskUtil.buildValidFilename(chapter)
-            val mangaDir = base.findFile(safeBook)?.takeIf { it.isDirectory }
-                ?: base.createDirectory(safeBook)
-                ?: throw CaptureSaveException(CaptureSaveError.MANGA_DIR)
-            val chapterDir = mangaDir.findFile(safeChapter)?.takeIf { it.isDirectory }
-                ?: mangaDir.createDirectory(safeChapter)
-                ?: throw CaptureSaveException(CaptureSaveError.CHAPTER_DIR)
+            val safeBook = target.folderName
+            val safeChapter = targetChapter.folderName
+            editCapturedChapter(safeBook, safeChapter) {
+                val mangaDir = target.directory(base, create = true)
+                    ?: throw CaptureSaveException(CaptureSaveError.MANGA_DIR)
+                val chapterDir = targetChapter.directory(mangaDir, create = true)
+                    ?: throw CaptureSaveException(CaptureSaveError.CHAPTER_DIR)
+                val page = pageTranslator.capturePageSlots(chapterDir).nextPageNumber()
+                val name = "%03d.png".format(Locale.US, page)
+                val file = writeNewCapture(chapterDir, name, bitmap, url)
+                updateMetaUrl(chapterDir, name.substringBeforeLast('.'), url)
+                // ★ 安全網（件 1）：確保**漫畫層** meta（.yakuyomi_manga）存在——供日後「繼續擷取」開回原站。
+                // 不再只靠「新漫畫 panel 按確定」那一條（continue-capture 帶著書名進來根本不開該 panel、就漏寫）；
+                // 只在缺檔且有有效網址時補寫（write-if-absent，保留 panel 當初記的目錄/首頁網址）。
+                ensureMangaMeta(context, mangaDir, url)
 
-            val page = nextPageNumber(chapterDir)
-            val name = "%03d.png".format(page)
-            // Never truncate a page that was already present when allocating this capture.
-            if (chapterDir.findFile(name) != null) throw CaptureSaveException(CaptureSaveError.WRITE)
-            val file = chapterDir.createFile(name)
-                ?: throw CaptureSaveException(CaptureSaveError.WRITE)
-            // A provider returning an unexpected handle does not establish ownership of it.
-            check(file.name == name && file.isFile) { "Unexpected captured page name" }
-            // 依該站的「去頭去尾」設定裁掉上下（沒設定＝原樣存）。
-            try {
-                writePage(file, bitmap, url)
-            } catch (failure: Throwable) {
-                // Only the newly allocated handle belongs to this attempt. Keep earlier pages,
-                // and keep the original failure even if the provider refuses cleanup.
-                runCatching {
-                    check(file.delete()) { "Cannot remove incomplete captured page" }
-                }.onFailure { cleanupFailure -> failure.addSuppressed(cleanupFailure) }
-                throw failure
+                CaptureSaveResult.Saved(page, file.uri.toString())
             }
-            updateMetaUrl(chapterDir, page, url)
-            // ★ 安全網（件 1）：確保**漫畫層** meta（.yakuyomi_manga）存在——供日後「繼續擷取」開回原站。
-            // 不再只靠「新漫畫 panel 按確定」那一條（continue-capture 帶著書名進來根本不開該 panel、就漏寫）；
-            // 只在缺檔且有有效網址時補寫（write-if-absent，保留 panel 當初記的目錄/首頁網址）。
-            ensureMangaMeta(mangaDir, url)
-
-            CaptureSaveResult.Saved(page, file.uri.toString())
         }.getOrElse {
             if (it is CancellationException) throw it
             it.toCaptureFailure()
@@ -1227,7 +1345,7 @@ class CaptureViewModel(
 
     /**
      * 重截：覆蓋既有頁 [pageName]（如 `003.png`）並更新其在整章 meta（`.yakuyomi_meta.json`）記的網址。
-     * 不新增頁碼、不掃 next。章夾用已 sanitise 的 [safeBook] / [safeChapter] 定位；找不到章夾＝失敗。
+     * 不新增頁碼、不掃 next。[safeBook] / [safeChapter] identify the previously saved chapter.
      */
     suspend fun saveReCapture(
         bitmap: Bitmap,
@@ -1239,24 +1357,24 @@ class CaptureViewModel(
         try {
             val base = storageManager.getLocalSourceDirectory()
                 ?: throw CaptureSaveException(CaptureSaveError.NO_STORAGE)
-            val mangaDir = base.findFile(safeBook)?.takeIf { it.isDirectory }
+            val mangaDir = LocalChapterStorage.findContainedDirectory(base, safeBook, allowDotFile = false)
                 ?: throw CaptureSaveException(CaptureSaveError.MANGA_DIR)
-            val chapterDir = mangaDir.findFile(safeChapter)?.takeIf { it.isDirectory }
+            val chapterDir = LocalChapterStorage.findContainedDirectory(mangaDir, safeChapter, allowDotFile = false)
                 ?: throw CaptureSaveException(CaptureSaveError.CHAPTER_DIR)
 
-            val file = chapterDir.findFile(pageName)?.takeIf { it.isFile && it.name == pageName }
-                ?: throw CaptureSaveException(CaptureSaveError.WRITE)
             val encoded = encodeReCapture(bitmap, url)
-            PageTranslator(context).replaceCapturedSource(chapterDir, pageName, encoded)
-
-            val page = pageName.substringBeforeLast('.').toIntOrNull() ?: 0
-            // URL metadata is best-effort; failure after a committed source must not report that
-            // the image replacement failed. Cancellation still propagates to the capture caller.
-            runCatching {
-                updateMetaUrl(chapterDir, page, url)
-                ensureMangaMeta(mangaDir, url)
-            }.onFailure { if (it is CancellationException) throw it }
-            CaptureSaveResult.Saved(page, file.uri.toString())
+            editCapturedChapter(safeBook, safeChapter) {
+                val pages = sortedCapturePages(requireNotNull(chapterDir.listFiles()))
+                val index = pages.indexOfFirst { it.name == pageName }
+                check(index >= 0) { "Existing capture page is missing" }
+                pageTranslator.replaceCapturedSource(chapterDir, pageName, encoded)
+                // The source is committed even if optional URL metadata cannot be stored.
+                runCatching {
+                    updateMetaUrl(chapterDir, pageName.substringBeforeLast('.'), url)
+                    ensureMangaMeta(context, mangaDir, url)
+                }.onFailure { if (it is CancellationException || it is Error) throw it }
+                CaptureSaveResult.Saved(index + 1, pages[index].uri.toString())
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -1264,75 +1382,81 @@ class CaptureViewModel(
         }
     }
 
-    /**
-     * 插入：在 [insertAtPage] 位置插一張新截圖。先把該章夾內頁碼 >= [insertAtPage] 的既有頁圖（含 legacy `.url`）
-     * 由**尾端往前逐一 +1** 改名騰位（降序處理 → 目標名恆空、不覆蓋），並把整章 meta 內 key >= [insertAtPage]
-     * 的網址同步 +1 搬位、放入新頁 [url]，最後存新截頁 `%03d.png`.format(insertAtPage)。
-     * null-safe、只碰該章夾；找不到章夾＝失敗。頁碼可能留下與插入前一致的間隙，交由確認頁儲存時的 renumber 收斂成連續。
-     */
+    /** Insert in reader order without renaming other pages or their stored translations. */
     suspend fun saveInsert(
         bitmap: Bitmap,
         url: String?,
         safeBook: String,
         safeChapter: String,
         insertAtPage: Int,
+    ): CaptureSaveResult = saveInsert(bitmap, url, safeBook, safeChapter, insertAtPage, null, true)
+
+    suspend fun saveInsert(
+        bitmap: Bitmap,
+        url: String?,
+        safeBook: String,
+        safeChapter: String,
+        insertAtPage: Int,
+        anchorName: String?,
+        before: Boolean,
     ): CaptureSaveResult = withIOContext {
         runCatching {
             val base = storageManager.getLocalSourceDirectory()
                 ?: throw CaptureSaveException(CaptureSaveError.NO_STORAGE)
-            val mangaDir = base.findFile(safeBook)?.takeIf { it.isDirectory }
+            val mangaDir = LocalChapterStorage.findContainedDirectory(base, safeBook, allowDotFile = false)
                 ?: throw CaptureSaveException(CaptureSaveError.MANGA_DIR)
-            val chapterDir = mangaDir.findFile(safeChapter)?.takeIf { it.isDirectory }
+            val chapterDir = LocalChapterStorage.findContainedDirectory(mangaDir, safeChapter, allowDotFile = false)
                 ?: throw CaptureSaveException(CaptureSaveError.CHAPTER_DIR)
 
-            // 騰位：頁碼 >= insertAtPage 的圖（含 legacy .url sidecar）皆 +1，降序（尾端先）避免改名撞到既有目標名。
-            // meta 檔（.yakuyomi_meta.json）basename 非數字 → 不被此迴圈掃到、不會被誤改名。
-            chapterDir.listFiles().orEmpty()
-                .filter { !it.isDirectory }
-                .mapNotNull { f ->
-                    val name = f.name.orEmpty()
-                    val n = name.substringBeforeLast('.').toIntOrNull()
-                    if (n != null && n >= insertAtPage) Triple(n, f, name) else null
+            editCapturedChapter(safeBook, safeChapter) {
+                val files = requireNotNull(chapterDir.listFiles())
+                val pages = sortedCapturePages(files).map { requireNotNull(it.name) }
+                val index = if (anchorName == null) {
+                    (insertAtPage - 1).also { require(it in 0..pages.size) }
+                } else {
+                    val anchor = pages.indexOf(anchorName)
+                    check(anchor >= 0) { "Selected capture page was removed" }
+                    if (before) anchor else anchor + 1
                 }
-                .sortedByDescending { it.first }
-                .forEach { (n, f, name) ->
-                    renameOrCopyFile(chapterDir, f, "%03d.%s".format(n + 1, name.substringAfterLast('.', "png")))
+                val slots = pageTranslator.capturePageSlots(chapterDir, files)
+                val left = pages.getOrNull(index - 1)
+                val right = pages.getOrNull(index)
+                // Numeric filenames belong to continuous capture and its session-discard list.
+                val name = if (pages.isEmpty()) {
+                    "%03d.png".format(Locale.US, slots.nextPageNumber())
+                } else {
+                    insertedCaptureName(left, right, slots::reserved)
                 }
-
-            // meta 同步騰位：key >= insertAtPage 的網址 +1 搬位，再放入新頁 url。
-            val meta = readMeta(chapterDir)
-            val shifted = mutableMapOf<String, String>()
-            for ((key, u) in meta) {
-                val n = key.toIntOrNull()
-                if (n != null && n >= insertAtPage) shifted["%03d".format(n + 1)] = u else shifted[key] = u
+                val file = writeNewCapture(chapterDir, name, bitmap, url)
+                updateMetaUrl(chapterDir, name.substringBeforeLast('.'), url)
+                ensureMangaMeta(context, mangaDir, url)
+                CaptureSaveResult.Saved(index + 1, file.uri.toString())
             }
-            val trimmedUrl = url?.trim().orEmpty()
-            val insertKey = "%03d".format(insertAtPage)
-            if (trimmedUrl.isNotEmpty()) shifted[insertKey] = trimmedUrl else shifted.remove(insertKey)
-            writeMeta(context, chapterDir, shifted)
-
-            val name = "%03d.png".format(insertAtPage)
-            val file = chapterDir.findFile(name)
-                ?: chapterDir.createFile(name)
-                ?: throw CaptureSaveException(CaptureSaveError.WRITE)
-            writePage(file, bitmap, url)
-
-            // 安全網同 [saveCapture]：純靠插入補頁的書也要有漫畫層 meta。
-            ensureMangaMeta(mangaDir, url)
-            CaptureSaveResult.Saved(insertAtPage, file.uri.toString())
         }.getOrElse { it.toCaptureFailure() }
     }
 
-    /** 改名；[UniFile.renameTo] 失敗（回 false / 丟例外）→ 退回 copy 到新名 + 刪舊檔。 */
-    private fun renameOrCopyFile(dir: UniFile, file: UniFile, newName: String) {
-        if (runCatching { file.renameTo(newName) }.getOrDefault(false)) return
-        val dest = dir.createFile(newName) ?: return
-        runCatching {
-            file.openInputStream().use { input ->
-                dest.openOutputStream().use { output -> input.copyTo(output) }
+    private fun writeNewCapture(chapterDir: UniFile, name: String, bitmap: Bitmap, url: String?): UniFile {
+        if (chapterDir.findFile(name) != null) throw CaptureSaveException(CaptureSaveError.WRITE)
+        val file = LocalChapterStorage.createNewContainedFile(chapterDir, name, allowDotFile = false)
+            ?: throw CaptureSaveException(CaptureSaveError.WRITE)
+        // A provider returning an unexpected handle does not establish ownership of it.
+        check(file.name == name && file.isFile) { "Unexpected captured page name" }
+        // 依該站的「去頭去尾」設定裁掉上下（沒設定＝原樣存）。
+        try {
+            writePage(chapterDir, file, name, bitmap, url)
+        } catch (failure: Throwable) {
+            // Only the newly allocated handle belongs to this attempt. Keep earlier pages,
+            // and keep the original failure even if the provider refuses cleanup.
+            if (failure !is VirtualMachineError) {
+                runCatching {
+                    check(LocalChapterStorage.deleteContainedFile(chapterDir, file, name, allowDotFile = false)) {
+                        "Cannot remove incomplete captured page"
+                    }
+                }.onFailure { cleanupFailure -> failure.addSuppressed(cleanupFailure) }
             }
-            file.delete()
+            throw failure
         }
+        return file
     }
 
     /**
@@ -1340,46 +1464,24 @@ class CaptureViewModel(
      * （`%03d`.format(page)）→ 整檔截斷回寫。[url] 為 null/空白＝該頁不記（既有記錄一併移除）。
      * best-effort（[writeMeta] 內建吞例外），取不到網址不影響存圖。
      */
-    private fun updateMetaUrl(chapterDir: UniFile, page: Int, url: String?) {
-        val map = readMeta(chapterDir)
-        val key = "%03d".format(page)
-        val trimmed = url?.trim().orEmpty()
-        if (trimmed.isEmpty()) map.remove(key) else map[key] = trimmed
-        writeMeta(context, chapterDir, map)
+    private fun updateMetaUrl(chapterDir: UniFile, key: String, url: String?) {
+        updateMetaUrls(context, chapterDir, mapOf(key to url))
     }
 
-    /**
-     * 缺**有效內容**就補寫漫畫層 meta：[mangaDir]＝書名夾。[url] 為有效來源網址時，**讀得到既有的有效 url 才 skip**，
-     * 否則覆寫（保留「新漫畫 panel」當初記的首頁/目錄網址，不被逐頁的深層網址覆蓋）。best-effort、吞例外。
-     *
-     * ★ 為何不是「檔在不在」（2026-07 修）：舊版寫過 `{"url":"about:blank"}` 的檔（或被 LocalSource 刪到只剩空殼、
-     * 內容壞掉的檔）永遠通不過驗證卻擋住補寫 → 那本書的「繼續擷取」永遠修不回來。改成看內容。
-     */
-    private fun ensureMangaMeta(mangaDir: UniFile, url: String?) {
-        val trimmed = url?.trim().orEmpty()
-        if (trimmed.isEmpty() || trimmed == "about:blank") return
-        runCatching {
-            // 頂層 readMangaMeta(UniFile)：新檔名優先、讀到舊檔名會順手 migrate；回 null＝沒有有效來源網址。
-            if (readMangaMeta(mangaDir) != null) return
-            writeMangaMeta(context, mangaDir, trimmed)
-        }
-    }
+    private val pageTranslator by lazy { PageTranslator(context) }
 
-    private fun nextPageNumber(chapterDir: UniFile): Int {
-        val pages = chapterDir.listFiles() ?: throw CaptureSaveException(CaptureSaveError.WRITE)
-        return (pages.mapNotNull { it.name?.substringBeforeLast('.')?.toIntOrNull() }.maxOrNull() ?: 0) + 1
-    }
-
-    // 覆寫用截斷串流：SAF DocumentFile 走 ContentResolver "wt"（避免 DocumentFile "w" 不截斷留舊尾）；
-    // file:// 用一般 openOutputStream（FileOutputStream 本就截斷、且 "wt" 對 file:// 不落地）。新建檔通常為空、
-    // 截斷與否無差，但沿用 PageTranslator 同一套規則保持一致、對重進畫面重存同名也安全。
-    private fun openTruncating(f: UniFile): OutputStream =
-        if (f.uri.scheme == "file") {
-            f.openOutputStream()
-        } else {
-            checkNotNull(context.contentResolver.openOutputStream(f.uri, "wt")) {
-                "Cannot open output stream for ${f.uri}"
-            }
+    // 覆寫用截斷串流：經 LocalChapterStorage 驗證包含關係與 NOFOLLOW_LINKS（file://）或 SAF "wt"。
+    private fun openTruncating(parent: UniFile, f: UniFile, expectedName: String): OutputStream =
+        checkNotNull(
+            LocalChapterStorage.openTruncatingOutputStream(
+                context,
+                parent,
+                f,
+                expectedName = expectedName,
+                allowDotFile = false,
+            ),
+        ) {
+            "Cannot open output stream for ${f.uri}"
         }
 }
 
@@ -1582,7 +1684,7 @@ fun formatCaptureChapterName(value: Double): String {
     val rounded = (value * 10.0).roundToLong() / 10.0
     val intPart = floor(rounded).toInt()
     val frac = ((rounded - intPart) * 10).roundToInt().coerceIn(0, 9)
-    val intStr = if (intPart < 100) "%02d".format(intPart) else intPart.toString()
+    val intStr = if (intPart < 100) "%02d".format(Locale.US, intPart) else intPart.toString()
     return if (frac == 0) intStr else "$intStr.$frac"
 }
 
@@ -1639,6 +1741,27 @@ sealed interface CaptureSaveResult {
     data class Failed(val reason: CaptureSaveError, val message: String? = null) : CaptureSaveResult
 }
 
+internal fun readBoundedCaptureCoverBytes(parent: UniFile, file: UniFile): ByteArray {
+    LocalChapterStorage.requireContainedFile(
+        parent,
+        file,
+        expectedName = COVER_NAME,
+        allowDotFile = false,
+        message = "Invalid cover file",
+    )
+    val expected = file.length()
+    if (expected > MAX_CAPTURE_COVER_BYTES) {
+        throw IOException("Cover exceeds maximum size ($MAX_CAPTURE_COVER_BYTES bytes)")
+    }
+    val input = LocalChapterStorage.openInputStreamNoFollow(file)
+        ?: throw IOException("Cannot open cover file")
+    return input.use { LocalSource.readBoundedMetadataBytes(it, MAX_CAPTURE_COVER_BYTES) }.also { bytes ->
+        check(expected <= 0L || bytes.size.toLong() == expected) { "Incomplete existing cover read" }
+    }
+}
+
 /** 例外 → 存檔結果：本檔丟的 [CaptureSaveException] 帶原因，其餘（IO/SAF 例外）一律歸到寫入失敗。 */
-private fun Throwable.toCaptureFailure(): CaptureSaveResult.Failed =
-    CaptureSaveResult.Failed((this as? CaptureSaveException)?.reason ?: CaptureSaveError.WRITE, message)
+internal fun Throwable.toCaptureFailure(): CaptureSaveResult.Failed {
+    if (this is CancellationException || this is Error) throw this
+    return CaptureSaveResult.Failed((this as? CaptureSaveException)?.reason ?: CaptureSaveError.WRITE, message)
+}

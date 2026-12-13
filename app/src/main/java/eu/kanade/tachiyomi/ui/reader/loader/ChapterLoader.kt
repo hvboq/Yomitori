@@ -9,6 +9,11 @@ import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.withLock
 import mihon.core.archive.archiveReader
 import mihon.core.archive.epubReader
 import tachiyomi.core.common.i18n.stringResource
@@ -35,6 +40,9 @@ class ChapterLoader(
     private val source: Source,
 ) {
 
+    /** The source already bound to this reader, without a new SourceManager lookup. */
+    internal val sourceForDiagnostics: Source get() = source
+
     // 即時翻譯（reader 邊讀邊翻）所需：偏好（開關 + 分類過濾）+ 常駐引擎服務（就緒檢查）。Injekt 取 process singleton。
     private val translationPreferences: TranslationPreferences = Injekt.get()
     private val translationEngineService: TranslationEngineService = Injekt.get()
@@ -44,47 +52,34 @@ class ChapterLoader(
     private val getCategories: GetCategories = Injekt.get()
 
     /**
-     * Assigns the chapter's page loader and loads the its pages. Returns immediately if the chapter
-     * is already loaded.
+     * Publishes a loader together with its validated pages. Concurrent requests reuse a successful load.
      */
-    suspend fun loadChapter(chapter: ReaderChapter) {
-        if (chapterIsReady(chapter)) {
-            return
-        }
-
-        chapter.state = ReaderChapter.State.Loading
-        withIOContext {
-            logcat { "Loading pages for ${chapter.chapter.name}" }
+    suspend fun loadChapter(chapter: ReaderChapter, requireReference: Boolean = false) {
+        val generation = chapter.captureLoadGeneration(requireReference)
+        chapter.loadMutex.withLock {
+            var candidate: PageLoader? = null
             try {
-                val loader = getPageLoader(chapter)
-                chapter.pageLoader = loader
-
-                val pages = loader.getPages()
-                    .onEach { it.chapter = chapter }
-
-                if (pages.isEmpty()) {
-                    throw Exception(context.stringResource(MR.strings.page_list_empty_error))
-                }
-
-                // If the chapter is partially read, set the starting page to the last the user read
-                // otherwise use the requested page.
-                if (!chapter.chapter.read) {
-                    chapter.requestedPage = chapter.chapter.last_page_read
-                }
-
-                chapter.state = ReaderChapter.State.Loaded(pages)
+                // Releasing the chapter can cancel page enumeration independently of the caller.
+                val pages = coroutineScope {
+                    if (!chapter.beginLoad(generation, coroutineContext.job)) return@coroutineScope null
+                    withIOContext {
+                        logcat { "Loading pages for ${chapter.chapter.name}" }
+                        val loader = getPageLoader(chapter)
+                        candidate = loader
+                        ensureActive()
+                        val pages = loader.getPages().onEach { it.chapter = chapter }
+                        if (pages.isEmpty()) throw Exception(context.stringResource(MR.strings.page_list_empty_error))
+                        pages
+                    }
+                } ?: return
+                currentCoroutineContext().ensureActive()
+                chapter.publishPages(generation, checkNotNull(candidate), pages)
             } catch (e: Throwable) {
-                chapter.state = ReaderChapter.State.Error(e)
+                runCatching { candidate?.recycle() }.exceptionOrNull()?.let(e::addSuppressed)
+                chapter.failLoad(generation, e)
                 throw e
             }
         }
-    }
-
-    /**
-     * Checks [chapter] to be loaded based on present pages and loader in addition to state.
-     */
-    private fun chapterIsReady(chapter: ReaderChapter): Boolean {
-        return chapter.state is ReaderChapter.State.Loaded && chapter.pageLoader != null
     }
 
     /**
@@ -111,7 +106,7 @@ class ChapterLoader(
                 downloadManager,
                 downloadProvider,
             )
-            source is LocalSource -> source.getFormat(chapter.chapter).let { format ->
+            source is LocalSource -> source.getFormat(chapter.chapter, manga.url).let { format ->
                 when (format) {
                     is Format.Directory -> DirectoryPageLoader(format.file)
                     is Format.Archive -> ArchivePageLoader(format.file.archiveReader(context))
@@ -124,31 +119,28 @@ class ChapterLoader(
         }
         // HTTP image prefetch remains HTTP-only. The wrapper may capture/translate only a page
         // explicitly selected by ReaderViewModel, and never registers a downloaded chapter.
-        if (base is HttpPageLoader) {
-            return OnlineTranslatedPageLoader(base, chapter, manga, context)
-        }
-        // Complete downloaded chapters retain the managed whole-chapter translation path.
-        return if (shouldTranslateLive(chapter, isDownloaded)) {
-            TranslatingPageLoader(base, chapter, manga, source, downloadProvider, translationManager)
-        } else {
-            base
+        return try {
+            when {
+                base is HttpPageLoader -> OnlineTranslatedPageLoader(base, chapter, manga, context)
+                // Downloaded HTTP pages translate only after page selection.
+                source is HttpSource -> base
+                shouldTranslateLive(chapter, isDownloaded) ->
+                    TranslatingPageLoader(base, chapter, manga, source, downloadProvider, translationManager)
+                else -> base
+            }
+        } catch (e: Throwable) {
+            runCatching(base::recycle).exceptionOrNull()?.let(e::addSuppressed)
+            throw e
         }
     }
 
     /**
-     * 是否該對這章「即時翻譯」（reader 邊讀邊翻）。**只包已下載章**，全部條件 AND：
-     *  - 章**已下載**（[isDownloaded]）。線上（未下載）章一律不包（見下）。
-     *  - 即時翻譯開關開（[TranslationPreferences.liveTranslate]）。
-     *  - 引擎就緒（[TranslationEngineService.isReady]＝key + 3 模型齊；**不再**綁「下載時翻譯章節」開關）。
-     *  - 本書的書庫分類通過「即時翻譯分類」過濾（包含/排除，鏡射下載新章分類；都不設＝全部）。
-     *  - 章**尚未**整章翻好（[TranslationManager.isTranslated]）；已翻好的章交給 [DownloadPageLoader] 直接吐已覆蓋的譯圖，
-     *    不必再即時翻一次（省 ~100MB 引擎 + 每頁推論）。
-     *
-     * Online pages use [OnlineTranslatedPageLoader] instead; this gate never starts a download.
-     *
-     * **分類過濾邏輯**抽成共用 helper [categoryAllowed]，與 [ReaderViewModel] 的線上判定共用同一份語義。
+     * Retain automatic managed chapter work for stored non-HTTP sources only. HTTP sources use
+     * page selection even after a loose chapter has been downloaded. Their archives require an
+     * explicit whole-chapter action because archive entries have no independently writable URI.
      */
     suspend fun shouldTranslateLive(chapter: ReaderChapter, isDownloaded: Boolean): Boolean {
+        if (source is HttpSource) return false
         if (!isDownloaded) return false
         if (!translationPreferences.translationMasterEnabled.get()) return false
         if (!translationPreferences.liveTranslate.get()) return false

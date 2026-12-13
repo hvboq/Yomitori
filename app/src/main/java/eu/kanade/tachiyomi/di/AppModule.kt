@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.saver.ImageSaver
 import eu.kanade.tachiyomi.data.track.TrackerManager
+import eu.kanade.tachiyomi.data.translation.MangaTranslationGlossaryStore
 import eu.kanade.tachiyomi.data.translation.ModelDownloadManager
 import eu.kanade.tachiyomi.data.translation.TranslationCache
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
@@ -137,6 +138,7 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { TranslationManager(app) }
         addSingletonFactory { ModelDownloadManager(app) }
         addSingletonFactory { TranslationCache(app) }
+        addSingletonFactory { MangaTranslationGlossaryStore(app.filesDir, get<Database>()) }
         addSingletonFactory { TranslationEngineService(app) }
         addSingletonFactory { TranslationStatsStore(app) }
 

@@ -11,15 +11,18 @@ import androidx.core.net.toUri
 import eu.kanade.presentation.webview.WebViewScreenContent
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.WebViewRequestPolicy
+import eu.kanade.tachiyomi.network.WebViewSourceHeaders
+import eu.kanade.tachiyomi.network.sanitizeUrlForLog
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
 import eu.kanade.tachiyomi.util.system.WebViewUtil
 import eu.kanade.tachiyomi.util.system.openInBrowser
-import eu.kanade.tachiyomi.util.system.toShareIntent
+import eu.kanade.tachiyomi.util.system.toWebLinkShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.view.setComposeContent
 import logcat.LogPriority
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.i18n.MR
@@ -58,10 +61,14 @@ class WebViewActivity : BaseActivity() {
         val url = intent.extras?.getString(URL_KEY) ?: return
         assistUrl = url
 
-        var headers = emptyMap<String, String>()
+        var sourceHeaders = WebViewSourceHeaders(
+            trustedOrigin = null,
+            userAgent = null,
+            sameOriginHeaders = emptyMap(),
+        )
         (sourceManager.get(intent.extras!!.getLong(SOURCE_KEY)) as? HttpSource)?.let { source ->
             try {
-                headers = source.headers.toMultimap().mapValues { it.value.getOrNull(0) ?: "" }
+                sourceHeaders = WebViewRequestPolicy.extractSourceHeaders(source.baseUrl, source.headers)
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e) { "Failed to build headers" }
             }
@@ -72,7 +79,9 @@ class WebViewActivity : BaseActivity() {
                 onNavigateUp = { finish() },
                 initialTitle = intent.extras?.getString(TITLE_KEY),
                 url = url,
-                headers = headers,
+                headers = sourceHeaders.sameOriginHeaders,
+                trustedOrigin = sourceHeaders.trustedOrigin,
+                userAgent = sourceHeaders.userAgent,
                 defaultUserAgentProvider = network::defaultUserAgentProvider,
                 onUrlChange = { assistUrl = it },
                 onShare = this::shareWebpage,
@@ -110,7 +119,7 @@ class WebViewActivity : BaseActivity() {
 
     private fun shareWebpage(url: String) {
         try {
-            startActivity(url.toUri().toShareIntent(this, type = "text/plain"))
+            url.toWebLinkShareIntent(this)?.let(::startActivity)
         } catch (e: Exception) {
             toast(e.message)
         }
@@ -121,8 +130,10 @@ class WebViewActivity : BaseActivity() {
     }
 
     private fun clearCookies(url: String) {
-        val cleared = network.cookieJar.remove(url.toHttpUrl())
-        logcat { "Cleared $cleared cookies for: $url" }
+        url.toHttpUrlOrNull()?.let { httpUrl ->
+            val cleared = network.cookieJar.remove(httpUrl)
+            logcat { "Cleared $cleared cookies for: ${sanitizeUrlForLog(httpUrl)}" }
+        }
     }
 
     companion object {

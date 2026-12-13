@@ -56,7 +56,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -72,7 +71,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -206,7 +204,7 @@ fun MangaActionRow(
         }
     }
 
-    Row(modifier = modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp)) {
+    Row(modifier = modifier.padding(start = 8.dp, top = 8.dp, end = 8.dp)) {
         MangaActionButton(
             title = if (favorite) {
                 stringResource(MR.strings.in_library)
@@ -641,6 +639,46 @@ private fun descriptionAnnotator(loadImages: Boolean, linkStyle: SpanStyle) = re
     )
 }
 
+internal data class MangaSummaryLayoutMetrics(
+    val textClipHeightPx: Int,
+    val fadeHeightPx: Int,
+    val showFade: Boolean,
+    val chevronTopPx: Int,
+    val totalHeightPx: Int,
+)
+
+internal fun computeMangaSummaryLayout(
+    shrunkHeightPx: Int,
+    actualHeightPx: Int,
+    chevronTopSpacingPx: Int,
+    chevronHeightPx: Int,
+    maxFadeHeightPx: Int,
+    animProgress: Float,
+): MangaSummaryLayoutMetrics {
+    val safeShrunk = shrunkHeightPx.coerceAtLeast(0)
+    val safeActual = actualHeightPx.coerceAtLeast(0)
+    val progress = animProgress.coerceIn(0f, 1f)
+    val collapsedTextHeight = minOf(safeActual, safeShrunk)
+    val textClipHeight = collapsedTextHeight +
+        ((safeActual - collapsedTextHeight) * progress).roundToInt()
+    val overflows = safeActual > textClipHeight
+    val fadeHeight = if (overflows) {
+        minOf(maxFadeHeightPx.coerceAtLeast(0), textClipHeight / 4)
+    } else {
+        0
+    }
+    val spacing = chevronTopSpacingPx.coerceAtLeast(0)
+    val chevronH = chevronHeightPx.coerceAtLeast(0)
+    val chevronTop = textClipHeight + spacing
+    return MangaSummaryLayoutMetrics(
+        textClipHeightPx = textClipHeight,
+        fadeHeightPx = fadeHeight,
+        showFade = fadeHeight > 0 && progress < 1f,
+        chevronTopPx = chevronTop,
+        totalHeightPx = chevronTop + chevronH,
+    )
+}
+
 @Composable
 private fun MangaSummary(
     description: String,
@@ -655,78 +693,99 @@ private fun MangaSummary(
         targetValue = if (expanded) 1f else 0f,
         label = "summary",
     )
-    var infoHeight by remember { mutableIntStateOf(0) }
-    Layout(
-        modifier = modifier.clipToBounds(),
-        contents = listOf(
-            {
-                Text(
-                    // Shows at least 3 lines if no notes
-                    // when there are notes show 6
-                    text = if (notes.isBlank()) "\n\n" else "\n\n\n\n\n",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            },
-            {
-                Column(
-                    modifier = Modifier.onSizeChanged { size ->
-                        infoHeight = size.height
-                    },
-                ) {
-                    MangaNotesSection(
-                        content = notes,
-                        expanded = expanded,
-                        onEditNotes = onEditNotesClicked,
+    val backgroundColor = MaterialTheme.colorScheme.background
+    Column(modifier = modifier) {
+        Layout(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds(),
+            contents = listOf(
+                {
+                    Text(
+                        // Shows at least 3 lines if no notes
+                        // when there are notes show 6
+                        text = if (notes.isBlank()) "\n\n" else "\n\n\n\n\n",
+                        style = MaterialTheme.typography.bodyMedium,
                     )
-                    SelectionContainer {
-                        MarkdownRender(
-                            content = description,
-                            modifier = Modifier.secondaryItemAlpha(),
-                            annotator = descriptionAnnotator(
-                                loadImages = loadImages,
-                                linkStyle = getMarkdownLinkStyle().toSpanStyle(),
-                            ),
-                            loadImages = loadImages,
+                },
+                {
+                    Column {
+                        MangaNotesSection(
+                            content = notes,
+                            expanded = expanded,
+                            onEditNotes = onEditNotesClicked,
                         )
+                        SelectionContainer {
+                            MarkdownRender(
+                                content = description,
+                                modifier = Modifier.secondaryItemAlpha(),
+                                annotator = descriptionAnnotator(
+                                    loadImages = loadImages,
+                                    linkStyle = getMarkdownLinkStyle().toSpanStyle(),
+                                ),
+                                loadImages = loadImages,
+                            )
+                        }
                     }
-                }
-            },
-            {
-                val colors = listOf(Color.Transparent, MaterialTheme.colorScheme.background)
-                Box(
-                    modifier = Modifier.background(Brush.verticalGradient(colors = colors)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val image = AnimatedImageVector.animatedVectorResource(R.drawable.anim_caret_down)
-                    Icon(
-                        painter = rememberAnimatedVectorPainter(image, !expanded),
-                        contentDescription = stringResource(
-                            if (expanded) MR.strings.manga_info_collapse else MR.strings.manga_info_expand,
-                        ),
-                        tint = MaterialTheme.colorScheme.onBackground,
-                        modifier = Modifier.background(Brush.radialGradient(colors = colors.asReversed())),
+                },
+                {
+                    val fadeColors = listOf(
+                        Color.Transparent,
+                        backgroundColor.copy(alpha = 0.85f * (1f - animProgress)),
                     )
-                }
-            },
-        ),
-    ) { (shrunk, actual, scrim), constraints ->
-        val shrunkHeight = shrunk.single()
-            .measure(constraints)
-            .height
-        val heightDelta = infoHeight - shrunkHeight
-        val scrimHeight = 24.dp.roundToPx()
+                    Box(
+                        modifier = Modifier.background(Brush.verticalGradient(colors = fadeColors)),
+                    )
+                },
+            ),
+        ) { (shrunk, actual, fade), constraints ->
+            val shrunkHeight = shrunk.single()
+                .measure(constraints.copy(minHeight = 0))
+                .height
+            val actualPlaceable = actual.single()
+                .measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+            val metrics = computeMangaSummaryLayout(
+                shrunkHeightPx = shrunkHeight,
+                actualHeightPx = actualPlaceable.height,
+                chevronTopSpacingPx = 0,
+                chevronHeightPx = 0,
+                maxFadeHeightPx = 12.dp.roundToPx(),
+                animProgress = animProgress,
+            )
+            val layoutWidth = if (constraints.hasBoundedWidth) {
+                constraints.maxWidth
+            } else {
+                actualPlaceable.width.coerceIn(constraints.minWidth, constraints.maxWidth)
+            }
+            val clipHeight = metrics.textClipHeightPx.coerceIn(constraints.minHeight, constraints.maxHeight)
+            val fadePlaceable = if (metrics.showFade && metrics.fadeHeightPx > 0) {
+                fade.single().measure(
+                    Constraints.fixed(width = layoutWidth, height = metrics.fadeHeightPx),
+                )
+            } else {
+                null
+            }
+            layout(layoutWidth, clipHeight) {
+                actualPlaceable.place(0, 0)
+                fadePlaceable?.place(0, (clipHeight - metrics.fadeHeightPx).coerceAtLeast(0))
+            }
+        }
 
-        val actualPlaceable = actual.single()
-            .measure(constraints)
-        val scrimPlaceable = scrim.single()
-            .measure(Constraints.fixed(width = constraints.maxWidth, height = scrimHeight))
-
-        val currentHeight = shrunkHeight + ((heightDelta + scrimHeight) * animProgress).roundToInt()
-        layout(constraints.maxWidth, currentHeight) {
-            actualPlaceable.place(0, 0)
-
-            val scrimY = currentHeight - scrimHeight
-            scrimPlaceable.place(0, scrimY)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp)
+                .height(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val image = AnimatedImageVector.animatedVectorResource(R.drawable.anim_caret_down)
+            Icon(
+                painter = rememberAnimatedVectorPainter(image, !expanded),
+                contentDescription = stringResource(
+                    if (expanded) MR.strings.manga_info_collapse else MR.strings.manga_info_expand,
+                ),
+                tint = MaterialTheme.colorScheme.onBackground,
+            )
         }
     }
 }
@@ -760,6 +819,7 @@ private fun RowScope.MangaActionButton(
         onClick = onClick,
         modifier = Modifier.weight(1f),
         onLongClick = onLongClick,
+        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp),
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
@@ -772,8 +832,12 @@ private fun RowScope.MangaActionButton(
             Text(
                 text = title,
                 color = color,
-                fontSize = 12.sp,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                letterSpacing = 0.sp,
                 textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

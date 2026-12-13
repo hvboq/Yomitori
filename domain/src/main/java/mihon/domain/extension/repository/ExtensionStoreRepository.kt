@@ -11,6 +11,8 @@ interface ExtensionStoreRepository {
 
     suspend fun refreshAll()
 
+    suspend fun approveSigningKey(indexUrl: String, expectedSigningKey: String): Result<Unit>
+
     suspend fun fetchExtensions(): List<Extension.Available>
 
     suspend fun getAll(): List<ExtensionStore>

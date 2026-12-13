@@ -1,5 +1,8 @@
 package mihon.translation
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -19,6 +22,8 @@ import eu.kanade.tachiyomi.data.translation.StoredTranslationContext
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig
 import eu.kanade.tachiyomi.data.translation.TranslationEngineService
 import eu.kanade.tachiyomi.data.translation.TranslationManager
+import eu.kanade.tachiyomi.data.translation.TranslationStatsStore
+import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -51,6 +56,7 @@ import li.joye.yakuyomi.engine.Translator
 import li.joye.yakuyomi.engine.TranslatorConfig
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -80,11 +86,32 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
  * Explicitly selected local native tests. Required private models must exist or the test fails.
  * Real detection/OCR/removal/rendering use neutral synthetic text; an OCR decorator forces only
  * the first read incomplete. The HTTP server is local and tests protocol, not translation quality.
- * No endpoint/key/preferences are changed and these tests do not claim reader-menu coverage.
+ * No device endpoint/key/preferences are changed (the fixture supplies its own provider values)
+ * and these tests do not claim reader-menu coverage.
  */
 @RunWith(AndroidJUnit4::class)
-class PartialOcrIntegrationTest {
+class PartialOcrIntegrationTest : AutoCloseable {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val statsName = "partial-ocr-stats-${UUID.randomUUID()}"
+    private val fixtureStats = lazy {
+        TranslationStatsStore(
+            object : ContextWrapper(context) {
+                override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+                    check(name == "translation_stats")
+                    return baseContext.getSharedPreferences(statsName, mode)
+                }
+            },
+        )
+    }
+
+    @After
+    override fun close() {
+        if (fixtureStats.isInitialized()) {
+            // Drain chapter accounting's asynchronous writes before removing this test's file.
+            check(context.getSharedPreferences(statsName, Context.MODE_PRIVATE).edit().clear().commit())
+            check(context.deleteSharedPreferences(statsName))
+        }
+    }
 
     @Test
     fun nativeFreshFormatOnlyTargetFailsTranslationAndPreservesOriginalPixels() = runBlocking<Unit> {
@@ -731,6 +758,102 @@ class PartialOcrIntegrationTest {
         }
     }
 
+    @Test(timeout = 240_000)
+    fun unreadableJpegKeepsItsEncodedBytesAndJournalUntilAVisibleTranslationExists(): Unit = runBlocking {
+        check(context.packageName == "app.yomitori.yakuyomi.audit")
+        val scope = OnlineReaderFlowScope(context)
+        var failure: Throwable? = null
+        try {
+            FixtureTranslationServer().use { server ->
+                scope.prepare()
+                NativeSelectedPageReaderTest().configure(scope, server.base, "fixture-model")
+                scope.set(scope.preferences.minProb, "1.0")
+                val page = File(scope.root, "001.jpg")
+                val raster = fixture()
+                try {
+                    page.outputStream().use { check(raster.compress(Bitmap.CompressFormat.JPEG, 74, it)) }
+                } finally {
+                    raster.recycle()
+                }
+                val original = page.readBytes()
+                check(page.setLastModified(1_600_000_000_000L))
+                val modified = page.lastModified()
+                val chapter = checkNotNull(UniFile.fromFile(scope.root))
+                val translator = PageTranslator(context)
+                val first = translator.translateSinglePageDetailed(chapter, page.name, "boxfill")
+                assertEquals(PageTranslator.SinglePageResult.PARTIAL, first.result)
+                assertEquals(0, server.receipts.get())
+                val displayed = page.readBytes()
+                val before = checkNotNull(BitmapFactory.decodeByteArray(original, 0, original.size))
+                val after = checkNotNull(BitmapFactory.decodeByteArray(displayed, 0, displayed.size))
+                try {
+                    assertTrue("A page with no rendered regions changed decoded JPEG pixels", before.sameAs(after))
+                } finally {
+                    before.recycle()
+                    after.recycle()
+                }
+                assertArrayEquals(original, displayed)
+                assertFalse(first.displayChanged)
+                assertEquals(modified, page.lastModified())
+                assertFalse(translator.isPageTranslated(chapter, page.name))
+                val material = checkNotNull(chapter.findFile(".yakuyomi"))
+                val store = PartialPageStore.forUniFile(context, chapter, material)
+                val pending = checkNotNull(store.load(page.name, recover = false))
+                assertFalse(pending.complete)
+                assertEquals(PartialPageStore.sha256(original), pending.outputSha256)
+                assertEquals(pending.original.sha256, pending.outputSha256)
+                assertTrue(store.readRawMask(pending).isNotEmpty())
+                assertTrue(
+                    OcrProgressCodec.decode(pending.progressPayload, pending.width, pending.height)
+                        .regions.all { it.state == RegionState.OCR_PENDING },
+                )
+
+                val retry = translator.translateSinglePageDetailed(chapter, page.name, "boxfill")
+                assertEquals(PageTranslator.SinglePageResult.PARTIAL, retry.result)
+                assertEquals(0, server.receipts.get())
+                assertFalse(retry.displayChanged)
+                assertEquals(pending.revision, store.load(page.name, recover = false)?.revision)
+                assertArrayEquals(original, page.readBytes())
+                assertEquals(modified, page.lastModified())
+
+                assertTrue(translator.reRenderPage(chapter, page.name, "boxfill"))
+                val rerender = checkNotNull(store.load(page.name, recover = false))
+                assertFalse(rerender.complete)
+                assertEquals(pending.progressPayload, rerender.progressPayload)
+                assertArrayEquals(original, page.readBytes())
+                assertEquals(modified, page.lastModified())
+                assertEquals(0, server.receipts.get())
+
+                scope.set(scope.preferences.minProb, "0.5")
+                val completed = translator.translateSinglePageDetailed(chapter, page.name, "boxfill")
+                assertEquals(PageTranslator.SinglePageResult.TRANSLATED, completed.result)
+                assertTrue(completed.displayChanged)
+                assertTrue(translator.isPageTranslated(chapter, page.name))
+                assertEquals(1, server.receipts.get())
+                val final = checkNotNull(store.load(page.name, recover = false))
+                assertTrue(final.complete)
+                assertEquals(rerender.revision, final.baseRevision)
+                assertEquals(pending.original, final.original)
+                assertFalse(original.contentEquals(page.readBytes()))
+                assertArrayEquals(original, File(scope.root, ".yakuyomi/001.orig.jpg").readBytes())
+
+                scope.set(scope.preferences.minProb, "1.0")
+                val restored = translator.translateSinglePageDetailed(chapter, page.name, "boxfill")
+                assertEquals(PageTranslator.SinglePageResult.PARTIAL, restored.result)
+                assertTrue(restored.displayChanged)
+                assertArrayEquals(original, page.readBytes())
+                assertFalse(translator.isPageTranslated(chapter, page.name))
+                assertEquals(final.revision, store.load(page.name, recover = false)?.baseRevision)
+                assertEquals(1, server.receipts.get())
+            }
+        } catch (e: Throwable) {
+            failure = e
+            throw e
+        } finally {
+            scope.closeVerified(failure)
+        }
+    }
+
     @Test
     fun folderChapterResumeIgnoresOldCompletionCheckpointAndKeepsExactOriginal() = runBlocking<Unit> {
         storedLifecycle(singlePage = false)
@@ -739,6 +862,11 @@ class PartialOcrIntegrationTest {
     @Test
     fun singlePagePartialSurvivesTranslatorRecreationAndResumesWithColdServiceRegistration() = runBlocking<Unit> {
         storedLifecycle(singlePage = true)
+    }
+
+    @Test
+    fun duplicateCompletionPreservesStoredPartialAndRetriesOnlyPendingRegions() = runBlocking<Unit> {
+        storedLifecycle(singlePage = true, duplicateFirstResume = true)
     }
 
     @Test
@@ -817,7 +945,7 @@ class PartialOcrIntegrationTest {
                     override fun close() = Unit
                 }
                 val service = isolatedService(adapter)
-                fun translator(): PageTranslator = PageTranslator(context).also {
+                fun translator(): PageTranslator = fixtureTranslator().also {
                     PageTranslator::class.java.getDeclaredField("engineService").apply {
                         isAccessible = true
                     }.set(it, service)
@@ -871,6 +999,7 @@ class PartialOcrIntegrationTest {
                         },
                     )
                     assertTrue(probe.isArchiveTranslated(requireNotNull(UniFile.fromFile(archive))))
+                    assertEquals(1, fixtureStats.value.allDays().sumOf { it.pages })
                     assertEquals(2, server.requests.size)
                     val before = requireNotNull(initialProgress)
                     val after = requireNotNull(resumedProgress)
@@ -945,7 +1074,7 @@ class PartialOcrIntegrationTest {
             override fun close() = Unit
         }
         val service = isolatedService(fake)
-        val translator = PageTranslator(context).also {
+        val translator = fixtureTranslator().also {
             PageTranslator::class.java.getDeclaredField("engineService").apply { isAccessible = true }.set(it, service)
         }
         val first =
@@ -1031,7 +1160,7 @@ class PartialOcrIntegrationTest {
             }
             val activeService = isolatedService(fake)
             service = activeService
-            val translator = PageTranslator(context).also {
+            val translator = fixtureTranslator().also {
                 PageTranslator::class.java.getDeclaredField("engineService").apply {
                     isAccessible = true
                 }.set(it, activeService)
@@ -1113,7 +1242,7 @@ class PartialOcrIntegrationTest {
             }
             val activeService = isolatedService(fake)
             service = activeService
-            val translator = PageTranslator(context).also {
+            val translator = fixtureTranslator().also {
                 PageTranslator::class.java.getDeclaredField("engineService").apply {
                     isAccessible = true
                 }.set(it, activeService)
@@ -1193,6 +1322,7 @@ class PartialOcrIntegrationTest {
 
     private suspend fun storedLifecycle(
         singlePage: Boolean,
+        duplicateFirstResume: Boolean = false,
         migrated: MigratedSource? = null,
         externalTranslator: Translator? = null,
         externalRequestCount: (() -> Int)? = null,
@@ -1269,13 +1399,15 @@ class PartialOcrIntegrationTest {
                             finalProgress = (it as? PageResult.Translated)?.analysis?.progress
                         }
                     }
-                    override fun warmUp() = Unit
+
+                    // The native pipeline is already warmed; keep this fixture's service registration cold.
+                    override fun warmUp() = error("Synthetic warm-up failure retains cold registration")
                     override fun close() = Unit // Test-owned native resources close after service detaches.
                 }
                 try {
                     val activeService = isolatedService(adapter)
                     service = activeService
-                    fun translator(): PageTranslator = PageTranslator(context).also {
+                    fun translator(): PageTranslator = fixtureTranslator().also {
                         PageTranslator::class.java.getDeclaredField("engineService").apply { isAccessible = true }
                             .set(it, activeService)
                     }
@@ -1374,6 +1506,20 @@ class PartialOcrIntegrationTest {
                     assertFalse(recreated.isChapterTranslated(chapter))
                     TranslationEngineService::class.java.getDeclaredField("warmedUp").apply { isAccessible = true }
                         .setBoolean(activeService, false)
+                    if (duplicateFirstResume) {
+                        val partialOutput = page.readBytes()
+                        server.duplicateCompletion = true
+                        val failed = recreated.translateSinglePageDetailed(chapter, "001.png", "boxfill")
+                        assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, failed.result)
+                        assertEquals(TranslationFailureCode.SERVER_RESPONSE, failed.failureCode)
+                        assertFalse(failed.displayChanged)
+                        assertFalse(recreated.isPageTranslated(chapter, "001.png"))
+                        assertEquals(pending, store.load("001.png"))
+                        assertEquals(maskHash, PartialPageStore.sha256(store.readRawMask(pending)))
+                        assertArrayEquals(originalBytes, originalFile.readBytes())
+                        assertArrayEquals(partialOutput, page.readBytes())
+                        server.duplicateCompletion = false
+                    }
                     if (singlePage) {
                         assertEquals(
                             PageTranslator.SinglePageResult.TRANSLATED,
@@ -1381,11 +1527,13 @@ class PartialOcrIntegrationTest {
                         )
                     } else {
                         assertEquals(1, recreated.translateChapter(chapter, "boxfill", nightMaterials = false))
+                        assertEquals(1, fixtureStats.value.allDays().sumOf { it.pages })
                     }
                     assertEquals(1, initialCalls)
-                    assertEquals(1, resumeCalls)
-                    assertEquals(2, ocr.calls)
-                    assertEquals(2, requestCount())
+                    val expectedResumes = if (duplicateFirstResume) 2 else 1
+                    assertEquals(expectedResumes, resumeCalls)
+                    assertEquals(1 + expectedResumes, ocr.calls)
+                    assertEquals(1 + expectedResumes, requestCount())
                     assertTrue(recreated.isPageTranslated(chapter, "001.png"))
                     assertTrue(recreated.isChapterTranslated(chapter))
                     assertFalse(recreated.hasPartialProgress(chapter))
@@ -1402,6 +1550,12 @@ class PartialOcrIntegrationTest {
                     assertFalse(after.hasPending)
                     pendingProgress.regions.filter { it.state == RegionState.TRANSLATED }.forEach {
                         assertEquals(it, after.regions[it.id])
+                    }
+                    if (duplicateFirstResume) {
+                        val pendingSources = pendingProgress.regions.filter { it.state == RegionState.OCR_PENDING }
+                            .map { source(after.regions[it.id]) }
+                        assertEquals(pendingSources, texts(server.requests[1]))
+                        assertEquals(server.requests[1], server.requests[2])
                     }
                     assertEquals(after, OcrProgressCodec.decode(completed.progressPayload, 1200, 1600))
                     assertNull(server.failure)
@@ -1514,18 +1668,30 @@ class PartialOcrIntegrationTest {
         }
     }
 
+    // The public path re-checks provider configuration, so this fixture owns its own unreachable
+    // provider values instead of reading the device's stored translation settings.
+    private val fixturePreferences = TranslationPreferences(fixtureProviderStore("partial-ocr"))
+
+    private fun fixtureTranslator(): PageTranslator = PageTranslator(context).apply {
+        PageTranslator::class.java.getDeclaredField("translationPreferences").apply { isAccessible = true }
+            .set(this, fixturePreferences)
+        PageTranslator::class.java.getDeclaredField("statsStore").apply { isAccessible = true }
+            .set(this, fixtureStats.value)
+    }
+
     private fun isolatedService(engine: TranslationEngine): TranslationEngineService {
         val service = TranslationEngineService(context)
         val signature = TranslationEngineService::class.java.getDeclaredMethod(
             "configSignature",
             String::class.java,
             TranslationPreferences::class.java,
-        ).apply { isAccessible = true }.invoke(service, "boxfill", Injekt.get<TranslationPreferences>().snapshot())
+        ).apply { isAccessible = true }.invoke(service, "boxfill", fixturePreferences.snapshot())
         fun field(name: String) = TranslationEngineService::class.java.getDeclaredField(name).apply {
             isAccessible =
                 true
         }
         field("engine").set(service, engine)
+        field("translationPreferences").set(service, fixturePreferences)
         field("builtSignature").set(service, signature)
         field("warmedUp").setBoolean(service, true)
         return service

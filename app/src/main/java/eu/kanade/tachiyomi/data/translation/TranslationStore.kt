@@ -33,35 +33,56 @@ class TranslationStore(
 
     private val preferences = context.getSharedPreferences("active_translations", Context.MODE_PRIVATE)
 
+    /** Wait for pending apply() writes before an unrecoverable error can terminate the process. */
+    internal fun flushPendingWrites() {
+        check(preferences.edit().commit()) { "Unable to flush translation queue" }
+    }
+
     /**
      * 整批覆寫目前佇列＋兩個 pool 的暫停狀態（佇列小、用全寫避免增刪漂移）。佇列順序＝list index。
      * 暫停旗標存非數字 key（[KEY_PAUSED]＝翻譯／重繪 pool、[KEY_PAUSED_NIGHT]＝夜讀 pool）；還原讀佇列時以
      * `as? String` 過濾掉、不會被當成佇列項。
      */
     fun save(items: List<Saved>, paused: Boolean, nightPaused: Boolean, marks: PendingMarks = PendingMarks()) {
+        val encodedItems = items.mapIndexed { index, it ->
+            val obj = TranslationObject(
+                it.mangaId,
+                it.chapterId,
+                index,
+                it.method,
+                it.reRenderMethod,
+                it.errored,
+                it.mangaPaused,
+                it.nightRender,
+                it.paused,
+                it.nightForce,
+                if (it.errored) it.failureCode?.wireValue else null,
+                if (it.errored) it.failureHttpCode?.takeIf { code -> code in 100..599 } else null,
+            )
+            json.encodeToString(obj)
+        }
+        val pendingTranslate = encodeMarks(marks.translate)
+        val pendingNight = encodeMarks(marks.night)
+        val stored = preferences.all
+        val unchanged = stored.size == encodedItems.size + 4 &&
+            stored[KEY_PAUSED] == paused &&
+            stored[KEY_PAUSED_NIGHT] == nightPaused &&
+            stored[KEY_PENDING_TRANSLATE] == pendingTranslate &&
+            stored[KEY_PENDING_NIGHT] == pendingNight &&
+            encodedItems.withIndex().all { (index, value) -> stored[index.toString()] == value }
+        if (unchanged) {
+            // Keep the asynchronous disk retry path without changing the memory generation.
+            preferences.edit().apply()
+            return
+        }
         preferences.edit {
             clear()
             putBoolean(KEY_PAUSED, paused)
             putBoolean(KEY_PAUSED_NIGHT, nightPaused)
-            // 標記存成字串集合（不是 String）：還原佇列時 `as? String` 自然略過
-            putStringSet(KEY_PENDING_TRANSLATE, encodeMarks(marks.translate))
-            putStringSet(KEY_PENDING_NIGHT, encodeMarks(marks.night))
-            items.forEachIndexed { index, it ->
-                val obj = TranslationObject(
-                    it.mangaId,
-                    it.chapterId,
-                    index,
-                    it.method,
-                    it.reRenderMethod,
-                    it.errored,
-                    it.mangaPaused,
-                    it.nightRender,
-                    it.paused,
-                    it.nightForce,
-                    if (it.errored) it.failureCode?.wireValue else null,
-                )
-                putString(index.toString(), json.encodeToString(obj))
-            }
+            // Exact snapshot comparison above also detects unknown or stale keys.
+            putStringSet(KEY_PENDING_TRANSLATE, pendingTranslate)
+            putStringSet(KEY_PENDING_NIGHT, pendingNight)
+            encodedItems.forEachIndexed { index, value -> putString(index.toString(), value) }
         }
     }
 
@@ -78,6 +99,16 @@ class TranslationStore(
         for (o in objs) {
             val manga = cachedManga.getOrPut(o.mangaId) { getManga.await(o.mangaId) } ?: continue
             val chapter = getChapter.await(o.chapterId) ?: continue
+            val failureCode = if (o.errored) TranslationFailureCode.fromWire(o.failureCode) else null
+            val failureHttpCode = if (
+                o.errored &&
+                failureCode != null &&
+                failureCode != TranslationFailureCode.UNKNOWN
+            ) {
+                o.failureHttpCode?.takeIf { it in 100..599 }
+            } else {
+                null
+            }
             out.add(
                 Restored(
                     manga,
@@ -89,7 +120,8 @@ class TranslationStore(
                     o.nightRender,
                     o.paused,
                     o.nightForce,
-                    if (o.errored) TranslationFailureCode.fromWire(o.failureCode) else null,
+                    failureCode,
+                    failureHttpCode,
                 ),
             )
         }
@@ -137,6 +169,7 @@ class TranslationStore(
         /** 夜讀強制重做（-1＝否；0＝已要求未開跑；>0＝那一輪開跑時間，見 TranslationManager.Entry.nightForce）。 */
         val nightForce: Long = -1L,
         val failureCode: TranslationFailureCode? = null,
+        val failureHttpCode: Int? = null,
     )
 
     /** [restore] 的輸出：已把 id 解析回 domain 物件，交給 [TranslationManager] 重建 Entry。 */
@@ -151,6 +184,7 @@ class TranslationStore(
         val paused: Boolean = false,
         val nightForce: Long = -1L,
         val failureCode: TranslationFailureCode? = null,
+        val failureHttpCode: Int? = null,
     )
 
     companion object {
@@ -191,4 +225,5 @@ private data class TranslationObject(
     val nightForce: Long = -1L,
     /** Keep as a nullable string so a future code cannot make an otherwise valid entry undecodable. */
     val failureCode: String? = null,
+    val failureHttpCode: Int? = null,
 )

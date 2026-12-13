@@ -23,9 +23,18 @@ import androidx.core.graphics.green
 import androidx.core.graphics.red
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.util.system.GLUtil
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import logcat.LogPriority
 import okio.Buffer
 import okio.BufferedSource
+import okio.ByteString
+import okio.HashingSink
+import okio.Sink
+import okio.blackholeSink
+import okio.buffer
+import okio.sink
+import tachiyomi.core.common.storage.sha256
 import tachiyomi.decoder.Format
 import tachiyomi.decoder.ImageDecoder
 import java.io.IOException
@@ -40,29 +49,31 @@ object ImageUtil {
     fun isImage(name: String?, openStream: (() -> InputStream)? = null): Boolean {
         if (name == null) return false
 
-        val extension = name.substringAfterLast('.')
-        return ImageType.entries.any { it.extension == extension } || openStream?.let { findImageType(it) } != null
+        val extension = name.substringAfterLast('.', "").lowercase()
+        return extension == "jpeg" || extension == "heic" || ImageType.entries.any { it.extension == extension } ||
+            openStream?.let { findImageType(it) } != null
     }
 
     fun findImageType(openStream: () -> InputStream): ImageType? {
         return openStream().use { findImageType(it) }
     }
 
-    fun findImageType(stream: InputStream): ImageType? {
-        return try {
-            when (getImageType(stream)?.format) {
-                Format.Avif -> ImageType.AVIF
-                Format.Gif -> ImageType.GIF
-                Format.Heif -> ImageType.HEIF
-                Format.Jpeg -> ImageType.JPEG
-                Format.Jxl -> ImageType.JXL
-                Format.Png -> ImageType.PNG
-                Format.Webp -> ImageType.WEBP
-                else -> null
-            }
-        } catch (e: Exception) {
-            null
-        }
+    fun findImageType(stream: InputStream): ImageType? = try {
+        readImageType(stream)
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Retains I/O failures for callers deciding whether a chapter is complete. */
+    fun readImageType(stream: InputStream): ImageType? = when (getImageType(stream)?.format) {
+        Format.Avif -> ImageType.AVIF
+        Format.Gif -> ImageType.GIF
+        Format.Heif -> ImageType.HEIF
+        Format.Jpeg -> ImageType.JPEG
+        Format.Jxl -> ImageType.JXL
+        Format.Png -> ImageType.PNG
+        Format.Webp -> ImageType.WEBP
+        else -> null
     }
 
     fun getExtensionFromMimeType(mime: String?, openStream: () -> InputStream): String {
@@ -90,18 +101,20 @@ object ImageUtil {
     private fun getImageType(stream: InputStream): tachiyomi.decoder.ImageType? {
         val bytes = ByteArray(32)
 
-        val length = if (stream.markSupported()) {
-            stream.mark(bytes.size)
-            stream.read(bytes, 0, bytes.size).also { stream.reset() }
-        } else {
-            stream.read(bytes, 0, bytes.size)
+        val rewind = stream.markSupported()
+        if (rewind) stream.mark(bytes.size)
+        var length = 0
+        try {
+            while (length < bytes.size) {
+                val count = stream.read(bytes, length, bytes.size - length)
+                if (count <= 0) break
+                length += count
+            }
+        } finally {
+            if (rewind) stream.reset()
         }
 
-        if (length == -1) {
-            return null
-        }
-
-        return ImageDecoder.findType(bytes)
+        return if (length == 0) null else ImageDecoder.findType(bytes)
     }
 
     enum class ImageType(val mime: String, val extension: String) {
@@ -138,20 +151,19 @@ object ImageUtil {
     }
 
     /**
-     * Extract the 'side' part from [BufferedSource] and return it as [BufferedSource].
+     * Extract the requested side. A one-column image remains whole.
      */
     fun splitInHalf(imageSource: BufferedSource, side: Side): BufferedSource {
         val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
         try {
             val height = imageBitmap.height
             val width = imageBitmap.width
-            val singlePage = Rect(0, 0, width / 2, height)
-            val half = createBitmap(width / 2, height)
+            if (width == 1) return readerJpeg(imageBitmap)
+
+            val part = halfBounds(width, height, side)
+            val singlePage = Rect(0, 0, part.width(), height)
+            val half = createBitmap(part.width(), height)
             try {
-                val part = when (side) {
-                    Side.RIGHT -> Rect(width - width / 2, 0, width, height)
-                    Side.LEFT -> Rect(0, 0, width / 2, height)
-                }
                 half.applyCanvas {
                     drawColor(Color.WHITE)
                     drawBitmap(imageBitmap, part, singlePage, null)
@@ -186,31 +198,28 @@ object ImageUtil {
     }
 
     /**
-     * Split the image into left and right parts, then merge them into a new image.
+     * Stack the two halves without scaling. A one-column image remains whole.
      */
     fun splitAndMerge(imageSource: BufferedSource, upperSide: Side): BufferedSource {
         val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
         try {
             val height = imageBitmap.height
             val width = imageBitmap.width
-            val result = createBitmap(width / 2, height * 2)
+            if (width == 1) return readerJpeg(imageBitmap)
+
+            val lowerSide = if (upperSide == Side.LEFT) Side.RIGHT else Side.LEFT
+            val upperPart = halfBounds(width, height, upperSide)
+            val lowerPart = halfBounds(width, height, lowerSide)
+            val mergedWidth = max(upperPart.width(), lowerPart.width())
+            val result = createBitmap(mergedWidth, height * 2)
             try {
                 result.applyCanvas {
                     drawColor(Color.WHITE)
-                    // right -> upper
-                    val rightPart = when (upperSide) {
-                        Side.RIGHT -> Rect(width - width / 2, 0, width, height)
-                        Side.LEFT -> Rect(0, 0, width / 2, height)
-                    }
-                    val upperPart = Rect(0, 0, width / 2, height)
-                    drawBitmap(imageBitmap, rightPart, upperPart, null)
-                    // left -> bottom
-                    val leftPart = when (upperSide) {
-                        Side.LEFT -> Rect(width - width / 2, 0, width, height)
-                        Side.RIGHT -> Rect(0, 0, width / 2, height)
-                    }
-                    val bottomPart = Rect(0, height, width / 2, height * 2)
-                    drawBitmap(imageBitmap, leftPart, bottomPart, null)
+                    // The narrower left half gets white padding at its outer edge.
+                    val upperTarget = Rect(mergedWidth - upperPart.width(), 0, mergedWidth, height)
+                    val lowerTarget = Rect(mergedWidth - lowerPart.width(), height, mergedWidth, height * 2)
+                    drawBitmap(imageBitmap, upperPart, upperTarget, null)
+                    drawBitmap(imageBitmap, lowerPart, lowerTarget, null)
                 }
                 result.setHasAlpha(false)
                 return readerJpeg(result)
@@ -220,6 +229,11 @@ object ImageUtil {
         } finally {
             imageBitmap.recycle()
         }
+    }
+
+    private fun halfBounds(width: Int, height: Int, side: Side): Rect = when (side) {
+        Side.LEFT -> Rect(0, 0, width / 2, height)
+        Side.RIGHT -> Rect(width / 2, 0, width, height)
     }
 
     /** Display transforms use JPEG; its missing alpha must mean white paper rather than black. */
@@ -280,71 +294,310 @@ object ImageUtil {
     }
 
     /**
-     * Check whether the image is considered a tall image.
-     *
-     * @return true if the height:width ratio is greater than 3.
-     */
-    private fun isTallImage(imageSource: BufferedSource): Boolean {
-        val options = extractImageOptions(imageSource)
-        return TallImageSplitCalculator.shouldSplit(
-            imageWidth = options.outWidth,
-            imageHeight = options.outHeight,
-            optimalImageHeight = optimalImageHeight,
-        )
-    }
-
-    /**
      * Splits tall images to improve performance of reader
      */
-    fun splitTallImage(tmpDir: UniFile, imageFile: UniFile, filenamePrefix: String): Boolean {
+    suspend fun splitTallImage(tmpDir: UniFile, imageFile: UniFile, filenamePrefix: String): Boolean =
+        splitTallImage(tmpDir, imageFile, filenamePrefix, TallImageSplit.receipt(tmpDir, filenamePrefix))
+
+    suspend fun splitTallImage(
+        tmpDir: UniFile,
+        imageFile: UniFile,
+        filenamePrefix: String,
+        receipt: TallImageSplit.Receipt?,
+    ): Boolean {
         val imageSource = imageFile.openInputStream().use { Buffer().readFrom(it) }
-        if (isAnimatedAndSupported(imageSource) || !isTallImage(imageSource)) {
+        val options = if (isAnimatedAndSupported(imageSource)) null else extractImageOptions(imageSource)
+        if (options == null || options.outWidth <= 0 || options.outHeight <= 0) {
+            if (receipt != null) throw IOException("The tall image no longer matches its split plan")
             return true
         }
+        // Existing work keeps its original cuts even if a different display supplies the current threshold.
+        val partCount = receipt?.count ?: TallImageSplitCalculator.tallPartCount(
+            options.outWidth,
+            options.outHeight,
+            optimalImageHeight,
+        )
+        if (receipt == null && partCount == 1) return true
 
-        val bitmapRegionDecoder = getBitmapRegionDecoder(imageSource.peek().inputStream())
+        val sourceHash = imageSource.sha256()
+        val sourceHashHex = sourceHash.hex()
+        if (partCount !in 2..options.outHeight || (receipt != null && receipt.sourceSha256 != sourceHashHex)) {
+            throw IOException("The tall image no longer matches its split plan")
+        }
+        val plan = SplitPlan(options.outWidth, options.outHeight, partCount)
+        val sourceName = imageFile.name ?: throw IOException("Cannot identify the tall image")
+        val children = TallImageSplit.children(tmpDir)
+        val existingReceipt = TallImageSplit.receipt(children, filenamePrefix)
+        if (existingReceipt?.file?.uri != receipt?.file?.uri ||
+            (
+                existingReceipt != null &&
+                    (existingReceipt.sourceSha256 != sourceHashHex || existingReceipt.count != partCount)
+                ) ||
+            splitChild(children, sourceName)?.uri != imageFile.uri
+        ) {
+            throw IOException("The tall image no longer matches its split plan")
+        }
+        val existingParts = splitPartFiles(children, filenamePrefix)
+        val existingIndices = existingParts.keys.associateWith { splitImageIndex(filenamePrefix, it) }
+        if (existingIndices.values.any { it !in 0..<partCount } ||
+            (existingReceipt == null && existingParts.isNotEmpty()) ||
+            children.any {
+                val name = it.name.orEmpty()
+                TallImageSplit.isPageWork(name, filenamePrefix) && name != existingReceipt?.workName
+            }
+        ) {
+            throw IOException("Tall image staging names are already in use")
+        }
+
+        val bitmapRegionDecoder = try {
+            getBitmapRegionDecoder(imageSource.peek().inputStream())
+        } catch (error: IOException) {
+            logcat(LogPriority.ERROR, error)
+            null
+        }
         if (bitmapRegionDecoder == null) {
-            logcat { "Failed to create new instance of BitmapRegionDecoder" }
+            if (existingReceipt != null) throw IOException("Cannot verify the interrupted tall image split")
             return false
         }
 
-        val options = extractImageOptions(imageSource).apply {
-            inJustDecodeBounds = false
-        }
-        val splitDataList = options.splitData
+        val parts = mutableMapOf<String, VerifiedSplitPart>()
+        var activeReceipt = existingReceipt
+        var workFile: UniFile? = null
+        var complete = false
+        var failure: Throwable? = null
+        try {
+            options.inJustDecodeBounds = false
+            currentCoroutineContext().ensureActive()
+            val splitReceipt = existingReceipt ?: TallImageSplit.create(
+                tmpDir,
+                filenamePrefix,
+                partCount,
+                sourceHashHex,
+            ).also { activeReceipt = it }
 
-        return try {
-            splitDataList.forEach { splitData ->
-                val splitImageName = splitImageName(filenamePrefix, splitData.index)
-                // Remove pre-existing split if exists (this split shouldn't exist under normal circumstances)
-                tmpDir.findFile(splitImageName)?.delete()
-
-                val splitFile = tmpDir.createFile(splitImageName)!!
-
-                val region = Rect(0, splitData.topOffset, splitData.splitWidth, splitData.bottomOffset)
-
-                splitFile.openOutputStream().use { outputStream ->
-                    val splitBitmap = bitmapRegionDecoder.decodeRegion(region, options)
-                    splitBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream)
-                    splitBitmap.recycle()
+            // A surviving canonical file is ours only when its bytes match this source region.
+            for ((name, part) in existingParts) {
+                currentCoroutineContext().ensureActive()
+                val split = plan.part(existingIndices.getValue(name))
+                val bitmap = decodeSplitPart(bitmapRegionDecoder, split, options)
+                    ?: throw IOException("Cannot verify the interrupted tall image split")
+                val hash = try {
+                    encodeSplitPart(bitmap, blackholeSink())
+                } finally {
+                    bitmap.recycle()
                 }
-                logcat {
-                    "Success: Split #${splitData.index + 1} with topOffset=${splitData.topOffset} " +
-                        "height=${splitData.splitHeight} bottomOffset=${splitData.bottomOffset}"
-                }
+                if (part.sha256() != hash) throw IOException("Existing split does not match its source")
+                parts[name] = VerifiedSplitPart(part, hash)
             }
-            imageFile.delete()
-            true
-        } catch (e: Exception) {
-            // Image splits were not successfully saved so delete them and keep the original image
-            splitDataList
-                .map { splitImageName(filenamePrefix, it.index) }
-                .forEach { tmpDir.findFile(it)?.delete() }
-            logcat(LogPriority.ERROR, e)
-            false
+
+            val oldWork = splitChild(TallImageSplit.children(tmpDir), splitReceipt.workName)
+            if (oldWork != null) {
+                workFile = oldWork
+                removeSplitFile(tmpDir, splitReceipt.workName, oldWork)
+                workFile = null
+            }
+            for (index in 0..<partCount) {
+                currentCoroutineContext().ensureActive()
+                val name = splitImageName(filenamePrefix, index)
+                if (name in parts) continue
+                if (tmpDir.findFile(name) != null || tmpDir.findFile(splitReceipt.workName) != null) {
+                    throw IOException("Tall image staging names are already in use")
+                }
+                val bitmap = decodeSplitPart(bitmapRegionDecoder, plan.part(index), options) ?: return false
+                val hash = try {
+                    val work = tmpDir.createFile(splitReceipt.workName) ?: return false
+                    if (work.name != splitReceipt.workName || work.uri == imageFile.uri ||
+                        splitChild(TallImageSplit.children(tmpDir), splitReceipt.workName)?.uri != work.uri
+                    ) {
+                        throw IOException("Cannot identify the new split work file")
+                    }
+                    workFile = work
+                    try {
+                        encodeSplitPart(bitmap, work.openOutputStream().sink()).also {
+                            if (work.sha256() != it) throw IOException("Incomplete split image")
+                        }
+                    } catch (error: IOException) {
+                        logcat(LogPriority.ERROR, error)
+                        return false
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+                currentCoroutineContext().ensureActive()
+                val work = checkNotNull(workFile)
+                val published = publishSplitPart(tmpDir, work, splitReceipt.workName, name, hash) ?: return false
+                workFile = null
+                parts[name] = VerifiedSplitPart(published, hash)
+            }
+
+            val beforeDelete = TallImageSplit.children(tmpDir)
+            val verifiedSource = splitChild(beforeDelete, sourceName)
+            val verifiedParts = splitPartFiles(beforeDelete, filenamePrefix)
+            if (verifiedSource == null || verifiedSource.uri != imageFile.uri ||
+                verifiedSource.sha256() != sourceHash ||
+                TallImageSplit.receipt(beforeDelete, filenamePrefix)?.file?.uri != splitReceipt.file.uri ||
+                splitChild(beforeDelete, splitReceipt.workName) != null ||
+                verifiedParts.keys != parts.keys || verifiedParts.any { (name, file) ->
+                    val (part, hash) = parts.getValue(name)
+                    file.uri != part.uri || file.sha256() != hash
+                }
+            ) {
+                throw IOException("Tall image files changed during splitting")
+            }
+            // Some providers remove the document and then report failure. Keep its verified replacements.
+            currentCoroutineContext().ensureActive()
+            try {
+                imageFile.delete()
+            } catch (error: IOException) {
+                logcat(LogPriority.ERROR, error)
+            }
+            val afterDelete = TallImageSplit.children(tmpDir)
+            if (afterDelete.none { it.name == sourceName || it.uri == imageFile.uri } && !imageFile.exists()) {
+                val published = splitPartFiles(afterDelete, filenamePrefix)
+                if (TallImageSplit.receipt(afterDelete, filenamePrefix)?.file?.uri != splitReceipt.file.uri ||
+                    splitChild(afterDelete, splitReceipt.workName) != null || published.keys != parts.keys ||
+                    parts.any { (name, part) -> published[name]?.uri != part.file.uri }
+                ) {
+                    throw IOException("Cannot verify the replacement split images")
+                }
+                complete = true
+                return true
+            }
+            return false
+        } catch (error: Throwable) {
+            failure = error
+            throw error
         } finally {
             bitmapRegionDecoder.recycle()
+            val splitReceipt = activeReceipt
+            if (!complete && splitReceipt != null) {
+                try {
+                    rollbackTallImageSplit(
+                        tmpDir,
+                        imageFile,
+                        sourceName,
+                        sourceHash,
+                        filenamePrefix,
+                        splitReceipt,
+                        parts,
+                        workFile,
+                    )
+                } catch (cleanup: Exception) {
+                    if (failure == null) throw cleanup
+                    failure.addSuppressed(cleanup)
+                }
+            }
         }
+    }
+
+    private fun decodeSplitPart(
+        decoder: BitmapRegionDecoder,
+        split: SplitData,
+        options: BitmapFactory.Options,
+    ): Bitmap? = try {
+        decoder.decodeRegion(Rect(0, split.topOffset, split.splitWidth, split.bottomOffset), options)
+    } catch (error: IllegalArgumentException) {
+        logcat(LogPriority.ERROR, error)
+        null
+    }
+
+    private fun encodeSplitPart(bitmap: Bitmap, output: Sink): ByteString {
+        val encoded = HashingSink.sha256(output)
+        encoded.buffer().use {
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 100, it.outputStream())) {
+                throw IOException("Cannot encode split image")
+            }
+        }
+        return encoded.hash
+    }
+
+    private fun splitChild(children: List<UniFile>, name: String): UniFile? {
+        val matching = children.filter { it.name == name }
+        val child = matching.singleOrNull()
+        if (matching.size > 1 || (child != null && (!child.isFile || children.count { it.uri == child.uri } != 1))) {
+            throw IOException("Tall image staging identities are ambiguous")
+        }
+        return child
+    }
+
+    private fun splitPartFiles(children: List<UniFile>, prefix: String): Map<String, UniFile> {
+        val pattern = Regex(Regex.escape(prefix) + "__[0-9]{3,}[.]jpg")
+        return children.mapNotNull { it.name?.takeIf(pattern::matches) }.distinct().associateWith { name ->
+            checkNotNull(splitChild(children, name))
+        }
+    }
+
+    private data class VerifiedSplitPart(val file: UniFile, val hash: ByteString)
+
+    private fun publishSplitPart(
+        tmpDir: UniFile,
+        work: UniFile,
+        workName: String,
+        name: String,
+        hash: ByteString,
+    ): UniFile? {
+        val workUri = work.uri
+        val before = TallImageSplit.children(tmpDir)
+        if (splitChild(before, workName)?.uri != workUri || splitChild(before, name) != null) {
+            throw IOException("Tall image split work changed before publication")
+        }
+        try {
+            work.renameTo(name)
+        } catch (error: IOException) {
+            logcat(LogPriority.ERROR, error)
+        }
+        val after = TallImageSplit.children(tmpDir)
+        val remaining = splitChild(after, workName)
+        val published = splitChild(after, name)
+        if (published == null && remaining?.uri == workUri) return null
+        if (remaining != null || published == null || published.sha256() != hash) {
+            throw IOException("Cannot verify the newly published split image")
+        }
+        return published
+    }
+
+    private fun removeSplitFile(tmpDir: UniFile, name: String, file: UniFile) {
+        if (splitChild(TallImageSplit.children(tmpDir), name)?.uri != file.uri) {
+            throw IOException("Tall image file changed during rollback")
+        }
+        file.delete()
+        if (splitChild(TallImageSplit.children(tmpDir), name) != null) {
+            throw IOException("Cannot remove the tall image staging file")
+        }
+    }
+
+    private fun rollbackTallImageSplit(
+        tmpDir: UniFile,
+        imageFile: UniFile,
+        sourceName: String,
+        sourceHash: ByteString,
+        prefix: String,
+        receipt: TallImageSplit.Receipt,
+        parts: Map<String, VerifiedSplitPart>,
+        workFile: UniFile?,
+    ) {
+        val children = TallImageSplit.children(tmpDir)
+        val source = splitChild(children, sourceName)
+        if (source == null || source.uri != imageFile.uri || source.sha256() != sourceHash ||
+            TallImageSplit.receipt(children, prefix)?.file?.uri != receipt.file.uri
+        ) {
+            throw IOException("Cannot verify the original tall image for rollback")
+        }
+        val remainingParts = splitPartFiles(children, prefix)
+        if (remainingParts.any { (name, part) ->
+                val owned = parts[name]
+                owned == null || part.uri != owned.file.uri || part.sha256() != owned.hash
+            }
+        ) {
+            throw IOException("Cannot verify ownership of the split images for rollback")
+        }
+        splitChild(children, receipt.workName)?.let { work ->
+            if (work.uri != workFile?.uri) throw IOException("Cannot verify the tall image work file for rollback")
+            removeSplitFile(tmpDir, receipt.workName, work)
+        }
+        remainingParts.forEach { (name, part) -> removeSplitFile(tmpDir, name, part) }
+        val receiptName = receipt.file.name ?: throw IOException("Cannot identify the tall image receipt")
+        removeSplitFile(tmpDir, receiptName, receipt.file)
     }
 
     private fun splitImageName(filenamePrefix: String, index: Int) = "${filenamePrefix}__${"%03d".format(
@@ -352,37 +605,21 @@ object ImageUtil {
         index + 1,
     )}.jpg"
 
-    private val BitmapFactory.Options.splitData
-        get(): List<SplitData> {
-            val imageHeight = outHeight
-            val imageWidth = outWidth
+    private fun splitImageIndex(filenamePrefix: String, name: String): Int {
+        val number = name.substringAfterLast("__").substringBeforeLast('.').toIntOrNull() ?: return -1
+        val index = number - 1
+        return index.takeIf { it >= 0 && splitImageName(filenamePrefix, it) == name } ?: -1
+    }
 
-            val partCount = TallImageSplitCalculator.calculatePartCount(imageHeight, optimalImageHeight)
-            val optimalSplitHeight = imageHeight / partCount
+    private class SplitPlan(private val width: Int, private val height: Int, private val partCount: Int) {
+        private val splitHeight = height / partCount
 
-            logcat {
-                "Generating SplitData for image (height: $imageHeight): " +
-                    "$partCount parts @ ${optimalSplitHeight}px height per part"
-            }
-
-            return buildList {
-                val range = 0..<partCount
-                for (index in range) {
-                    // Only continue if the list is empty or there is image remaining
-                    if (isNotEmpty() && imageHeight <= last().bottomOffset) break
-
-                    val topOffset = index * optimalSplitHeight
-                    var splitHeight = min(optimalSplitHeight, imageHeight - topOffset)
-
-                    if (index == range.last) {
-                        val remainingHeight = imageHeight - (topOffset + splitHeight)
-                        splitHeight += remainingHeight
-                    }
-
-                    add(SplitData(index, topOffset, splitHeight, imageWidth))
-                }
-            }
+        fun part(index: Int): SplitData {
+            val topOffset = index * splitHeight
+            val partHeight = if (index == partCount - 1) height - topOffset else splitHeight
+            return SplitData(index, topOffset, partHeight, width)
         }
+    }
 
     data class SplitData(
         val index: Int,
@@ -655,7 +892,8 @@ object ImageUtil {
         }
     }
 
-    private val optimalImageHeight = getDisplayMaxHeightInPx * 2
+    private val optimalImageHeight: Int
+        get() = getDisplayMaxHeightInPx * 2
 
     /**
      * Taken from Coil

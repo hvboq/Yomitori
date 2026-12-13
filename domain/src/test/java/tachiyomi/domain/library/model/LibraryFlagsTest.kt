@@ -12,7 +12,20 @@ class LibraryFlagsTest {
     @Test
     fun `Check the amount of flags`() {
         LibraryDisplayMode.values.size shouldBe 4
-        LibrarySort.types.size shouldBe 10
+        LibrarySort.types.size shouldBe 11
+        val encoded = mutableSetOf<Long>()
+        for (type in LibrarySort.types) {
+            for (direction in LibrarySort.directions) {
+                val sort = LibrarySort(type, direction)
+                encoded.add(sort.flag and sort.mask) shouldBe true
+                LibrarySort.deserialize(sort.serialize()) shouldBe sort
+                for (display in 0L..3L) {
+                    val flags = (display or LibrarySort.default.flag) + sort
+                    LibrarySort.valueOf(flags) shouldBe sort
+                    (flags and 3L) shouldBe display
+                }
+            }
+        }
         LibrarySort.directions.size shouldBe 2
     }
 

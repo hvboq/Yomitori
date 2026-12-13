@@ -32,10 +32,15 @@ object WebViewUtil {
      *   Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Mobile Safari/537.3
      */
     fun getInferredUserAgent(context: Context): String {
-        return WebView(context)
-            .getDefaultUserAgentString()
-            .replace("; Android .*?\\)".toRegex(), "; Android 10; K)")
-            .replace("Version/.* Chrome/".toRegex(), "Chrome/")
+        val webView = WebView(context)
+        return try {
+            webView.getDefaultUserAgentString()
+                .replace("; Android .*?\\)".toRegex(), "; Android 10; K)")
+                .replace("Version/.* Chrome/".toRegex(), "Chrome/")
+        } finally {
+            webView.stopLoading()
+            webView.destroy()
+        }
     }
 
     fun getVersion(context: Context): String {
@@ -81,6 +86,17 @@ suspend fun WebView.getHtml(): String = suspendCancellableCoroutine {
     evaluateJavascript("document.documentElement.outerHTML") { html -> it.resume(html) }
 }
 
+suspend fun WebView.hasCloudflareChallenge(): Boolean = suspendCancellableCoroutine {
+    evaluateJavascript(
+        "Boolean(window._cf_chl_opt) || Boolean(document.documentElement && " +
+            "document.documentElement.innerHTML && " +
+            "(document.documentElement.innerHTML.indexOf('window._cf_chl_opt') !== -1 || " +
+            "document.documentElement.innerHTML.indexOf('Ray ID is') !== -1))",
+    ) { result ->
+        it.resume(result == "true")
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 fun WebView.setDefaultSettings() {
     with(settings) {
@@ -89,6 +105,8 @@ fun WebView.setDefaultSettings() {
         useWideViewPort = true
         loadWithOverviewMode = true
         cacheMode = WebSettings.LOAD_DEFAULT
+        allowFileAccess = false
+        allowContentAccess = false
 
         // Handle popups properly
         setSupportMultipleWindows(true)

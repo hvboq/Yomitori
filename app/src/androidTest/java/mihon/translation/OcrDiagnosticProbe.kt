@@ -189,7 +189,7 @@ internal class OcrDiagnosticProbe(private val ocr: Ocr, private val dictionary: 
         explicitNativeCalls++
         check(
             NcnnBackend.ocrCtc(
-                handle, tensor.chw, tensor.width, tensor.height, pe, steps, indices, logp, threads > 1,
+                handle, tensor.chw, tensor.width, tensor.height, pe, steps, dictionary.size, indices, logp, threads > 1,
             ) == steps,
         )
         val elapsedMs = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0

@@ -3,6 +3,8 @@ package eu.kanade.tachiyomi.data.track.myanimelist
 import android.net.Uri
 import androidx.core.net.toUri
 import eu.kanade.tachiyomi.data.database.models.Track
+import eu.kanade.tachiyomi.data.track.OAuthState
+import eu.kanade.tachiyomi.data.track.PkceVerifierStore
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import eu.kanade.tachiyomi.data.track.myanimelist.dto.MALListItem
 import eu.kanade.tachiyomi.data.track.myanimelist.dto.MALListItemStatus
@@ -42,10 +44,12 @@ class MyAnimeListApi(
 
     suspend fun getAccessToken(authCode: String): MALOAuth {
         return withIOContext {
+            val verifier = pkceVerifier.consume()
+                ?: throw IllegalStateException("Missing MyAnimeList PKCE code verifier")
             val formBody: RequestBody = FormBody.Builder()
                 .add("client_id", CLIENT_ID)
                 .add("code", authCode)
-                .add("code_verifier", codeVerifier)
+                .add("code_verifier", verifier)
                 .add("grant_type", "authorization_code")
                 .build()
             with(json) {
@@ -56,14 +60,20 @@ class MyAnimeListApi(
         }
     }
 
-    suspend fun getCurrentUser(): String {
+    suspend fun getCurrentUser(accessToken: String? = null): String {
         return withIOContext {
             val request = Request.Builder()
                 .url("$BASE_API_URL/users/@me")
+                .apply {
+                    if (accessToken != null) {
+                        header("Authorization", "Bearer $accessToken")
+                    }
+                }
                 .get()
                 .build()
+            val callClient = if (accessToken != null) client else authClient
             with(json) {
-                authClient.newCall(request)
+                callClient.newCall(request)
                     .awaitSuccess()
                     .parseAs<MALUser>()
                     .name
@@ -266,6 +276,13 @@ class MyAnimeListApi(
         }
     }
 
+    fun consumeOAuthState(state: String?): Boolean = oauthState.consume(state)
+
+    fun clearPendingAuth() {
+        oauthState.clear()
+        pkceVerifier.clear()
+    }
+
     companion object {
         private const val CLIENT_ID = "c46c9e24640a64dad5be5ca7a1a53a0f"
 
@@ -277,13 +294,28 @@ class MyAnimeListApi(
 
         private const val LIST_PAGINATION_AMOUNT = 250
 
-        private var codeVerifier: String = ""
+        private val pkceVerifier = PkceVerifierStore()
+        private val oauthState = OAuthState()
 
-        fun authUrl(): Uri = "$BASE_OAUTH_URL/authorize".toUri().buildUpon()
-            .appendQueryParameter("client_id", CLIENT_ID)
-            .appendQueryParameter("code_challenge", getPkceChallengeCode())
-            .appendQueryParameter("response_type", "code")
-            .build()
+        internal fun authUrlParameters(): Map<String, String> = linkedMapOf(
+            "client_id" to CLIENT_ID,
+            "code_challenge" to getPkceChallengeCode(),
+            "response_type" to "code",
+            "state" to oauthState.issue(),
+        )
+
+        internal fun consumePendingOAuthState(state: String?): Boolean = oauthState.consume(state)
+
+        internal fun consumePendingCodeVerifier(): String? = pkceVerifier.consume()
+
+        internal fun clearPendingAuthState() {
+            oauthState.clear()
+            pkceVerifier.clear()
+        }
+
+        fun authUrl(): Uri = "$BASE_OAUTH_URL/authorize".toUri().buildUpon().apply {
+            authUrlParameters().forEach { (key, value) -> appendQueryParameter(key, value) }
+        }.build()
 
         fun mangaUrl(id: Long): Uri = "$BASE_API_URL/manga".toUri().buildUpon()
             .appendPath(id.toString())
@@ -308,8 +340,9 @@ class MyAnimeListApi(
         }
 
         private fun getPkceChallengeCode(): String {
-            codeVerifier = PkceUtil.generateCodeVerifier()
-            return codeVerifier
+            val verifier = PkceUtil.generateCodeVerifier()
+            pkceVerifier.store(verifier)
+            return verifier
         }
     }
 }

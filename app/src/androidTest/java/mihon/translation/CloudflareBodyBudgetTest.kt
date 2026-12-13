@@ -193,6 +193,32 @@ class CloudflareBodyBudgetTest {
         }
     }
 
+    @Test
+    fun caseInsensitiveCloudflareServerHeadersTriggerChallengeDetection() {
+        val challengeHtml = "<html><body><div id=\"challenge-error-title\">Synthetic challenge</div></body></html>"
+        val nonChallengeHtml = "<html><body><h1>Ordinary forbidden response</h1></body></html>"
+        for (code in listOf(403, 503)) {
+            for (server in listOf("Cloudflare", "CLOUDFLARE", "Cloudflare-Nginx", "CLOUDFLARE-NGINX")) {
+                withResponse(code, server, challengeHtml) { response, _ ->
+                    assertTrue(
+                        "Mixed-case Cloudflare Server header $code/$server must trigger challenge detection",
+                        interceptor.shouldIntercept(response),
+                    )
+                }
+                withResponse(code, server, nonChallengeHtml) { response, _ ->
+                    assertFalse(
+                        "Mixed-case header $code/$server without challenge markers must remain unselected",
+                        interceptor.shouldIntercept(response),
+                    )
+                }
+            }
+            withResponse(code, "Nginx", challengeHtml) { response, body ->
+                assertFalse("Non-Cloudflare header must stay unselected", interceptor.shouldIntercept(response))
+                assertEquals("Non-Cloudflare responses must not be probed", 0L, body.stream.bytesRead)
+            }
+        }
+    }
+
     private fun selectorInterceptor(selector: (Response) -> Boolean) = object : WebViewInterceptor(
         InstrumentationRegistry.getInstrumentation().targetContext,
         { error("The screen-free outer fixture must not initialize a WebView user agent") },

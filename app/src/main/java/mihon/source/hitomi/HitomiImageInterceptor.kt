@@ -1,5 +1,6 @@
 package mihon.source.hitomi
 
+import eu.kanade.tachiyomi.network.InternalSubRequestTag
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Request
@@ -20,40 +21,72 @@ internal class HitomiImageInterceptor(
     private var cachedAt = 0L
     private var loading: CompletableFuture<HitomiProtocol.Routing>? = null
 
+    internal fun freshCachedRouting(): HitomiProtocol.Routing? = synchronized(routingLock) {
+        val cached = cachedRouting
+        if (cached != null && nanoTime() - cachedAt in 0 until CACHE_NANOS) cached else null
+    }
+
+    internal fun updateCachedRouting(route: HitomiProtocol.Routing) {
+        synchronized(routingLock) {
+            cachedRouting = route
+            cachedAt = nanoTime()
+        }
+    }
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         if (original.method != "GET" && original.method != "HEAD") return chain.proceed(original)
         val image = imageRequest(original.url) ?: return chain.proceed(original)
+        val cdnBaseRequest = original.withHitomiRefererIfMissing()
         // Covers already-persisted atn URLs; metadata does not have to fetch gg.js for every cover.
         val request = if (image.thumbnailSize != null) {
-            original.newBuilder().url(image.url(routing(chain, original, refresh = false))).build()
+            cdnBaseRequest.newBuilder().url(image.url(routing(chain, cdnBaseRequest))).build()
         } else {
-            original
+            cdnBaseRequest
         }
         val response = chain.proceed(request)
         if (response.code != 403 && response.code != 404) return response
         response.close()
-        val route = routing(chain, original, refresh = true)
+        val cachedRoute = freshCachedRouting()
+        val cachedUrl = cachedRoute?.let(image::url)
+        if (cachedUrl != null && cachedUrl != request.url.toString()) {
+            val cachedResponse = chain.proceed(cdnBaseRequest.newBuilder().url(cachedUrl).build())
+            if (cachedResponse.code != 403 && cachedResponse.code != 404) return cachedResponse
+            cachedResponse.close()
+        }
+        val route = routing(chain, cdnBaseRequest, failedRoute = cachedRoute)
         // Return the retry directly: another 403/404 must not cause an unbounded loop.
-        return chain.proceed(original.newBuilder().url(image.url(route)).build())
+        return chain.proceed(cdnBaseRequest.newBuilder().url(image.url(route)).build())
     }
 
-    private fun routing(chain: Interceptor.Chain, request: Request, refresh: Boolean): HitomiProtocol.Routing {
-        return try {
-            routingOnce(chain, request, refresh)
-        } catch (error: RoutingOwnerCancelledException) {
-            // The shared lookup belongs to another image call. Its cancellation must not cancel
-            // this cover too. Retry ownership once; repeated cancellations cannot loop indefinitely.
-            if (chain.call().isCanceled()) throw IOException("Canceled", error)
-            routingOnce(chain, request, refresh)
+    private fun routing(
+        chain: Interceptor.Chain,
+        request: Request,
+        failedRoute: HitomiProtocol.Routing? = null,
+    ): HitomiProtocol.Routing {
+        var handoffs = 0
+        while (true) {
+            try {
+                return routingOnce(chain, request, failedRoute)
+            } catch (error: RoutingOwnerCancelledException) {
+                // The shared lookup belongs to another image call. Its cancellation must not cancel
+                // this cover too. Retry ownership across bounded handoffs while this call is active.
+                if (chain.call().isCanceled()) throw IOException("Canceled", error)
+                if (++handoffs > MAX_OWNER_HANDOFFS) throw error
+            }
         }
     }
 
-    private fun routingOnce(chain: Interceptor.Chain, request: Request, refresh: Boolean): HitomiProtocol.Routing {
+    private fun routingOnce(
+        chain: Interceptor.Chain,
+        request: Request,
+        failedRoute: HitomiProtocol.Routing?,
+    ): HitomiProtocol.Routing {
         var owner = false
         val future = synchronized(routingLock) {
             val cached = cachedRouting
-            if (!refresh && cached != null && nanoTime() - cachedAt in 0 until CACHE_NANOS) return cached
+            // A different lookup may have refreshed the route while the failed image request was in flight.
+            if (cached != null && cached !== failedRoute && nanoTime() - cachedAt in 0 until CACHE_NANOS) return cached
             loading ?: CompletableFuture<HitomiProtocol.Routing>().also {
                 loading = it
                 owner = true
@@ -78,14 +111,18 @@ internal class HitomiImageInterceptor(
             }
         }
         try {
-            val routingRequest = request.newBuilder().url("${HitomiClient.INDEX}/gg.js")
+            val routingRequest = Request.Builder()
+                .url("${HitomiClient.INDEX}/gg.js")
                 .get()
-                .removeHeader("Range")
-                .removeHeader("If-None-Match")
-                .removeHeader("If-Modified-Since")
-                .header("Cache-Control", "no-cache").build()
+                .header("Referer", HITOMI_REFERER)
+                .header("Cache-Control", "no-cache")
+                .apply {
+                    request.header("User-Agent")?.let { header("User-Agent", it) }
+                }
+                .tag(InternalSubRequestTag::class.java, InternalSubRequestTag)
+                .build()
             val route = chain.proceed(routingRequest).use { response ->
-                if (!response.isSuccessful) throw IOException("Image routing refresh failed (HTTP ${response.code})")
+                if (response.code != 200) throw IOException("Image routing refresh failed (HTTP ${response.code})")
                 val source = response.body.source()
                 source.request(1_000_001)
                 if (source.buffer.size > 1_000_000) throw IOException("Image routing response too large")
@@ -98,6 +135,7 @@ internal class HitomiImageInterceptor(
             synchronized(routingLock) {
                 cachedRouting = route
                 cachedAt = nanoTime()
+                if (loading === future) loading = null
             }
             future.complete(route)
             return route
@@ -159,8 +197,15 @@ internal class HitomiImageInterceptor(
         return ImageRequest(hash, extension)
     }
 
+    private fun Request.withHitomiRefererIfMissing(): Request {
+        if (header("Referer") != null) return this
+        return newBuilder().header("Referer", HITOMI_REFERER).build()
+    }
+
     private companion object {
         const val CACHE_NANOS = 60_000_000_000L
+        const val MAX_OWNER_HANDOFFS = 16
+        const val HITOMI_REFERER = "https://hitomi.la/"
         val HASH = Regex("[a-fA-F0-9]{3,128}")
         val PAGE_HOST = Regex("[aw][12]\\.gold-usergeneratedcontent\\.net")
         val PATH_SEGMENT = Regex("[A-Za-z0-9_-]+")

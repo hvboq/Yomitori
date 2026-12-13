@@ -56,13 +56,13 @@ class HitomiOemPickerActivity : ComponentActivity() {
                     Button(
                         onClick = {
                             launched = true
-                            picker.launch(null)
+                            picker.launch(session.initialUri)
                         },
                         enabled = !launched,
                     ) {
                         Text("Choose new audit folder")
                     }
-                    Text("The audit stores at most two images and removes only recorded audit documents.")
+                    Text("The audit removes only recorded documents in the selected folder.")
                 }
             }
         }
@@ -70,7 +70,7 @@ class HitomiOemPickerActivity : ComponentActivity() {
 
     data class PickResult(val uri: Uri?, val flags: Int)
 
-    class Session(val uuid: UUID) {
+    class Session(val uuid: UUID, val initialUri: Uri? = null) {
         val folderName = "hitomi-downloader-$uuid"
         val result = CompletableDeferred<PickResult>()
     }

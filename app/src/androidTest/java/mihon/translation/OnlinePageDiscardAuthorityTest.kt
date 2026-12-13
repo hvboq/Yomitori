@@ -155,6 +155,41 @@ class OnlinePageDiscardAuthorityTest {
         }
     }
 
+    @Test
+    fun onlineCacheSourceBackupPermitsEvictionAndRejectsTamperedOrExtraImages() = runBlocking {
+        fixture { f ->
+            File(f.directory, "source.bin").writeBytes(f.source)
+            File(f.directory, "origin.json").writeText("{\"version\":1}")
+            val state = f.journal(complete = true)
+            assertTrue(state.complete)
+            f.readOnly(true)
+        }
+        fixture { f ->
+            File(f.directory, "source.bin").writeBytes(f.source)
+            File(f.directory, "origin.json").writeText("{\"version\":1}")
+            f.completeFresh()
+            val displayHash = sha(f.page.readBytes())
+            f.readOnly(true, displayHash)
+
+            val origin = File(f.directory, "origin.json")
+            assertTrue(origin.delete())
+            f.readOnly(false, displayHash)
+            origin.writeText("{\"version\":1}")
+            f.readOnly(true, displayHash)
+
+            val sourceBackup = File(f.directory, "source.bin")
+            sourceBackup.writeBytes(png(Color.RED))
+            f.readOnly(false, displayHash)
+            sourceBackup.writeBytes(f.source)
+            f.readOnly(true, displayHash)
+
+            val extra = File(f.directory, "other.bin").apply { writeBytes(png(Color.GREEN)) }
+            f.readOnly(false, displayHash)
+            assertTrue(extra.delete())
+            f.readOnly(true, displayHash)
+        }
+    }
+
     private class CaptureInterrupted : Error("neutral-owned-capture-interruption")
 
     private inner class Fixture(val directory: File) {

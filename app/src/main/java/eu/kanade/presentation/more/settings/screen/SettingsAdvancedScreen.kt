@@ -222,12 +222,18 @@ object SettingsAdvancedScreen : SearchableSettings {
                     title = stringResource(MR.strings.pref_clear_webview_data),
                     onClick = {
                         try {
-                            WebView(context).run {
-                                setDefaultSettings()
-                                clearCache(true)
-                                clearFormData()
-                                clearHistory()
-                                clearSslPreferences()
+                            val webView = WebView(context)
+                            try {
+                                webView.run {
+                                    setDefaultSettings()
+                                    clearCache(true)
+                                    clearFormData()
+                                    clearHistory()
+                                    clearSslPreferences()
+                                }
+                            } finally {
+                                webView.stopLoading()
+                                webView.destroy()
                             }
                             WebStorage.getInstance().deleteAllData()
                             context.applicationInfo?.dataDir?.let { File("$it/app_webview/").deleteRecursively() }

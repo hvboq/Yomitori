@@ -16,6 +16,14 @@ function Invoke-Checked {
     & $Program @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Program failed (exit $LASTEXITCODE)." }
 }
+function Format-WindowsProcessArgument {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+    if ($Value -eq '') { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
 Push-Location $projectRoot
 try {
     switch ($Action) {
@@ -24,8 +32,14 @@ try {
             Write-Output "JAVA_HOME: $env:JAVA_HOME"
             Write-Output "ANDROID_HOME: $env:ANDROID_HOME"
             Invoke-Checked "$env:JAVA_HOME/bin/java.exe" @('-version')
+            $ndkVersion = '29.0.14206865'
+            $versionsToml = Join-Path $projectRoot 'gradle/mihon.versions.toml'
+            if (Test-Path -LiteralPath $versionsToml) {
+                $ndkMatch = Select-String -LiteralPath $versionsToml -Pattern '^\s*android-ndk\s*=\s*"([^"]+)"' | Select-Object -First 1
+                if ($ndkMatch) { $ndkVersion = $ndkMatch.Matches[0].Groups[1].Value }
+            }
             $required = @('platforms/android-37.0/android.jar', 'build-tools/37.0.0/aapt2.exe',
-                'ndk/28.2.13676358/source.properties', 'cmake/3.22.1/bin/cmake.exe',
+                "ndk/$ndkVersion/source.properties", 'cmake/3.22.1/bin/cmake.exe',
                 'cmdline-tools/latest/bin/sdkmanager.bat')
             foreach ($relative in $required) {
                 if (-not (Test-Path "$env:ANDROID_HOME/$relative")) { throw "Missing SDK component: $relative" }
@@ -43,6 +57,9 @@ try {
         'build' { Invoke-Checked '.\gradlew.bat' @(':app:assembleDebug', '--console=plain') }
         'models' { Invoke-Checked 'python' @('scripts/prepare_translation_models.py') }
         'emulator' {
+            if ($Avd -notmatch '^[A-Za-z0-9._-]+$') {
+                throw "Invalid AVD name (allowed: letters, digits, '.', '_', '-'): $Avd"
+            }
             $avds = & "$env:ANDROID_HOME/emulator/emulator.exe" -list-avds
             if ($LASTEXITCODE -ne 0 -or $Avd -notin $avds) { throw "AVD not found: $Avd" }
             $emulatorArgs = @('-avd', $Avd, '-no-audio', '-no-snapshot', '-gpu', 'swiftshader', '-memory', '8192')
@@ -51,7 +68,8 @@ try {
                 $emulatorArgs += @('-dns-server', ($DnsServers -join ','))
             }
             if ($Headless) { $emulatorArgs += '-no-window' }
-            Start-Process -FilePath "$env:ANDROID_HOME/emulator/emulator.exe" -ArgumentList $emulatorArgs -WindowStyle Hidden
+            $quotedEmulatorArgs = @($emulatorArgs | ForEach-Object { Format-WindowsProcessArgument $_ })
+            Start-Process -FilePath "$env:ANDROID_HOME/emulator/emulator.exe" -ArgumentList $quotedEmulatorArgs -WindowStyle Hidden
             Write-Output 'Emulator starting with 8 GB RAM. Wait for Android to finish booting before install.'
         }
         'install' {
@@ -65,7 +83,8 @@ try {
         'studio' {
             $launcher = Join-Path $env:ProgramFiles 'Android/Android Studio/bin/studio64.exe'
             if (-not (Test-Path $launcher)) { throw "Android Studio not found: $launcher" }
-            Start-Process -FilePath $launcher -ArgumentList ('"' + $projectRoot + '"') -WindowStyle Hidden
+            $quotedProjectRoot = Format-WindowsProcessArgument $projectRoot
+            Start-Process -FilePath $launcher -ArgumentList $quotedProjectRoot -WindowStyle Hidden
         }
     }
 } finally { Pop-Location }

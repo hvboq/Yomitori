@@ -54,6 +54,11 @@ class NotificationReceiver : BroadcastReceiver() {
             ACTION_DISMISS_NOTIFICATION -> dismissNotification(context, intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1))
             // Resume the download service
             ACTION_RESUME_DOWNLOADS -> downloadManager.startDownloads()
+            // Retry all failed downloads
+            ACTION_RETRY_DOWNLOADS -> {
+                downloadManager.retryAllFailedDownloads()
+                dismissNotification(context, Notifications.ID_DOWNLOAD_CHAPTER_ERROR)
+            }
             // Pause the download service
             ACTION_PAUSE_DOWNLOADS -> downloadManager.pauseDownloads()
             // Clear the download queue
@@ -83,9 +88,8 @@ class NotificationReceiver : BroadcastReceiver() {
                 val sourceId = intent.getLongExtra(EXTRA_SOURCE_ID, -1L)
                 if (sourceId != -1L) {
                     val anchor = Injekt.get<SourcePreferences>().browseAnchor(sourceId).get()
-                    Injekt.get<BrowseAnchorLoadManager>().start(sourceId, anchor)
+                    Injekt.get<BrowseAnchorLoadManager>().start(sourceId, anchor, fromNotification = true)
                 }
-                context.cancelNotification(Notifications.ID_ANCHOR_LOAD_COMPLETE)
             }
             // Open reader activity
             ACTION_OPEN_CHAPTER -> {
@@ -254,6 +258,7 @@ class NotificationReceiver : BroadcastReceiver() {
         private const val ACTION_OPEN_ENTRY = "$ID.$NAME.ACTION_OPEN_ENTRY"
 
         private const val ACTION_RESUME_DOWNLOADS = "$ID.$NAME.ACTION_RESUME_DOWNLOADS"
+        private const val ACTION_RETRY_DOWNLOADS = "$ID.$NAME.ACTION_RETRY_DOWNLOADS"
         private const val ACTION_PAUSE_DOWNLOADS = "$ID.$NAME.ACTION_PAUSE_DOWNLOADS"
         private const val ACTION_CLEAR_DOWNLOADS = "$ID.$NAME.ACTION_CLEAR_DOWNLOADS"
 
@@ -275,6 +280,18 @@ class NotificationReceiver : BroadcastReceiver() {
         internal fun resumeDownloadsPendingBroadcast(context: Context): PendingIntent {
             val intent = Intent(context, NotificationReceiver::class.java).apply {
                 action = ACTION_RESUME_DOWNLOADS
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        internal fun retryDownloadsPendingBroadcast(context: Context): PendingIntent {
+            val intent = Intent(context, NotificationReceiver::class.java).apply {
+                action = ACTION_RETRY_DOWNLOADS
             }
             return PendingIntent.getBroadcast(
                 context,

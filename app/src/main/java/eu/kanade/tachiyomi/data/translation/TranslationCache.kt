@@ -3,23 +3,31 @@ package eu.kanade.tachiyomi.data.translation
 import android.content.Context
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.download.DownloadProvider
+import eu.kanade.tachiyomi.data.download.Downloader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import logcat.LogPriority
 import logcat.logcat
+import tachiyomi.core.common.storage.extension
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.source.service.SourceManager
+import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.domain.translation.service.TranslationPreferences
+import tachiyomi.source.local.LocalSource
+import tachiyomi.source.local.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
 /**
  * 每本漫畫「已翻章數」的輕量快取（給書庫封面徽章用，對照 [eu.kanade.tachiyomi.data.download.DownloadCache]）。
  *
- * **懶算 + 快取**：首次查某本時掃它的下載夾、數有 `.yakuyomi_translated` marker 的章
- * （鬆散＝夾內檔、CBZ＝archive entry），之後走快取。翻完一章（[TranslationManager]）或刪下載
+ * **懶算 + 快取**：首次查某本時掃它的下載夾（本地來源掃 `<local>/<manga.url>`）、數有 `.yakuyomi_translated`
+ * marker 的章（鬆散＝夾內檔、CBZ＝archive entry），之後走快取。翻完一章（[TranslationManager]）或刪下載
  * （`DownloadManager`）時 [invalidate] 該本、發 [changes] 讓書庫重算。
  */
 class TranslationCache(
@@ -27,6 +35,7 @@ class TranslationCache(
     private val provider: DownloadProvider = Injekt.get(),
     private val sourceManager: SourceManager = Injekt.get(),
     private val translationPreferences: TranslationPreferences = Injekt.get(),
+    private val storageManager: StorageManager? = runCatching { Injekt.get<StorageManager>() }.getOrNull(),
 ) {
     // 「整章翻完」判準委派 PageTranslator.isChapterTranslated（單一真理來源）；lazy＝多數本徽章=0、根本不建。
     private val pageTranslator by lazy { PageTranslator(context) }
@@ -40,6 +49,19 @@ class TranslationCache(
     /** 版本計數：每次失效 +1（StateFlow 初始就有值，書庫 combine 才不會卡等）。 */
     val changes: StateFlow<Int> = cache.changes
 
+    init {
+        scope.launch {
+            translationPreferences.translationSourcesExclude.changes()
+                .drop(1)
+                .collect { invalidateAll() }
+        }
+        storageManager?.let { sm ->
+            scope.launch {
+                sm.changes.collect { invalidateAll() }
+            }
+        }
+    }
+
     /**
      * 某本已翻章數。**非阻塞**：已算過走快取；沒算過立刻回 0、同時在背景掃，掃完若 >0 才 bump [changes]
      * 讓書庫重組套上真值。避免在書庫 flow 上同步掃資料夾/開壓縮檔（本地多話 zip 會讓每次開 app 卡轉圈）。
@@ -49,9 +71,25 @@ class TranslationCache(
     private suspend fun scan(manga: Manga): Int {
         // 排除的來源＝不會被翻、徽章必為 0 → 連掃都不用掃（便宜過濾，保留冷啟動效能）。
         if (!isTranslatable(manga)) return 0
+        if (manga.isLocal()) {
+            sourceManager.isInitialized.first { it }
+            val local = sourceManager.get(manga.source) as? LocalSource ?: return 0
+            return local.getChapterFiles(manga.url).count { file ->
+                (file.isDirectory || !file.extension.equals("epub", true)) && hasMarker(file)
+            }
+        }
         val source = sourceManager.getOrStub(manga.source)
         val mangaDir = provider.findMangaDir(manga.title, source) ?: return 0
-        return mangaDir.listFiles().orEmpty().count { hasMarker(it) }
+        return mangaDir.listFiles().orEmpty().count { file ->
+            isScannableChapterFile(file) && hasMarker(file)
+        }
+    }
+
+    private fun isScannableChapterFile(file: UniFile): Boolean {
+        val name = file.name ?: return false
+        if (name.endsWith(Downloader.TMP_DIR_SUFFIX)) return false
+        if (file.isDirectory) return true
+        return file.isFile && file.extension.equals("cbz", ignoreCase = true)
     }
 
     /**

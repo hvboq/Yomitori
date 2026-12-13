@@ -7,11 +7,17 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import eu.kanade.tachiyomi.data.translation.OcrProgressCodec
 import eu.kanade.tachiyomi.data.translation.OriginalMaterial
 import eu.kanade.tachiyomi.data.translation.PartialPageStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -124,6 +130,95 @@ class OnlineSelectedPageCacheTest {
     }
 
     @Test
+    fun diagnosticRetainPreservesBytesAndMtimesWhileDefaultRetainStillUpdatesLru() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val cache = OnlinePageCache(fixture.context, OnlineSelectedPageFixture.smallLimits(entries = 2))
+            val original = OnlineSelectedPageFixture.original(0)
+            val first = cache.capture(OnlinePageCache.sha("diagnostic-lru-a")) { ByteArrayInputStream(original) }
+                .use { it.entry }
+            val second = cache.capture(OnlinePageCache.sha("diagnostic-lru-b")) { ByteArrayInputStream(original) }
+                .use { it.entry }
+            val firstTime = 1_600_000_000_000L
+            val secondTime = firstTime + 60_000L
+            assertTrue(first.directory.setLastModified(firstTime))
+            assertTrue(second.directory.setLastModified(secondTime))
+            assertEquals(firstTime, first.directory.lastModified())
+            assertEquals(secondTime, second.directory.lastModified())
+            val root = checkNotNull(first.directory.parentFile)
+            val beforeBytes = snapshot(root)
+            val beforeTimes = modificationTimes(root)
+            cache.retain(first, touch = false).use { held ->
+                assertSame(first, held.entry)
+                assertEquals(beforeBytes, snapshot(root))
+                assertEquals(beforeTimes, modificationTimes(root))
+            }
+            assertEquals(beforeBytes, snapshot(root))
+            assertEquals(beforeTimes, modificationTimes(root))
+
+            // Positive control: an ordinary lease keeps its established on-disk LRU behavior.
+            cache.retain(first).use { held ->
+                assertSame(first, held.entry)
+                assertTrue(first.directory.lastModified() > secondTime)
+            }
+            assertEquals(beforeBytes, snapshot(root))
+            val unchangedTimes = beforeTimes - first.directory.name
+            assertEquals(unchangedTimes, modificationTimes(root) - first.directory.name)
+            cache.capture(OnlinePageCache.sha("diagnostic-lru-c")) { ByteArrayInputStream(original) }.use {
+                assertTrue(first.directory.exists())
+                assertFalse(second.directory.exists())
+                assertArrayEquals(original, it.entry.page.readBytes())
+            }
+        }
+    }
+
+    @Test
+    fun nestedDiagnosticPinsSurviveTrimUntilCancellationReleasesTheLastLease() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val limits = OnlineSelectedPageFixture.smallLimits(entries = 1).copy(retainedBytes = 1)
+            val cache = OnlinePageCache(fixture.context, limits)
+            val original = OnlineSelectedPageFixture.original(0)
+            val entry = cache.capture(OnlinePageCache.sha("diagnostic-cancellation")) { ByteArrayInputStream(original) }
+                .use { it.entry }
+            val fixedTime = 1_600_000_000_000L
+            assertTrue(entry.directory.setLastModified(fixedTime))
+            assertEquals(fixedTime, entry.directory.lastModified())
+            val root = checkNotNull(entry.directory.parentFile)
+            val beforeBytes = snapshot(root)
+            val beforeTimes = modificationTimes(root)
+            val outer = cache.retain(entry, touch = false)
+            val acquired = CompletableDeferred<Unit>()
+            val reading = launch(start = CoroutineStart.UNDISPATCHED) {
+                cache.retain(entry, touch = false).use { held ->
+                    assertSame(entry, held.entry)
+                    acquired.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            try {
+                acquired.await()
+                cache.trim()
+                assertEquals(beforeBytes, snapshot(root))
+                assertEquals(beforeTimes, modificationTimes(root))
+                outer.close()
+                outer.close()
+                cache.trim()
+                assertTrue(entry.directory.exists())
+                assertEquals(beforeBytes, snapshot(root))
+                assertEquals(beforeTimes, modificationTimes(root))
+                reading.cancelAndJoin()
+                assertEquals(beforeBytes, snapshot(root))
+                assertEquals(beforeTimes, modificationTimes(root))
+                cache.trim()
+                assertFalse(entry.directory.exists())
+                assertTrue(root.listFiles().orEmpty().isEmpty())
+            } finally {
+                outer.close()
+                reading.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun pendingJournalRetainsSuccessfulTargetsButVerifiedCompletedJournalCanBeEvicted() = runBlocking {
         OnlineSelectedPageFixture.run { fixture ->
             val cache = OnlinePageCache(fixture.context, OnlineSelectedPageFixture.smallLimits(entries = 1))
@@ -211,6 +306,56 @@ class OnlineSelectedPageCacheTest {
         }
     }
 
+    @Test
+    fun emptyUnrecognizedAndHeaderOnlySourcesLeaveNoCapturedPage() = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val cache = OnlinePageCache(fixture.context)
+            val identity = OnlinePageCache.sha("invalid-source")
+            val png = OnlineSelectedPageFixture.original(0)
+            for (invalid in listOf(byteArrayOf(), "Unavailable".toByteArray(), png.copyOf(8))) {
+                val error = runCatching {
+                    cache.capture(identity) { ByteArrayInputStream(invalid) }.close()
+                }.exceptionOrNull()
+                assertTrue(error is OnlineSourceImageException)
+                assertTrue(File(fixture.context.cacheDir, "online-reader-pages-v1").listFiles().orEmpty().isEmpty())
+            }
+            val diskFailure = IOException("Fixture source stream failed")
+            assertSame(diskFailure, runCatching { cache.capture(identity) { throw diskFailure } }.exceptionOrNull())
+            cache.capture(identity) { ByteArrayInputStream(png) }.use {
+                assertArrayEquals(png, it.entry.page.readBytes())
+            }
+        }
+    }
+
+    @Test
+    fun concurrentOnlinePageCacheCreationOnFreshDirectorySucceeds(): Unit = runBlocking {
+        OnlineSelectedPageFixture.run { fixture ->
+            val rootDir = File(fixture.context.cacheDir, "online-reader-pages-v1")
+            assertFalse(rootDir.exists())
+            val threadCount = 8
+            val gate = java.util.concurrent.CountDownLatch(1)
+            val done = java.util.concurrent.CountDownLatch(threadCount)
+            val failures = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+            val workers = List(threadCount) {
+                Thread {
+                    try {
+                        gate.await()
+                        OnlinePageCache(fixture.context)
+                    } catch (t: Throwable) {
+                        failures += t
+                    } finally {
+                        done.countDown()
+                    }
+                }.apply { start() }
+            }
+            gate.countDown()
+            assertTrue(done.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            workers.forEach { it.join(1_000) }
+            assertTrue("Concurrent OnlinePageCache constructors failed: $failures", failures.isEmpty())
+            assertTrue(rootDir.isDirectory)
+        }
+    }
+
     private suspend fun reject(block: suspend () -> Unit) {
         var rejected = false
         try {
@@ -223,6 +368,9 @@ class OnlineSelectedPageCacheTest {
 
     private fun snapshot(directory: File): Map<String, String> = directory.walkTopDown()
         .filter { it.isFile }.associate { it.relativeTo(directory).invariantSeparatorsPath to sha(it.readBytes()) }
+
+    private fun modificationTimes(directory: File): Map<String, Long> = directory.walkTopDown()
+        .associate { it.relativeTo(directory).invariantSeparatorsPath to it.lastModified() }
 
     private fun sha(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 255) }

@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.data.translation
 
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -85,5 +86,55 @@ class PendingTranslationDispatchTest {
             },
         )
         assertTrue(invoked)
+    }
+
+    @Test
+    fun stopBeforeCompletionReportsSuppressedOutcomeSeparatelyFromEnqueued() {
+        val dispatch = PendingTranslationDispatch()
+        var pending = false
+        var enqueued = false
+        dispatch.mark(7) { pending = true }
+        dispatch.cancel(7, { pending }) { pending = false }
+
+        val outcome = dispatch.onDownloadedOutcome(7) {
+            enqueued = true
+            true
+        }
+        assertEquals(PendingTranslationDispatch.Outcome.SUPPRESSED_BY_STOP, outcome)
+        assertFalse(enqueued)
+    }
+
+    @Test
+    fun downloadCancellationClearsStoppedSuppressionSoFutureDownloadCanAutoTranslate() {
+        val tracked = PendingTranslationDispatch(trackDownloadCancellation = true)
+        val untracked = PendingTranslationDispatch(trackDownloadCancellation = false)
+        var trackedPending = false
+        var untrackedPending = false
+        tracked.mark(99) { trackedPending = true }
+        tracked.cancel(99, { trackedPending }) { trackedPending = false }
+        untracked.mark(99) { untrackedPending = true }
+        untracked.cancel(99, { untrackedPending }) { untrackedPending = false }
+
+        PendingTranslationDispatch.clearStoppedForDownloadCancellation(listOf(99))
+
+        var trackedInvoked = false
+        assertEquals(
+            PendingTranslationDispatch.Outcome.ENQUEUED,
+            tracked.onDownloadedOutcome(99) {
+                trackedInvoked = true
+                true
+            },
+        )
+        assertTrue(trackedInvoked)
+
+        var untrackedInvoked = false
+        assertEquals(
+            PendingTranslationDispatch.Outcome.SUPPRESSED_BY_STOP,
+            untracked.onDownloadedOutcome(99) {
+                untrackedInvoked = true
+                true
+            },
+        )
+        assertFalse(untrackedInvoked)
     }
 }

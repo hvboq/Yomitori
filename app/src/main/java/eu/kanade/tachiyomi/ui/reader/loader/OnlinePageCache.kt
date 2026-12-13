@@ -7,6 +7,7 @@ import androidx.core.net.toUri
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.translation.PageSizeCap
 import eu.kanade.tachiyomi.data.translation.PageTranslator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -18,8 +19,13 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.UUID
+
+internal class OnlineSourceImageException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /** Private loose-page authorities. No entry is a DownloadProvider chapter or a user file. */
 internal class OnlinePageCache(context: Context, private val limits: Limits = Limits()) {
@@ -66,7 +72,7 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
     }
 
     private val root = File(context.cacheDir.canonicalFile, "online-reader-pages-v1").apply {
-        if (!exists() && !mkdir()) throw IOException("Cannot create online reader cache")
+        if (!mkdir() && !isDirectory) throw IOException("Cannot create online reader cache")
     }.canonicalFile
     private val translator by lazy { PageTranslator(context) }
 
@@ -103,14 +109,13 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
                             target.fd.sync()
                         }
                     }
-                    check(length > 0)
                     val sourceSha = digest.digest().hex()
-                    val extension = ImageUtil.findImageType(stage::inputStream)?.extension
-                        ?: throw IOException("Unsupported online page image")
+                    val extension = stage.inputStream().use(ImageUtil::readImageType)?.extension
+                        ?: throw OnlineSourceImageException("Unsupported or empty online page image")
                     val dimensions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(stage.path, dimensions)
                     if (dimensions.outWidth <= 0 || dimensions.outHeight <= 0) {
-                        throw IOException("Cannot read online page dimensions")
+                        throw OnlineSourceImageException("Cannot read online page dimensions")
                     }
                     if (dimensions.outWidth.toLong() * dimensions.outHeight > limits.pagePixels) throw TooManyPixels()
                     val name = sha("online-page-v1\n$identity\n$sourceSha")
@@ -126,10 +131,10 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
                         val prepared = File(root, "prepare-${UUID.randomUUID()}")
                         check(prepared.mkdir())
                         try {
-                            val source = File(prepared, SOURCE)
-                            stage.copyTo(source, overwrite = false)
                             val page = File(prepared, "page.$extension")
                             stage.copyTo(page, overwrite = false)
+                            val source = File(prepared, SOURCE)
+                            if (!stage.renameTo(source)) stage.copyTo(source, overwrite = false)
                             val metadata = JSONObject()
                                 .put("version", 1)
                                 .put("identity", identity)
@@ -157,17 +162,22 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
         }
     }
 
-    /** Pin an exact established authority before storage/native work or an open display stream. */
-    fun retain(entry: Entry): Lease = synchronized(monitor) {
+    /** Diagnostics pin the same authority without changing its eviction recency on disk. */
+    fun retain(entry: Entry, touch: Boolean = true): Lease = synchronized(monitor) {
         checkEntryPath(entry.directory)
         check(entry.page.isFile && entry.page.canonicalFile.parentFile == entry.directory)
-        lease(entry)
+        lease(entry, touch)
     }
 
     fun open(entry: Entry): InputStream {
         val held = retain(entry)
         try {
-            return object : FilterInputStream(entry.page.inputStream()) {
+            val stream = Files.newInputStream(
+                entry.page.toPath(),
+                StandardOpenOption.READ,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+            return object : FilterInputStream(stream) {
                 override fun close() {
                     try {
                         super.close()
@@ -202,10 +212,14 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
     }
 
     fun exists(entry: Entry): Boolean = synchronized(monitor) {
-        runCatching {
+        try {
             checkEntryPath(entry.directory)
             entry.page.isFile && entry.page.canonicalFile.parentFile == entry.directory
-        }.getOrDefault(false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /** Revoke the cache's completed-display proof before any new storage mutation. */
@@ -250,10 +264,10 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
         }
     }
 
-    private fun lease(entry: Entry): Lease {
+    private fun lease(entry: Entry, touch: Boolean = true): Lease {
         val key = entry.directory.path
         pins[key] = (pins[key] ?: 0) + 1
-        entry.directory.setLastModified(System.currentTimeMillis())
+        if (touch) entry.directory.setLastModified(System.currentTimeMillis())
         return Lease(entry) {
             synchronized(monitor) {
                 val count = checkNotNull(pins[key])
@@ -371,35 +385,45 @@ internal class OnlinePageCache(context: Context, private val limits: Limits = Li
         directory.walkBottomUp().forEach { check(it.delete()) }
     }
 
-    private fun canEvict(directory: File): Boolean = runCatching {
-        val entry = readEntry(directory)
-        val materials = File(directory, ".yakuyomi")
-        if (!materials.exists()) return@runCatching true
-        check(materials.isDirectory && materials.canonicalFile == materials)
-        val proof = File(directory, COMPLETE)
-        val expectedDisplaySha = if (proof.exists()) {
-            runCatching {
-                requireRegular(proof)
-                check(proof.length() in 1..4096)
-                val value = JSONObject(proof.readText(Charsets.UTF_8))
-                check(value.getInt("version") == 1 && value.getString("identity") == entry.identity)
-                check(value.getString("sourceSha256") == entry.sourceSha256)
-                check(value.getLong("displayBytes") == entry.page.length())
-                value.getString("displaySha256").also { check(HEX.matches(it)) }
-            }.getOrElse { return false }
-        } else {
-            null
+    private fun canEvict(directory: File): Boolean {
+        return try {
+            val entry = readEntry(directory)
+            val materials = File(directory, ".yakuyomi")
+            if (!materials.exists()) return true
+            check(materials.isDirectory && materials.canonicalFile == materials)
+            val proof = File(directory, COMPLETE)
+            val expectedDisplaySha = if (proof.exists()) {
+                try {
+                    requireRegular(proof)
+                    check(proof.length() in 1..4096)
+                    val value = JSONObject(proof.readText(Charsets.UTF_8))
+                    check(value.getInt("version") == 1 && value.getString("identity") == entry.identity)
+                    check(value.getString("sourceSha256") == entry.sourceSha256)
+                    check(value.getLong("displayBytes") == entry.page.length())
+                    value.getString("displaySha256").also { check(HEX.matches(it)) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return false
+                }
+            } else {
+                null
+            }
+            // A complete journal also has partial-* files. Only the storage layer can prove that
+            // it is complete and recoverable; pending, torn or orphan material remains protected.
+            translator.canDiscardOnlinePage(
+                entry.chapterDir,
+                entry.page.name,
+                entry.sourceSha256,
+                entry.sourceBytes,
+                expectedDisplaySha,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
         }
-        // A complete journal also has partial-* files. Only the storage layer can prove that
-        // it is complete and recoverable; pending, torn or orphan material remains protected.
-        translator.canDiscardOnlinePage(
-            entry.chapterDir,
-            entry.page.name,
-            entry.sourceSha256,
-            entry.sourceBytes,
-            expectedDisplaySha,
-        )
-    }.getOrDefault(false)
+    }
 
     private fun deletePrepared(directory: File) {
         check(PREPARED.matches(directory.name) && directory.parentFile == root)

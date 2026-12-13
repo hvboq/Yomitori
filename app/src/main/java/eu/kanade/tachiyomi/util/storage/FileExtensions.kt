@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.util.storage
 import android.content.Context
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.BuildConfig
 import java.io.File
 
@@ -17,6 +18,10 @@ val Context.cacheImageDir: File
 fun File.getUriCompat(context: Context): Uri {
     return FileProvider.getUriForFile(context, BuildConfig.APPLICATION_ID + ".provider", this)
 }
+
+/** Match an existing direct child by its complete URI before querying provider-backed file type. */
+fun UniFile.findChildFileByUri(uri: Uri): UniFile? =
+    listFiles()?.firstOrNull { it.uri == uri && it.isFile }
 
 /**
  * Copies this file to the given [target] file while marking the file as read-only.

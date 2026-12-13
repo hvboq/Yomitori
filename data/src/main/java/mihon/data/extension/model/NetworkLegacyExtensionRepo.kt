@@ -27,7 +27,7 @@ data class NetworkLegacyExtensionRepo(
             badgeLabel = meta.shortName ?: meta.name,
             signingKey = meta.signingKeyFingerprint,
             contact = ExtensionStore.Contact(
-                website = meta.website,
+                website = sanitizeExtensionContactUrl(meta.website).orEmpty(),
                 discord = null,
             ),
             isLegacy = true,

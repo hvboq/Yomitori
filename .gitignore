@@ -26,8 +26,16 @@ keystore.properties
 
 # Local verified translation models (downloaded by scripts/prepare_translation_models.py)
 .translation-models/
+*.ncnn.bin
+*.ncnn.param
+*.onnx
+
+# Built Android packages (never commit)
+*.apk
+*.aab
 
 # Local credentials and signing containers
+secrets.properties
 .env
 .env.*
 !.env.example

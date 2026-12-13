@@ -29,10 +29,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.components.AdaptiveSheet
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.ActionButton
+import tachiyomi.presentation.core.components.material.DISABLED_ALPHA
 import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -42,6 +44,7 @@ fun ReaderPageActionsDialog(
     onSetAsCover: () -> Unit,
     onShare: (Boolean) -> Unit,
     onSave: () -> Unit,
+    imageActionsEnabled: Boolean,
     // 重繪當頁（換去字法重做去字+排版）；只在已下載章可用，呼叫端傳 null 時不顯示此鈕。
     onReRender: (() -> Unit)? = null,
     // 翻譯當頁；只在已下載章可用（線上章先不提供），呼叫端傳 null 時不顯示此鈕。
@@ -81,12 +84,14 @@ fun ReaderPageActionsDialog(
                     modifier = Modifier.weight(1f),
                     title = stringResource(MR.strings.set_as_cover),
                     icon = Icons.Outlined.Photo,
+                    enabled = imageActionsEnabled,
                     onClick = { showSetCoverDialog = true },
                 )
                 ActionButton(
                     modifier = Modifier.weight(1f),
                     title = stringResource(MR.strings.action_copy_to_clipboard),
                     icon = Icons.Outlined.ContentCopy,
+                    enabled = imageActionsEnabled,
                     onClick = {
                         onShare(true)
                         onDismissRequest()
@@ -96,6 +101,7 @@ fun ReaderPageActionsDialog(
                     modifier = Modifier.weight(1f),
                     title = stringResource(MR.strings.action_share),
                     icon = Icons.Outlined.Share,
+                    enabled = imageActionsEnabled,
                     onClick = {
                         onShare(false)
                         onDismissRequest()
@@ -105,6 +111,7 @@ fun ReaderPageActionsDialog(
                     modifier = Modifier.weight(1f),
                     title = stringResource(MR.strings.action_save),
                     icon = Icons.Outlined.Save,
+                    enabled = imageActionsEnabled,
                     onClick = {
                         onSave()
                         onDismissRequest()
@@ -112,6 +119,7 @@ fun ReaderPageActionsDialog(
                 )
             }
             if (onToggleOriginal != null) {
+                val enabled = imageActionsEnabled || isOriginalPreview
                 ListItem(
                     headlineContent = {
                         val title = if (isOriginalPreview) {
@@ -122,7 +130,9 @@ fun ReaderPageActionsDialog(
                         Text(stringResource(title))
                     },
                     supportingContent = { Text(stringResource(MR.strings.reader_original_preview_summary)) },
-                    modifier = Modifier.clickable(onClick = onToggleOriginal),
+                    modifier = Modifier
+                        .alpha(if (enabled) 1f else DISABLED_ALPHA)
+                        .clickable(enabled = enabled, onClick = onToggleOriginal),
                 )
             }
             if (onShowProcessingRecord != null) {
@@ -238,6 +248,7 @@ fun ReaderPageActionsDialog(
 
     if (showSetCoverDialog) {
         SetCoverDialog(
+            enabled = imageActionsEnabled,
             onConfirm = {
                 onSetAsCover()
                 showSetCoverDialog = false
@@ -249,6 +260,7 @@ fun ReaderPageActionsDialog(
 
 @Composable
 private fun SetCoverDialog(
+    enabled: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -257,7 +269,7 @@ private fun SetCoverDialog(
             Text(stringResource(MR.strings.confirm_set_image_as_cover))
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) {
+            TextButton(enabled = enabled, onClick = onConfirm) {
                 Text(stringResource(MR.strings.action_ok))
             }
         },

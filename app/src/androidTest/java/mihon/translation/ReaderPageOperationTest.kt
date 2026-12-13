@@ -20,7 +20,9 @@ import eu.kanade.tachiyomi.ui.reader.loader.refreshAfterPageOperation
 import eu.kanade.tachiyomi.ui.reader.model.InsertPage
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -50,11 +52,42 @@ import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Exercises the actual translating/download loaders and the flows consumed by both reader holders. */
 @RunWith(AndroidJUnit4::class)
 class ReaderPageOperationTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test(timeout = 30_000)
+    fun concurrentReloadCallsAdvanceEveryRevision() {
+        val page = ReaderPage(0)
+        val workers = 8
+        val callsPerWorker = 5_000
+        val ready = CountDownLatch(workers)
+        val startGate = CountDownLatch(1)
+        val threads = List(workers) {
+            Thread {
+                ready.countDown()
+                startGate.await()
+                repeat(callsPerWorker) { page.reload() }
+            }.apply { start() }
+        }
+        try {
+            assertTrue("All reload workers must reach the start barrier", ready.await(5, TimeUnit.SECONDS))
+        } finally {
+            startGate.countDown()
+        }
+        threads.forEach { it.join(10_000) }
+        assertTrue("All reload workers must finish", threads.none { it.isAlive })
+        // A lost update makes the final revision smaller than the total completed calls.
+        assertEquals(
+            "Each concurrent reload must advance the revision",
+            workers * callsPerWorker,
+            page.reloadFlow.value,
+        )
+    }
 
     @Test
     fun successfulManualOperationLeavesQueueAndDecodesTheSavedResult() = runBlocking {
@@ -238,11 +271,13 @@ class ReaderPageOperationTest {
             val otherFormat = File(directory, "000.gif").apply { writeBytes(byteArrayOf(1)) }
             page.uri = Uri.fromFile(otherFormat)
             loader.refreshSelected(page)
+            awaitLoaderIdle(loader)
             assertEquals("The GIF must not inherit the PNG's completion by index", 0, page.reloadFlow.value)
 
             writeImage(File(directory, "000.png"), Color.WHITE)
             page.uri = Uri.fromFile(File(directory, "001.png"))
             loader.refreshSelected(page)
+            awaitLoaderIdle(loader)
             assertTrue("An inserted earlier filename must not shift page identity", page.reloadFlow.value > 0)
 
             val outside = ReaderPage(1).apply {
@@ -250,6 +285,7 @@ class ReaderPageOperationTest {
                 uri = Uri.fromFile(File(directory.parentFile, "001.png"))
             }
             loader.refreshSelected(outside)
+            awaitLoaderIdle(loader)
             assertEquals("A matching basename outside this chapter is not a page", 0, outside.reloadFlow.value)
         }
     }
@@ -278,6 +314,7 @@ class ReaderPageOperationTest {
             val secondHalf = InsertPage(page)
             val loader = page.chapter.pageLoader as TranslatingPageLoader
             loader.refreshSelected(secondHalf)
+            awaitLoaderIdle(loader)
             assertTrue("Both halves observe the parent reload", page.reloadFlow.value > 0)
             assertEquals(0, secondHalf.reloadFlow.value)
         }
@@ -304,6 +341,27 @@ class ReaderPageOperationTest {
                 assertTrue(operation.isCancelled)
             }
             assertSame(error, (page.status as Page.State.Error).error)
+        }
+    }
+
+    private suspend fun awaitLoaderIdle(loader: TranslatingPageLoader) {
+        val scope = TranslatingPageLoader::class.java.getDeclaredField("scope").apply {
+            isAccessible = true
+        }.get(loader) as CoroutineScope
+        val observerJobField = TranslatingPageLoader::class.java.getDeclaredField("observerJob").apply {
+            isAccessible = true
+        }
+        withTimeout(3000) {
+            while (true) {
+                val observer = observerJobField.get(loader) as? Job
+                val pending = scope.coroutineContext[Job]
+                    ?.children
+                    ?.filter { it !== observer && it.isActive }
+                    ?.toList()
+                    .orEmpty()
+                if (pending.isEmpty()) break
+                pending.forEach { it.join() }
+            }
         }
     }
 

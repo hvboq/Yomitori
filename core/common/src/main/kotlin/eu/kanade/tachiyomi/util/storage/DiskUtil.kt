@@ -162,7 +162,8 @@ object DiskUtil {
                 sb.append('_')
             }
         }
-        return truncateToLength(sb.toString(), maxBytes)
+        val truncated = truncateToLength(sb.toString(), maxBytes).trimEnd('.', ' ')
+        return truncated.ifEmpty { "_" }
     }
 
     /**

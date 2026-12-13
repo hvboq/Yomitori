@@ -29,6 +29,7 @@ fun ExtensionStoresScreen(
     onCopy: (ExtensionStore) -> Unit,
     onOpenWebsite: (ExtensionStore) -> Unit,
     onOpenDiscord: (ExtensionStore) -> Unit,
+    onClickTrust: (ExtensionStore) -> Unit,
     onClickDelete: (ExtensionStore) -> Unit,
     onClickRefresh: () -> Unit,
     navigateUp: () -> Unit,
@@ -73,6 +74,7 @@ fun ExtensionStoresScreen(
             onCopy = onCopy,
             onOpenWebsite = onOpenWebsite,
             onOpenDiscord = onOpenDiscord,
+            onClickTrust = onClickTrust,
             onClickDelete = onClickDelete,
         )
     }

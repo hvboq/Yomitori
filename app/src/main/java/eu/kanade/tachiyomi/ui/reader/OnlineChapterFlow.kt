@@ -53,11 +53,8 @@ object OnlineDownloadPoll {
         /** 還沒下載完：再等。 */
         WAIT,
 
-        /** 下載完、是鬆散資料夾：重載這一話（保留頁碼），進已下載的路徑。 */
+        /** 已找到可讀取的下載內容：重載這一話並保留頁碼。 */
         RELOAD,
-
-        /** 下載完、卻是壓縮檔：即時翻譯與夜讀都做不了，維持線上原圖。 */
-        ARCHIVE,
 
         /** 使用者已經換到別話：不重載（下載與排入的工作在背景照做）。 */
         LEFT,
@@ -68,11 +65,11 @@ object OnlineDownloadPoll {
 
     /**
      * 判斷順序：先看使用者還在不在這話，再看章節夾出現了沒有（出現就不管有沒有逾時），最後才看逾時。
-     * [dirFound]＝找得到章節夾（下載完成、改名成正式名稱後才有）；[isDirectory]＝它是資料夾（不是 .cbz）。
+     * [downloadFound] 表示下載已發布，且資料夾或壓縮檔內有可讀取的頁面。
      */
-    fun step(stillCurrent: Boolean, dirFound: Boolean, isDirectory: Boolean, timedOut: Boolean): Step = when {
+    fun step(stillCurrent: Boolean, downloadFound: Boolean, timedOut: Boolean): Step = when {
         !stillCurrent -> Step.LEFT
-        dirFound -> if (isDirectory) Step.RELOAD else Step.ARCHIVE
+        downloadFound -> Step.RELOAD
         timedOut -> Step.TIMEOUT
         else -> Step.WAIT
     }

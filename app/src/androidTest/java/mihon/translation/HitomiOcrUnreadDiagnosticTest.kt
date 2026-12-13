@@ -26,6 +26,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import li.joye.yakuyomi.engine.AnalysisRgb
 import li.joye.yakuyomi.engine.Detector
 import li.joye.yakuyomi.engine.DetectorConfig
 import li.joye.yakuyomi.engine.EngineTrace
@@ -72,6 +73,9 @@ import kotlin.math.floor
  * retains bounded original ROI PNGs in an isolated cache directory for host extraction and cleanup.
  * Optional liveHitomiOcrLocalRedetectionDiagnostic=true compares local detection plus child OCR without
  * modifying or joining parent lines. Child matches do not prove coverage or a safe product recovery.
+ * Optional liveHitomiOcrReplayCapture=true separately retains complete encoded inputs, logical bitmap
+ * pixels, all geometry and non-text trace metadata. It replays the stored encoded input and geometry,
+ * requiring identical native input hashes before any interpretation. Other candidate opt-ins stay off.
  * Public default Detector/Ocr configurations are test defaults, not the signed app's observed settings.
  */
 @OptIn(InternalEngineApi::class)
@@ -105,6 +109,7 @@ class HitomiOcrUnreadDiagnosticTest {
         var models: Models? = null
         var client: OkHttpClient? = null
         var groundTruth: OcrCandidateGroundTruth? = null
+        var replay: OcrReplayArtifacts? = null
         var localKnownGeometryExact: Boolean? = null
         val nativeOwners = mutableListOf<Any>()
         val httpExecutor = Executors.newCachedThreadPool { task -> Thread(task, "hitomi-ocr-http") }
@@ -127,6 +132,10 @@ class HitomiOcrUnreadDiagnosticTest {
             check(groundTruth == null || polarityDiagnostic)
             check(!localRedetectionEnabled || groundTruth != null)
             idle(context)
+            replay = OcrReplayArtifacts.create(context, arguments)
+            check(replay == null || (!polarityDiagnostic && !localRedetectionEnabled && groundTruth == null))
+            report.put("replayCaptureEnabled", replay != null)
+                .put("replayCollectionDoesNotPromoteOcrQuality", true)
             val nativeModels = Models(context).also { models = it }
             report.put("modelsBefore", nativeModels.manifest())
             if (polarityDiagnostic) {
@@ -198,6 +207,7 @@ class HitomiOcrUnreadDiagnosticTest {
                     .put("fullResolutionDecode", true).put("detectorCalls", 0).put("offCalls", 0).put("onCalls", 0)
                 pages.put(row)
                 try {
+                    replay?.let { row.put("encodedArtifact", it.saveEncoded(descriptor.number, bytes)) }
                     bytes.inputStream().use { input ->
                         val decoder = checkNotNull(ImageDecoder.newInstance(input, false, null))
                         try {
@@ -216,6 +226,7 @@ class HitomiOcrUnreadDiagnosticTest {
                                     polarityDiagnostic,
                                     groundTruth,
                                     localRedetectionEnabled,
+                                    replay,
                                 )
                             } finally {
                                 bitmap.recycle()
@@ -268,8 +279,10 @@ class HitomiOcrUnreadDiagnosticTest {
             verify { check(httpExecutor.awaitTermination(5, TimeUnit.SECONDS)) }
             verify { check(pool.connectionCount() == 0) }
             verify { groundTruth?.addSummary(report) }
+            verify { replay?.let { report.put("replayArtifacts", it.manifest()) } }
             report.put("imageFilesByTest", groundTruth?.retainedImageCount ?: 0)
                 .put("contentFilesByTest", groundTruth?.retainedImageCount ?: 0)
+                .put("additionalReplayFilesRecordedInSeparateManifest", replay != null)
             report.put("nativeOwnersCreated", nativeOwners.size).put("cleanupFailures", cleanupFailures)
                 .put("ownedNativeHandlesClosed", cleanupFailures == 0)
                 .put("modelsUnchanged", models?.unchanged == true)
@@ -299,15 +312,65 @@ class HitomiOcrUnreadDiagnosticTest {
         polarityDiagnostic: Boolean,
         groundTruth: OcrCandidateGroundTruth?,
         localRedetectionEnabled: Boolean,
+        replay: OcrReplayArtifacts?,
+    ) {
+        if (replay == null) {
+            analyzeObserved(
+                context,
+                models,
+                page,
+                row,
+                owners,
+                polarityDiagnostic,
+                groundTruth,
+                localRedetectionEnabled,
+            )
+        } else {
+            AnalysisRgb.acquire(page).use { analysis ->
+                val sourceBeforeCapture = SourceSnapshot(page)
+                val analysisBeforeCapture = SourceSnapshot(analysis.bitmap)
+                val pageNumber = row.getInt("pageOneBased")
+                row.put("decodedArtifact", replay.saveBitmap(pageNumber, "decoded", page))
+                    .put("analysisArtifact", replay.saveBitmap(pageNumber, "analysis", analysis.bitmap))
+                    .put("analysisPolicy", AnalysisRgb.POLICY_ID)
+                    .put("analysisRgb8Sha256", rgbSha(analysis.bitmap))
+                    .put("analysisHashFormat", "opaque-row-major-RGB8")
+                    .put("diagnosticTimingIncludesReplayIo", true)
+                analyzeObserved(
+                    context, models, page, row, owners, polarityDiagnostic, groundTruth,
+                    localRedetectionEnabled, replay, analysis,
+                )
+                sourceBeforeCapture.verify(page)
+                analysisBeforeCapture.verify(analysis.bitmap)
+            }
+        }
+    }
+
+    private suspend fun analyzeObserved(
+        context: Context,
+        models: Models,
+        page: Bitmap,
+        row: JSONObject,
+        owners: MutableList<Any>,
+        polarityDiagnostic: Boolean,
+        groundTruth: OcrCandidateGroundTruth?,
+        localRedetectionEnabled: Boolean,
+        replay: OcrReplayArtifacts? = null,
+        analysis: AnalysisRgb? = null,
     ) {
         val source = SourceSnapshot(page)
+        val analysisSnapshot = analysis?.let { SourceSnapshot(it.bitmap) }
         row.put("width", page.width).put("height", page.height).put("density", page.density)
         val started = SystemClock.elapsedRealtimeNanos()
         val geometry = Detector(models.file("dbnet_detect.ncnn.param").path).also { owners.add(it) }.use { detector ->
-            val detection = detector.detect(page)
+            val detection = if (analysis == null) detector.detect(page) else detector.detectAnalysis(analysis)
             try {
                 check(detection.lines.size in 1..MAX_LINES)
                 row.put("detectorCalls", 1).put("detectedLines", detection.lines.size)
+                replay?.let {
+                    row.put("maskArtifact", it.saveBitmap(row.getInt("pageOneBased"), "mask", detection.textMask))
+                        .put("maskInterpretation", "returned-detection-mask-logical-ARGB32-not-white-analysis")
+                }
                 detection.lines.map { cloneLine(it, page) }
             } finally {
                 detection.textMask.recycle()
@@ -338,7 +401,8 @@ class HitomiOcrUnreadDiagnosticTest {
                     row.getJSONObject("offSelectedParam").toString() == row.getJSONObject("onSelectedParam").toString(),
                 )
                 val time = SystemClock.elapsedRealtimeNanos()
-                ocr.recognize(page, on).also { row.put("onCalls", 1).put("onMs", elapsed(time)) }
+                ocr.recognize(analysis?.bitmap ?: page, on)
+                    .also { row.put("onCalls", 1).put("onMs", elapsed(time)) }
             }
         source.verify(page)
         val lines = JSONArray()
@@ -353,7 +417,18 @@ class HitomiOcrUnreadDiagnosticTest {
             .put("finalEmptyLines", on.count { it.text.isEmpty() })
             .put("finalWhitespaceOnlyLines", on.count { it.text.isNotEmpty() && it.text.isBlank() })
             .put("finalNonBlankLines", on.count { it.text.isNotBlank() }).put("intentionallyKeptLines", onKept.size)
-        validateTrace(trace.snapshot(), on, onKept, config, lines, row)
+        val observedTrace = trace.snapshot()
+        validateTrace(observedTrace, on, onKept, config, lines, row)
+        replay?.let {
+            val pageNumber = row.getInt("pageOneBased")
+            val geometryRecord = JSONObject().put("pageOneBased", pageNumber)
+                .put("encodedSha256", row.getString("encodedSha256"))
+                .put("width", page.width).put("height", page.height).put("density", page.density)
+                .put("lines", lines)
+            row.put("geometryArtifact", it.saveJson(pageNumber, "geometry", geometryRecord))
+                .put("traceArtifact", it.saveJson(pageNumber, "trace", traceEvidence(observedTrace)))
+            replayStoredInput(context, models, source, config, on, onKept, observedTrace, row, owners, it)
+        }
         if (polarityDiagnostic) {
             pagePolarity(context, models, page, on, onKept, row, owners, groundTruth)
             source.verify(page)
@@ -362,7 +437,161 @@ class HitomiOcrUnreadDiagnosticTest {
             localRedetection(context, models, page, on, onKept, row, owners, checkNotNull(groundTruth))
             source.verify(page)
         }
+        analysis?.let { checkNotNull(analysisSnapshot).verify(it.bitmap) }
         idle(context)
+    }
+
+    private suspend fun replayStoredInput(
+        context: Context,
+        models: Models,
+        original: SourceSnapshot,
+        config: OcrConfig,
+        baseline: List<TextLine>,
+        baselineKept: Set<TextLine>,
+        baselineTrace: OcrSelectionDiagnostics.Snapshot,
+        pageRow: JSONObject,
+        owners: MutableList<Any>,
+        artifacts: OcrReplayArtifacts,
+    ) {
+        val number = pageRow.getInt("pageOneBased")
+        val bytes = artifacts.readEncoded(number)
+        try {
+            check(sha(bytes) == pageRow.getString("encodedSha256"))
+            val geometry = artifacts.readJson(number, "geometry")
+            check(geometry.getString("encodedSha256") == sha(bytes))
+            bytes.inputStream().use { input ->
+                val decoder = checkNotNull(ImageDecoder.newInstance(input, false, null))
+                try {
+                    check(decoder.width == geometry.getInt("width") && decoder.height == geometry.getInt("height"))
+                    check(decoder.width in 1..MAX_SIDE && decoder.height in 1..MAX_SIDE)
+                    check(decoder.width.toLong() * decoder.height <= MAX_PIXELS)
+                    val bitmap = checkNotNull(decoder.decode(sampleSize = 1))
+                    try {
+                        original.verify(bitmap)
+                        check(bitmap.width == geometry.getInt("width") && bitmap.height == geometry.getInt("height"))
+                        val records = geometry.getJSONArray("lines")
+                        check(records.length() == baseline.size && records.length() in 1..MAX_LINES)
+                        val lines = (0 until records.length()).map { index ->
+                            val record = geometry.getJSONArray("lines").getJSONObject(index)
+                            check(record.getInt("lineIndex") == index)
+                            val quad = record.getJSONArray("quad")
+                            TextLine(
+                                (0 until quad.length()).map { point ->
+                                    val xy = quad.getJSONArray(point)
+                                    Pt(xy.getDouble(0).toFloat(), xy.getDouble(1).toFloat())
+                                },
+                                record.getDouble("detectorScore").toFloat(),
+                            ).also { check(it.quad == baseline[index].quad) }
+                        }
+                        val trace = OcrSelectionDiagnostics(maxLines = MAX_LINES, maxEvents = 32768)
+                        val kept = Ocr(
+                            models.file("ocr_48px_ctc.ncnn.param").path,
+                            models.dictionary,
+                            config,
+                            diagnostics = trace,
+                        )
+                            .also { owners.add(it) }.use { ocr ->
+                                idle(context)
+                                ocr.recognize(bitmap, lines)
+                            }
+                        val replayTrace = trace.snapshot()
+                        val report = JSONObject().put("encodedBytesReadBack", true)
+                            .put("geometryReadBack", true).put("decodedPixelsAndMetadataExact", true)
+                        val rows = JSONArray(
+                            lines.mapIndexed { index, line -> lineEvidence(index, line, line in kept, bitmap) },
+                        )
+                        validateTrace(replayTrace, lines, kept, config, rows, report)
+                        check(lines.size == baseline.size)
+                        for (index in lines.indices) {
+                            check(
+                                lines[index].text == baseline[index].text &&
+                                    lines[index].direction == baseline[index].direction,
+                            )
+                            check((lines[index] in kept) == (baseline[index] in baselineKept))
+                        }
+                        check(inferInputs(baselineTrace).toString() == inferInputs(replayTrace).toString())
+                        check(inferInputs(replayTrace).length() > 0)
+                        report.put("ocrOutputAndKeptParity", true)
+                            .put("allLineInferInputHashesOrderAndMarginsExact", true)
+                            .put("inputComparisonOrder", "line-index-then-infer-ordinal-within-line")
+                            .put("inferenceInputCount", inferInputs(replayTrace).length())
+                            .put("traceArtifact", artifacts.saveJson(number, "trace", traceEvidence(replayTrace)))
+                        pageRow.put("storedInputReplay", report)
+                        original.verify(bitmap)
+                    } finally {
+                        bitmap.recycle()
+                    }
+                } finally {
+                    decoder.recycle()
+                }
+            }
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    private fun inferInputs(snapshot: OcrSelectionDiagnostics.Snapshot): JSONArray = JSONArray(
+        // Concurrent lines may interleave differently. Preserve each line's actual infer order,
+        // while keeping the original global event order in traceEvidence for inspection.
+        snapshot.events.filter { it.type == EventType.INFER }.groupBy { it.lineIndex }.toSortedMap()
+            .flatMap { (_, own) ->
+                own.mapIndexed { ordinal, event ->
+                    check(event.chwSha256?.matches(Regex("[a-f0-9]{64}")) == true)
+                    check(checkNotNull(event.inputWidth) > 0 && checkNotNull(event.inputHeight) > 0)
+                    JSONObject().put("callOrdinal", event.callOrdinal).put("lineIndex", event.lineIndex)
+                        .put("lineInferOrdinal", ordinal).put("attemptIndex", event.attemptIndex)
+                        .put("role", event.role?.name)
+                        .put("inputWidth", event.inputWidth).put("inputHeight", event.inputHeight)
+                        .put("actualMargin", event.actualMargin).put("chwSha256", event.chwSha256)
+                        .put("bodyMode", event.bodyMode).put("bodyEnd", event.bodyEnd)
+                }
+            },
+    )
+
+    private fun traceEvidence(snapshot: OcrSelectionDiagnostics.Snapshot): JSONObject {
+        val events = JSONArray(
+            snapshot.events.mapIndexed { ordinal, event ->
+                JSONObject().put("globalEventOrdinal", ordinal).put("callOrdinal", event.callOrdinal)
+                    .put("lineIndex", event.lineIndex)
+                    .put("attemptIndex", event.attemptIndex).put("type", event.type.name).put("role", event.role?.name)
+                    .put("reason", event.reason).put("stripPad", event.stripPad).put("bicubic", event.bicubic)
+                    .put("direction", event.direction).put("stripWidth", event.stripWidth)
+                    .put("stripHeight", event.stripHeight)
+                    .put("requestedMargin", event.requestedMargin).put("actualMargin", event.actualMargin)
+                    .put("selectedMargin", event.selectedMargin).put("stemEvaluation", event.stemEvaluation?.name)
+                    .put("inputWidth", event.inputWidth).put("inputHeight", event.inputHeight)
+                    .put("chwSha256", event.chwSha256).put("quadSha256", event.quadSha256)
+                    .put("bodyMode", event.bodyMode).put("bodyEnd", event.bodyEnd)
+                    .put("accepted", event.accepted).put("intentionallyKept", event.intentionallyKept)
+                    .put("nativeCallsStarted", event.nativeCallsStarted)
+                    .put("nativeCallsCompleted", event.nativeCallsCompleted)
+                    .put("outputTextLength", event.text?.length).put("outputProbabilityBits", event.probabilityBits)
+            },
+        )
+        return JSONObject().put("format", "ocr-selection-input-metadata-v1").put("rawTextExported", false)
+            .put("chwHashFormat", "float32-raw-bits-little-endian").put("events", events)
+    }
+
+    private fun rgbSha(bitmap: Bitmap): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val pixels = IntArray(bitmap.width)
+        val rgb = ByteArray(bitmap.width * 3)
+        try {
+            for (y in 0 until bitmap.height) {
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, y, bitmap.width, 1)
+                for (x in pixels.indices) {
+                    check(pixels[x] ushr 24 == 255)
+                    rgb[x * 3] = (pixels[x] ushr 16).toByte()
+                    rgb[x * 3 + 1] = (pixels[x] ushr 8).toByte()
+                    rgb[x * 3 + 2] = pixels[x].toByte()
+                }
+                digest.update(rgb)
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        } finally {
+            pixels.fill(0)
+            rgb.fill(0)
+        }
     }
 
     private suspend fun localRedetection(

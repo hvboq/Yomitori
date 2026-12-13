@@ -16,7 +16,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.CreationExtras
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -53,7 +52,7 @@ import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.setting.SettingsScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import eu.kanade.tachiyomi.util.system.copyToClipboard
-import eu.kanade.tachiyomi.util.system.toShareIntent
+import eu.kanade.tachiyomi.util.system.toWebLinkShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.launch
 import logcat.LogPriority
@@ -188,14 +187,21 @@ class MangaScreen(
             }.takeIf { successState.manga.favorite },
             // 重繪全本：用目前去字設定重做本作已下載且已翻的章（空集合由 viewModel 提示）。硬總開關關時隱藏。
             onReRenderAllClicked = viewModel::runMangaReRenderAction.takeIf { translationMasterEnabled },
-            // Yakuyomi 繼續擷取（只 local 漫畫）：讀漫畫層來源網址 + 選對得回原夾的書名 → 開回擷取工具（S2）。
+            // Yakuyomi 繼續擷取（只 local 漫畫）：讀漫畫層來源網址，沿用原本的作品資料夾 → 開回擷取工具（S2）。
             onContinueCaptureClicked = {
                 scope.launch {
-                    val (book, url) = viewModel.buildContinueCaptureArgs()
-                    navigator.push(CaptureScreen(initialUrl = url ?: "", initialBook = book))
+                    val manga = successState.manga
+                    navigator.push(
+                        CaptureScreen(
+                            initialUrl = viewModel.getCaptureHomepage(manga.url).orEmpty(),
+                            initialBook = manga.title,
+                            initialBookFolder = manga.url,
+                        ),
+                    )
                 }
                 Unit
             }.takeIf { successState.source is LocalSource },
+            onTranslationGlossary = viewModel::showTranslationGlossary,
             onEditNotesClicked = { navigator.push(MangaNotesScreen(manga = successState.manga)) },
             onMultiBookmarkClicked = viewModel::bookmarkChapters,
             onMultiMarkAsReadClicked = viewModel::markChaptersRead,
@@ -274,6 +280,9 @@ class MangaScreen(
                     onDismissRequest = onDismissRequest,
                 )
             }
+            MangaViewModel.Dialog.TranslationGlossary -> viewModel.glossaryEditor?.let {
+                eu.kanade.presentation.manga.components.TranslationGlossaryEditor(it, onDismissRequest)
+            }
             MangaViewModel.Dialog.SettingsSheet -> ChapterSettingsDialog(
                 onDismissRequest = onDismissRequest,
                 manga = successState.manga,
@@ -319,7 +328,7 @@ class MangaScreen(
                         onSaveClick = { sm.saveCover(context) },
                         onEditClick = {
                             when (it) {
-                                EditCoverAction.EDIT -> getContent.launch("image/*")
+                                EditCoverAction.EDIT -> sm.requestCoverEdit(context) { getContent.launch("image/*") }
                                 EditCoverAction.DELETE -> sm.deleteCustomCover(context)
                             }
                         },
@@ -383,8 +392,7 @@ class MangaScreen(
 
     private fun shareManga(context: Context, manga_: Manga?, source_: Source?) {
         try {
-            getMangaUrl(manga_, source_)?.let { url ->
-                val intent = url.toUri().toShareIntent(context, type = "text/plain")
+            getMangaUrl(manga_, source_)?.toWebLinkShareIntent(context)?.let { intent ->
                 context.startActivity(intent)
             }
         } catch (e: Exception) {

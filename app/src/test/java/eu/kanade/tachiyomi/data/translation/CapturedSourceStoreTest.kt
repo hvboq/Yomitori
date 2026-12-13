@@ -1,9 +1,17 @@
 package eu.kanade.tachiyomi.data.translation
 
+import android.content.Context
+import android.net.Uri
+import com.hippo.unifile.UniFile
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.shouldBe
+import io.mockk.every
+import io.mockk.mockk
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.io.IOException
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 
@@ -487,6 +495,96 @@ class CapturedSourceStoreTest {
         shouldThrow<IOException> { ambiguous.replace() }
         ambiguous.io.materials.keys shouldBe before
         ambiguous.io.page.contentEquals(OLD) shouldBe true
+    }
+
+    @Test
+    fun `CapturedSourceUniFileIo fails closed on unnamed entry and null listing even when prefix filtered`(
+        @TempDir tempDir: Path,
+    ) {
+        val chapterDir = File(tempDir.toFile(), "chapter").apply { mkdirs() }
+        val matDir = File(chapterDir, ".yakuyomi").apply { mkdirs() }
+        val origFile = File(matDir, ORIGINAL).apply { writeBytes(OLD) }
+        val ctx = mockk<Context>(relaxed = true)
+
+        fun rawUni(file: File, parent: UniFile? = null): UniFile {
+            val fakeUri = mockk<Uri>(relaxed = true) {
+                every { scheme } returns "file"
+                every { path } returns file.path
+                every { authority } returns ""
+                every { this@mockk.toString() } returns file.toURI().toString()
+            }
+            return mockk(relaxed = true) {
+                every { name } returns file.name
+                every { filePath } returns file.path
+                every { uri } returns fakeUri
+                every { parentFile } returns parent
+                every { exists() } answers { file.exists() }
+                every { isDirectory } answers { file.isDirectory }
+                every { isFile } answers { file.isFile }
+                every { listFiles() } answers { file.listFiles()?.map { rawUni(it, this@mockk) }?.toTypedArray() }
+                every { findFile(any()) } answers {
+                    File(file, firstArg<String>()).takeIf { it.exists() }?.let { rawUni(it, this@mockk) }
+                }
+            }
+        }
+
+        val chapterUni = rawUni(chapterDir)
+        val unnamed = mockk<UniFile>(relaxed = true) { every { name } returns null }
+        val matWithUnnamed = rawUni(matDir, chapterUni).also { dir ->
+            every { dir.listFiles() } returns arrayOf(rawUni(origFile, dir), unnamed)
+        }
+        val unnamedIo = CapturedSourceUniFileIo(ctx, chapterUni, matWithUnnamed)
+        shouldThrow<IOException> { unnamedIo.materialNames() }.message shouldBe "Capture material has no name"
+        shouldThrow<IOException> { unnamedIo.materialNamesWithPrefix("capture-") }.message shouldBe
+            "Capture material has no name"
+        shouldThrow<IOException> { CapturedSourceStore(unnamedIo).sourceEpoch(PAGE) }
+        shouldThrow<IOException> { CapturedSourceStore(unnamedIo).pendingPages() }
+
+        val matNullListing = rawUni(matDir, chapterUni).also { every { it.listFiles() } returns null }
+        val nullListingIo = CapturedSourceUniFileIo(ctx, chapterUni, matNullListing)
+        shouldThrow<IOException> { nullListingIo.materialNames() }.message shouldBe "Cannot list capture materials"
+        shouldThrow<IOException> { nullListingIo.materialNamesWithPrefix("capture-") }.message shouldBe
+            "Cannot list capture materials"
+        shouldThrow<IOException> { CapturedSourceStore(nullListingIo).sourceEpoch(PAGE) }
+        shouldThrow<IOException> { CapturedSourceStore(nullListingIo).pendingPages() }
+    }
+
+    @Test
+    fun `prefix listing io avoids full listing on scans and enforces capture file count cap`() {
+        val base = Fixture()
+        var fullListings = 0
+        var prefixListings = 0
+        val prefixIo = object : CapturedSourceStore.PrefixListingIo {
+            override fun materialNames(): Set<String> {
+                fullListings++
+                return base.io.materialNames()
+            }
+
+            override fun materialNamesWithPrefix(prefix: String): Set<String> {
+                prefixListings++
+                return base.io.materials.keys.filterTo(LinkedHashSet()) { it.startsWith(prefix) }
+            }
+
+            override fun readMaterial(name: String, maxBytes: Int): ByteArray? = base.io.readMaterial(name, maxBytes)
+            override fun createMaterial(name: String, bytes: ByteArray): Boolean = base.io.createMaterial(name, bytes)
+            override fun replaceMaterial(name: String, bytes: ByteArray): Boolean = base.io.replaceMaterial(name, bytes)
+            override fun deleteMaterial(name: String): Boolean = base.io.deleteMaterial(name)
+            override fun readPage(pageName: String, maxBytes: Int): ByteArray = base.io.readPage(pageName, maxBytes)
+            override fun replacePage(pageName: String, bytes: ByteArray): Boolean =
+                base.io.replacePage(pageName, bytes)
+        }
+        val store = CapturedSourceStore(prefixIo)
+        store.sourceEpoch(PAGE) shouldBe null
+        store.hasPending(PAGE) shouldBe false
+        store.pageState(PAGE) shouldBe CapturedSourceStore.PageState(epoch = null, hasPending = false)
+        store.pendingPages() shouldBe emptySet()
+        fullListings shouldBe 0
+        prefixListings shouldBe 4
+
+        val oversized = (0..32768).mapTo(LinkedHashSet()) { "capture-$it" }
+        shouldThrow<IOException> { store.pendingPages(oversized) }.message shouldBe "Too many captured source files"
+        shouldThrow<IOException> { store.sourceEpoch(PAGE, oversized) }.message shouldBe
+            "Too many captured source files"
     }
 
     private class ProcessDeath : Error()

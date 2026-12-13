@@ -30,10 +30,10 @@ class WebtoonRecyclerView @JvmOverloads constructor(
     private var halfHeight = 0
     var originalHeight = 0
         private set
-    private var heightSet = false
     private var firstVisibleItemPosition = 0
     private var lastVisibleItemPosition = 0
     private var currentScale = DEFAULT_RATE
+    private var pinching = false
     var zoomOutDisabled = false
         set(value) {
             field = value
@@ -56,13 +56,20 @@ class WebtoonRecyclerView @JvmOverloads constructor(
     private var tapDuringManualScroll = false
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+        originalHeight = MeasureSpec.getSize(heightSpec)
         halfWidth = MeasureSpec.getSize(widthSpec) / 2
-        halfHeight = MeasureSpec.getSize(heightSpec) / 2
-        if (!heightSet) {
-            originalHeight = MeasureSpec.getSize(heightSpec)
-            heightSet = true
-        }
-        super.onMeasure(widthSpec, heightSpec)
+        val contentHeight = heightAtScale(currentScale)
+        halfHeight = contentHeight / 2
+        x = getPositionX(x)
+        y = getPositionY(y)
+        // Keep MATCH_PARENT so each measure supplies the current, unscaled viewport.
+        super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(contentHeight, MeasureSpec.getMode(heightSpec)))
+    }
+
+    override fun onDetachedFromWindow() {
+        pinching = false
+        detector.cancel()
+        super.onDetachedFromWindow()
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -120,25 +127,17 @@ class WebtoonRecyclerView @JvmOverloads constructor(
         toY: Float,
     ) {
         isZooming = true
-        val animatorSet = AnimatorSet()
-        val translationXAnimator = ValueAnimator.ofFloat(fromX, toX)
-        translationXAnimator.addUpdateListener { animation -> x = animation.animatedValue as Float }
-
-        val translationYAnimator = ValueAnimator.ofFloat(fromY, toY)
-        translationYAnimator.addUpdateListener { animation -> y = animation.animatedValue as Float }
-
-        val scaleAnimator = ValueAnimator.ofFloat(fromRate, toRate)
-        scaleAnimator.addUpdateListener { animation ->
-            currentScale = animation.animatedValue as Float
-            setScaleRate(currentScale)
-        }
-        animatorSet.playTogether(translationXAnimator, translationYAnimator, scaleAnimator)
-        animatorSet.duration = ANIMATOR_DURATION_TIME.toLong()
-        animatorSet.interpolator = DecelerateInterpolator()
-        animatorSet.start()
-        animatorSet.doOnEnd {
-            isZooming = false
-            currentScale = toRate
+        ValueAnimator.ofFloat(fromRate, toRate).apply {
+            duration = ANIMATOR_DURATION_TIME.toLong()
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { animation ->
+                setScaleRate(animation.animatedValue as Float)
+                val fraction = animation.animatedFraction
+                x = getPositionX(fromX + (toX - fromX) * fraction)
+                y = getPositionY(fromY + (toY - fromY) * fraction)
+            }
+            doOnEnd { isZooming = false }
+            start()
         }
     }
 
@@ -179,36 +178,40 @@ class WebtoonRecyclerView @JvmOverloads constructor(
         }
     }
 
+    private fun heightAtScale(rate: Float) =
+        if (rate < DEFAULT_RATE) (originalHeight / rate).toInt() else originalHeight
+
     private fun setScaleRate(rate: Float) {
+        val previousHeight = heightAtScale(currentScale)
+        currentScale = rate
         scaleX = rate
         scaleY = rate
+        val targetHeight = heightAtScale(rate)
+        if (previousHeight != targetHeight) {
+            halfHeight = targetHeight / 2
+            requestLayout()
+        }
+    }
+
+    private fun updateScale(scaleFactor: Float) {
+        setScaleRate((currentScale * scaleFactor).coerceIn(minRate, MAX_SCALE_RATE))
     }
 
     fun onScale(scaleFactor: Float) {
-        currentScale *= scaleFactor
-        currentScale = currentScale.coerceIn(
-            minRate,
-            MAX_SCALE_RATE,
-        )
+        updateScale(scaleFactor)
+        x = getPositionX(x)
+        y = getPositionY(y)
+    }
 
-        setScaleRate(currentScale)
-
-        layoutParams.height = if (currentScale < 1) {
-            (originalHeight / currentScale).toInt()
-        } else {
-            originalHeight
-        }
-        halfHeight = layoutParams.height / 2
-
-        if (currentScale != DEFAULT_RATE) {
-            x = getPositionX(x)
-            y = getPositionY(y)
-        } else {
-            x = 0f
-            y = 0f
-        }
-
-        requestLayout()
+    internal fun onPinch(factor: Float, fromX: Float, fromY: Float, toX: Float, toY: Float) {
+        pinching = true
+        val contentX = pivotX + (fromX - x - pivotX) / currentScale
+        val contentY = pivotY + (fromY - y - pivotY) / currentScale
+        updateScale(factor)
+        // Zooming out also changes the child's layout height and therefore its next center pivot.
+        val nextPivotY = heightAtScale(currentScale) / 2f
+        x = getPositionX(toX - pivotX - (contentX - pivotX) * currentScale)
+        y = getPositionY(toY - nextPivotY - (contentY - nextPivotY) * currentScale)
     }
 
     fun onScaleBegin() {
@@ -218,6 +221,7 @@ class WebtoonRecyclerView @JvmOverloads constructor(
     }
 
     fun onScaleEnd() {
+        pinching = false
         if (scaleX < minRate) {
             zoom(currentScale, minRate, x, 0f, y, 0f)
         }
@@ -230,6 +234,7 @@ class WebtoonRecyclerView @JvmOverloads constructor(
     inner class GestureListener : GestureDetectorWithLongTap.Listener() {
 
         override fun onSingleTapConfirmed(ev: MotionEvent): Boolean {
+            if (!isAttachedToWindow) return false
             if (!tapDuringManualScroll) {
                 tapListener?.invoke(ev)
             }
@@ -242,12 +247,10 @@ class WebtoonRecyclerView @JvmOverloads constructor(
         }
 
         fun onDoubleTapConfirmed(ev: MotionEvent) {
+            if (!isAttachedToWindow) return
             if (!isZooming && doubleTapZoom) {
                 if (scaleX != DEFAULT_RATE) {
                     zoom(currentScale, DEFAULT_RATE, x, 0f, y, 0f)
-                    layoutParams.height = originalHeight
-                    halfHeight = layoutParams.height / 2
-                    requestLayout()
                 } else {
                     val toScale = 2f
                     val toX = (halfWidth - ev.x) * (toScale - 1)
@@ -258,6 +261,7 @@ class WebtoonRecyclerView @JvmOverloads constructor(
         }
 
         override fun onLongTapConfirmed(ev: MotionEvent) {
+            if (!isAttachedToWindow) return
             if (longTapListener?.invoke(ev) == true) {
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             }
@@ -273,6 +277,13 @@ class WebtoonRecyclerView @JvmOverloads constructor(
         private var isZoomDragging = false
         var isDoubleTapping = false
         var isQuickScaling = false
+
+        override fun cancel() {
+            isZoomDragging = false
+            isDoubleTapping = false
+            isQuickScaling = false
+            super.cancel()
+        }
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
             val action = ev.actionMasked
@@ -293,12 +304,15 @@ class WebtoonRecyclerView @JvmOverloads constructor(
                     if (ev.getPointerId(actionIndex) == scrollPointerId) {
                         val remainingIndex = if (actionIndex == 0) 1 else 0
                         scrollPointerId = ev.getPointerId(remainingIndex)
+                    }
+                    val remainingIndex = ev.findPointerIndex(scrollPointerId)
+                    if (remainingIndex >= 0) {
                         downX = (ev.getX(remainingIndex) + 0.5f).toInt()
                         downY = (ev.getY(remainingIndex) + 0.5f).toInt()
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (isDoubleTapping && isQuickScaling) {
+                    if (pinching || (isDoubleTapping && isQuickScaling)) {
                         return true
                     }
 

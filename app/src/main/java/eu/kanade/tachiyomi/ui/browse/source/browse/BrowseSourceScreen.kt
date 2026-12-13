@@ -194,14 +194,38 @@ data class BrowseSourceScreen(
         val hitomiSource = viewModel.source as? HitomiSource
         var hitomiQueryEdited by remember { mutableStateOf(false) }
         var hitomiSelection by remember { mutableStateOf<TextRange?>(null) }
+        var lastHitomiToolbarQuery by remember { mutableStateOf(state.toolbarQuery) }
         var hitomiRequest by remember { mutableStateOf<HitomiSearchQuery.ActiveToken?>(null) }
         var hitomiSuggestions by remember { mutableStateOf(emptyList<HitomiSearchSuggestion>()) }
+        val resetHitomiEditor: () -> Unit = {
+            hitomiQueryEdited = false
+            hitomiSelection = null
+        }
+        val effectiveHitomiSelection = hitomiSelection?.takeIf { selection ->
+            val query = state.toolbarQuery ?: return@takeIf false
+            selection.start in 0..query.length && selection.end in 0..query.length
+        }
+        LaunchedEffect(state.toolbarQuery) {
+            val currentQuery = state.toolbarQuery
+            if (currentQuery == null) {
+                resetHitomiEditor()
+            } else if (currentQuery != lastHitomiToolbarQuery) {
+                val selection = hitomiSelection
+                if (
+                    selection != null &&
+                    (selection.start !in 0..currentQuery.length || selection.end !in 0..currentQuery.length)
+                ) {
+                    hitomiSelection = null
+                }
+            }
+            lastHitomiToolbarQuery = currentQuery
+        }
         val hitomiAutocompleteEnabled = hitomiSource != null && hitomiQueryEdited &&
             !isSnapshotListing && (!floatingBar || ballExpanded)
         val hitomiToken = HitomiSearchQuery.activeToken(
             state.toolbarQuery,
-            hitomiSelection?.start ?: state.toolbarQuery.orEmpty().length,
-            hitomiSelection?.end ?: state.toolbarQuery.orEmpty().length,
+            effectiveHitomiSelection?.start ?: state.toolbarQuery.orEmpty().length,
+            effectiveHitomiSelection?.end ?: state.toolbarQuery.orEmpty().length,
         )
         LaunchedEffect(sourceId, hitomiToken, hitomiAutocompleteEnabled) {
             hitomiRequest = null
@@ -229,7 +253,7 @@ data class BrowseSourceScreen(
         }
         val changeSearchQuery: (String?) -> Unit = { query ->
             hitomiQueryEdited = query != null
-            hitomiSelection = TextRange(query.orEmpty().length)
+            hitomiSelection = if (query != null) TextRange(query.length) else null
             viewModel.setToolbarQuery(query)
         }
         val changeSearchSelection: (TextRange) -> Unit = { selection ->
@@ -334,7 +358,10 @@ data class BrowseSourceScreen(
         val navigator = LocalNavigator.currentOrThrow
         val navigateUp: () -> Unit = {
             when {
-                !state.isUserQuery && state.toolbarQuery != null -> viewModel.setToolbarQuery(null)
+                !state.isUserQuery && state.toolbarQuery != null -> {
+                    resetHitomiEditor()
+                    viewModel.setToolbarQuery(null)
+                }
                 else -> navigator.pop()
             }
         }
@@ -436,16 +463,19 @@ data class BrowseSourceScreen(
                         shownListing = topBarShownListing,
                         listingHighlighted = listingHighlighted,
                         onSelectPopular = {
+                            resetHitomiEditor()
                             viewModel.resetFilters()
                             viewModel.setListing(Listing.Popular)
                         },
                         onSelectLatest = {
+                            resetHitomiEditor()
                             viewModel.resetFilters()
                             viewModel.setListing(Listing.Latest)
                         },
                         snapshotCount = snapshotCount,
                         snapshotSelected = isSnapshotListing,
                         onSnapshotClick = {
+                            resetHitomiEditor()
                             if (snapshot == null) saveSnapshotNow()
                             viewModel.setListing(Listing.Snapshot)
                         },
@@ -460,7 +490,7 @@ data class BrowseSourceScreen(
                             searchQuery = state.toolbarQuery,
                             onSearchQueryChange = changeSearchQuery,
                             getCurrentQuery = { viewModel.state.value.toolbarQuery },
-                            searchSelection = hitomiSelection,
+                            searchSelection = effectiveHitomiSelection,
                             onSearchSelectionChange = changeSearchSelection,
                             source = viewModel.source,
                             displayMode = viewModel.displayMode,
@@ -495,6 +525,7 @@ data class BrowseSourceScreen(
                             FilterChip(
                                 selected = state.listing == Listing.Popular,
                                 onClick = {
+                                    resetHitomiEditor()
                                     viewModel.resetFilters()
                                     viewModel.setListing(Listing.Popular)
                                 },
@@ -514,6 +545,7 @@ data class BrowseSourceScreen(
                                 FilterChip(
                                     selected = state.listing == Listing.Latest,
                                     onClick = {
+                                        resetHitomiEditor()
                                         viewModel.resetFilters()
                                         viewModel.setListing(Listing.Latest)
                                     },
@@ -554,6 +586,7 @@ data class BrowseSourceScreen(
                             FilterChip(
                                 selected = isSnapshotListing,
                                 onClick = {
+                                    resetHitomiEditor()
                                     // 沒快照→存當下清單並切過去；有快照→切到快照清單。清除走 overflow 選單。
                                     if (snapshot == null) saveSnapshotNow()
                                     viewModel.setListing(Listing.Snapshot)
@@ -740,7 +773,7 @@ data class BrowseSourceScreen(
                             searchQuery = state.toolbarQuery,
                             onSearchQueryChange = changeSearchQuery,
                             getCurrentQuery = { viewModel.state.value.toolbarQuery },
-                            searchSelection = hitomiSelection,
+                            searchSelection = effectiveHitomiSelection,
                             onSearchSelectionChange = changeSearchSelection,
                             onSubmitSearch = submitSearch,
                             onClearSearch = {
@@ -980,7 +1013,10 @@ data class BrowseSourceScreen(
                         onClick = {
                             showSnapshotClearConfirm = false
                             // 若正看快照，先切回最新避免停在空清單。
-                            if (isSnapshotListing) viewModel.setListing(Listing.Latest)
+                            if (isSnapshotListing) {
+                                resetHitomiEditor()
+                                viewModel.setListing(Listing.Latest)
+                            }
                             viewModel.clearSnapshot()
                         },
                     ) { Text(text = stringResource(MR.strings.action_ok)) }
@@ -1040,7 +1076,13 @@ data class BrowseSourceScreen(
                     onDismissRequest = onDismissRequest,
                     filters = state.filters,
                     onReset = viewModel::resetFilters,
-                    onFilter = { viewModel.search(filters = state.filters) },
+                    onFilter = {
+                        hitomiQueryEdited = false
+                        viewModel.search(
+                            query = viewModel.state.value.toolbarQuery,
+                            filters = state.filters,
+                        )
+                    },
                     onUpdate = viewModel::setFilters,
                 )
             }
@@ -1089,6 +1131,7 @@ data class BrowseSourceScreen(
         LaunchedEffect(Unit) {
             queryEvent.receiveAsFlow()
                 .collectLatest {
+                    resetHitomiEditor()
                     when (it) {
                         is SearchType.Genre -> viewModel.searchGenre(it.txt)
                         is SearchType.Text -> viewModel.search(it.txt)

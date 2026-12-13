@@ -18,4 +18,6 @@ data class PagePair(
 ) {
     /** 進度/頁碼代表頁＝較後那頁（讓「讀到這」前進到 pair 的最後一頁）。 */
     val representative: ReaderPage get() = second ?: first
+
+    operator fun contains(page: ReaderPage): Boolean = first == page || second == page
 }

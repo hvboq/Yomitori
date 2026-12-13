@@ -157,7 +157,7 @@ class BackupRestorer(
                 null
             }
             if (options.sourceSettings) {
-                restoreSourcePreferences(backup.backupSourcePreferences)
+                restoreSourcePreferences(backup.backupSourcePreferences, options.privateSettings)
             }
             if (options.extensionStores) {
                 restoreExtensionStores(backup.backupExtensionStores)
@@ -167,7 +167,11 @@ class BackupRestorer(
             // Independent sections can restore while category creation completes.
             categoriesJob?.join()
             if (options.appSettings) {
-                restoreAppPreferences(backup.backupPreferences, backup.backupCategories.takeIf { options.categories })
+                restoreAppPreferences(
+                    backup.backupPreferences,
+                    backup.backupCategories.takeIf { options.categories },
+                    options.privateSettings,
+                )
             }
             if (options.libraryEntries) {
                 restoreManga(backup.backupManga, if (options.categories) backup.backupCategories else emptyList())
@@ -194,6 +198,11 @@ class BackupRestorer(
         backupMangas: List<BackupManga>,
         backupCategories: List<BackupCategory>,
     ) = launch {
+        val categoriesByName = if (backupCategories.isNotEmpty()) {
+            mangaRestorer.fetchCategoriesByName()
+        } else {
+            emptyMap()
+        }
         mangaRestorer.sortByNew(backupMangas)
             .chunked(100)
             .forEach { chunk ->
@@ -201,10 +210,12 @@ class BackupRestorer(
                     database.transaction {
                         chunk.forEach {
                             ensureActive()
-                            mangaRestorer.restore(it, backupCategories)
+                            mangaRestorer.restore(it, backupCategories, categoriesByName)
                         }
                     }
                     true
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     ensureActive()
                     logcat(LogPriority.WARN, e) { "Batch restore failed, retrying entry by entry" }
@@ -218,7 +229,9 @@ class BackupRestorer(
                         ensureActive()
 
                         try {
-                            mangaRestorer.restore(it, backupCategories)
+                            mangaRestorer.restore(it, backupCategories, categoriesByName)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             ensureActive()
                             val sourceName = sourceMapping[it.source] ?: it.source.toString()
@@ -236,11 +249,13 @@ class BackupRestorer(
     private fun CoroutineScope.restoreAppPreferences(
         preferences: List<BackupPreference>,
         categories: List<BackupCategory>?,
+        includePrivatePreferences: Boolean,
     ) = launch {
         ensureActive()
         preferenceRestorer.restoreApp(
             preferences,
             categories,
+            includePrivatePreferences,
         )
 
         val progress = restoreProgress.incrementAndFetch()
@@ -252,9 +267,12 @@ class BackupRestorer(
         )
     }
 
-    private fun CoroutineScope.restoreSourcePreferences(preferences: List<BackupSourcePreferences>) = launch {
+    private fun CoroutineScope.restoreSourcePreferences(
+        preferences: List<BackupSourcePreferences>,
+        includePrivatePreferences: Boolean,
+    ) = launch {
         ensureActive()
-        preferenceRestorer.restoreSource(preferences)
+        preferenceRestorer.restoreSource(preferences, includePrivatePreferences)
 
         val progress = restoreProgress.incrementAndFetch()
         callbacks.showRestoreProgress(
@@ -277,6 +295,8 @@ class BackupRestorer(
 
                         try {
                             extensionStoreRestorer(it)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             errors.add(Date() to "Error Adding Repo: ${it.name} : ${e.message}")
                         }

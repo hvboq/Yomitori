@@ -38,6 +38,8 @@ fun MangaToolbar(
     onClickMigrate: (() -> Unit)?,
     onClickReRenderAll: (() -> Unit)?,
     onClickEditNotes: () -> Unit,
+    onTranslationGlossary: () -> Unit,
+    glossarySummary: eu.kanade.tachiyomi.data.translation.GlossarySummary?,
 
     // For action mode
     actionModeCounter: Int,
@@ -125,6 +127,23 @@ fun MangaToolbar(
                             ),
                         )
                     }
+                    val baseLabel = stringResource(MR.strings.translation_glossary_title)
+                    val glossaryLabel = when {
+                        glossarySummary == null -> baseLabel
+                        glossarySummary.unavailable -> {
+                            val summaryUnavailable = stringResource(MR.strings.translation_glossary_summary_unavailable)
+                            "$baseLabel\n$summaryUnavailable"
+                        }
+                        glossarySummary.effective > 0 -> stringResource(
+                            MR.strings.translation_glossary_title_count,
+                            glossarySummary.effective,
+                        )
+                        glossarySummary.localStyle || glossarySummary.inheritedStyle -> stringResource(
+                            MR.strings.translation_glossary_title_style_only,
+                        )
+                        else -> baseLabel
+                    }
+                    add(AppBar.OverflowAction(title = glossaryLabel, onClick = onTranslationGlossary))
                     if (onClickMigrate != null) {
                         add(
                             AppBar.OverflowAction(

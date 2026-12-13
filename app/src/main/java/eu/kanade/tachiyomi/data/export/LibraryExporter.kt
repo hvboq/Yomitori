@@ -22,17 +22,38 @@ object LibraryExporter {
         onExportComplete: () -> Unit,
     ) {
         withContext(Dispatchers.IO) {
-            context.contentResolver.openOutputStream(uri)?.use { outputStream ->
+            val outputStream = context.contentResolver.openOutputStream(uri, "wt") ?: return@withContext
+            outputStream.use { stream ->
                 val csvData = generateCsvData(favorites, options)
-                outputStream.write(csvData.toByteArray())
+                stream.write(csvData.toByteArray())
             }
             onExportComplete()
         }
     }
 
     private val escapeRequired = listOf("\r", "\n", "\"", ",")
+    private val formulaTriggerChars = setOf('=', '+', '-', '@')
 
-    private fun generateCsvData(favorites: List<Manga>, options: ExportOptions): String {
+    internal fun escapeCsvCell(value: String?): String {
+        if (value.isNullOrBlank()) return ""
+        val firstNonWhitespace = value.firstOrNull { !it.isWhitespace() }
+        val neutralized = if (
+            value[0] == '\t' ||
+            value[0] == '\r' ||
+            (firstNonWhitespace != null && firstNonWhitespace in formulaTriggerChars)
+        ) {
+            "'$value"
+        } else {
+            value
+        }
+        return if (escapeRequired.any { neutralized.contains(it) }) {
+            neutralized.replace("\"", "\"\"").let { "\"$it\"" }
+        } else {
+            neutralized
+        }
+    }
+
+    internal fun generateCsvData(favorites: List<Manga>, options: ExportOptions): String {
         val columnSize = listOf(
             options.includeTitle,
             options.includeAuthor,
@@ -51,14 +72,7 @@ object LibraryExporter {
             }
         }
         return rows.joinToString("\r\n") { columns ->
-            columns.joinToString(",") columns@{ column ->
-                if (column.isNullOrBlank()) return@columns ""
-                if (escapeRequired.any { column.contains(it) }) {
-                    column.replace("\"", "\"\"").let { "\"$it\"" }
-                } else {
-                    column
-                }
-            }
+            columns.joinToString(",", transform = ::escapeCsvCell)
         }
     }
 }

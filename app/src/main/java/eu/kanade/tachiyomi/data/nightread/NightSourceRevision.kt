@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.nightread
 import android.content.Context
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.translation.CapturedSourceStore
+import eu.kanade.tachiyomi.data.translation.LocalChapterStorage
 import eu.kanade.tachiyomi.data.translation.PageIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.BufferOverflow
@@ -110,14 +111,20 @@ internal object NightSourceRevision {
         private val page: String,
         private val file: UniFile,
         private val pending: Revision,
+        private val preloadedCaptureFiles: Map<String, UniFile>? = null,
     ) {
         /** Only call after the actual writer's own exact-byte readback/verified recovery. */
         fun committed() {
+            val name = fileName(page)
             if (read(file) != pending) throw IOException("Night source mutation changed concurrently")
-            val epoch = capturedEpoch(materials, page)
+            val epoch = if (preloadedCaptureFiles != null) {
+                capturedEpoch(preloadedCaptureFiles, page)
+            } else {
+                capturedEpoch(materials, page)
+            }
             verifyPublicationSource(chapter, materials, page, pending, epoch)
             val value = Revision(newId(), true, epoch)
-            writeVerified(context, file, value)
+            writeVerified(context, materials, file, name, value)
             changed(chapter, page)
         }
     }
@@ -128,23 +135,28 @@ internal object NightSourceRevision {
         materials: UniFile,
         page: String,
         allowUnsettledCapture: Boolean = false,
+        preloadedCaptureFiles: Map<String, UniFile>? = null,
     ): Mutation {
+        requireRoots(chapter, materials)
         val name = fileName(page)
-        val file = materials.findFile(name) ?: materials.createFile(name)
+        val file = LocalChapterStorage.findOrCreateContainedFile(materials, name, allowDotFile = true)
             ?: throw IOException("Cannot create Night source revision")
-        if (!file.isFile || file.name != name) throw IOException("Night source revision is not an exact file")
         // A recapture recovery may have pending canonical history. It stays unknown until the
         // real capture store verifies its rollback/commit; this auxiliary file cannot settle it.
         val epoch = try {
-            capturedEpoch(materials, page)
+            if (preloadedCaptureFiles != null) {
+                capturedEpoch(preloadedCaptureFiles, page)
+            } else {
+                capturedEpoch(materials, page)
+            }
         } catch (failure: IOException) {
             if (!allowUnsettledCapture) throw failure
             null
         }
         val pending = Revision(newId(), false, epoch)
-        writeVerified(context, file, pending)
+        writeVerified(context, materials, file, name, pending)
         changed(chapter, page)
-        return Mutation(context, chapter, materials, page, file, pending)
+        return Mutation(context, chapter, materials, page, file, pending, preloadedCaptureFiles)
     }
 
     /** The caller holds the page lock and already proved this exact source/material witness. */
@@ -155,12 +167,15 @@ internal object NightSourceRevision {
         page: String,
         witness: NightPolicy.Witness,
     ): Mutation {
-        val file = materials.findFile(fileName(page)) ?: throw IOException("Missing Night source revision")
+        requireRoots(chapter, materials)
+        val name = fileName(page)
+        val file = LocalChapterStorage.findContainedFile(materials, name, allowDotFile = true)
+            ?: throw IOException("Missing Night source revision")
         val current = read(file)
         if (!current.committed) throw IOException("Night source is pending")
         val pending = Revision(newId(), false, current.capturedEpoch, Kind.PUBLICATION, current.id, witness.digest)
         verifyPublicationSource(chapter, materials, page, pending, capturedEpoch(materials, page))
-        writeVerified(context, file, pending)
+        writeVerified(context, materials, file, name, pending)
         changed(chapter, page)
         return Mutation(context, chapter, materials, page, file, pending)
     }
@@ -180,7 +195,14 @@ internal object NightSourceRevision {
 
     /** Initial baseline creation is allowed only by a producer already holding the page lock. */
     fun ensureCommitted(context: Context, chapter: UniFile, materials: UniFile, page: String): Revision {
-        val existing = materials.findFile(fileName(page))
+        requireRoots(chapter, materials)
+        val name = fileName(page)
+        val existing = LocalChapterStorage.findExistingFileStrict(
+            materials,
+            name,
+            allowDotFile = true,
+            message = "Invalid Night source revision",
+        )
         if (existing != null) {
             val value = read(existing)
             if (!value.committed) {
@@ -193,7 +215,7 @@ internal object NightSourceRevision {
                 val epoch = capturedEpoch(materials, page)
                 verifyPublicationSource(chapter, materials, page, value, epoch)
                 val committed = Revision(newId(), true, epoch)
-                writeVerified(context, existing, committed)
+                writeVerified(context, materials, existing, name, committed)
                 changed(chapter, page)
                 return committed
             }
@@ -202,16 +224,18 @@ internal object NightSourceRevision {
         }
         val mutation = begin(context, chapter, materials, page)
         mutation.committed()
-        return read(materials.findFile(fileName(page)) ?: throw IOException("Night source revision disappeared"))
+        val committedFile = LocalChapterStorage.findContainedFile(materials, name, allowDotFile = true)
+            ?: throw IOException("Night source revision disappeared")
+        return read(committedFile)
     }
 
     /** Metadata-only canonical capture validation. Readers call this ONCE per explicit refresh. */
     fun capturedEpoch(materials: UniFile, page: String): String? {
-        val files = inventory(materials)
+        val files = inventory(materials) { it.startsWith("capture-") }
         return capturedEpoch(files, page)
     }
 
-    fun capturedEpoch(files: Map<String, UniFile>, page: String): String? {
+    fun capturedEpoch(files: Map<String, UniFile>, page: String, captureNames: Set<String>? = null): String? {
         var bytesRead = 0
         val io = object : CapturedSourceStore.Io {
             override fun materialNames(): Set<String> = files.keys
@@ -228,26 +252,50 @@ internal object NightSourceRevision {
             override fun deleteMaterial(name: String): Boolean = error("Read-only Night authority")
             override fun replacePage(pageName: String, bytes: ByteArray): Boolean = error("Read-only Night authority")
         }
-        return CapturedSourceStore(io).sourceEpoch(page)
+        return CapturedSourceStore(io).sourceEpoch(page, captureNames)
     }
 
-    fun inventory(materials: UniFile): Map<String, UniFile> {
+    fun inventory(
+        materials: UniFile,
+        nameFilter: ((String) -> Boolean)? = null,
+    ): Map<String, UniFile> {
+        val isContained = LocalChapterStorage.directChildFileChecker(
+            materials,
+            allowDotFile = true,
+            invalidDirectoryMessage = "Invalid Night materials directory",
+        )
         val listed = materials.listFiles() ?: throw IOException("Cannot list Night materials")
         if (listed.size > 32768) throw IOException("Night inventory exceeds budget")
         val files = LinkedHashMap<String, UniFile>()
+        val seenNames = if (nameFilter != null) HashSet<String>(listed.size) else null
         var size = 0
         for (file in listed) {
             val name = file.name ?: throw IOException("Unnamed Night material")
-            size += name.toByteArray(Charsets.UTF_8).size
-            if (size > 2 * 1024 * 1024 || files.put(name, file) != null) throw IOException("Ambiguous Night inventory")
+            if (nameFilter != null) {
+                size += name.toByteArray(Charsets.UTF_8).size
+                if (size > 2 * 1024 * 1024 || !seenNames!!.add(name)) {
+                    throw IOException("Ambiguous Night inventory")
+                }
+                if (!nameFilter(name)) continue
+                if (!isContained(file, name)) continue
+                files[name] = file
+            } else {
+                if (!isContained(file, name)) continue
+                size += name.toByteArray(Charsets.UTF_8).size
+                if (size > 2 * 1024 * 1024 || files.put(name, file) != null) {
+                    throw IOException("Ambiguous Night inventory")
+                }
+            }
         }
         return files
     }
 
     fun readExact(file: UniFile, maxBytes: Int): ByteArray {
-        if (!file.isFile || file.length() !in 0..maxBytes.toLong()) throw IOException("Night record exceeds bounds")
-        val input = file.openInputStream() ?: throw IOException("Cannot open Night record")
-        return input.use { readBounded(it, maxBytes) }
+        val input = LocalChapterStorage.openInputStreamNoFollow(file) ?: throw IOException("Cannot open Night record")
+        return input.use {
+            if (file.length() !in 0..maxBytes.toLong()) throw IOException("Night record exceeds bounds")
+            readBounded(it, maxBytes)
+        }
     }
 
     fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
@@ -268,15 +316,35 @@ internal object NightSourceRevision {
         }
     }
 
-    private fun writeVerified(context: Context, file: UniFile, revision: Revision) {
+    private fun requireRoots(chapter: UniFile, materials: UniFile) {
+        LocalChapterStorage.requireContainedDirectory(
+            chapter,
+            materials,
+            expectedName = materials.name,
+            allowDotFile = true,
+            message = "Invalid Night materials directory",
+        )
+    }
+
+    private fun writeVerified(
+        context: Context,
+        materials: UniFile,
+        file: UniFile,
+        expectedName: String,
+        revision: Revision,
+    ) {
         val bytes = encode(revision)
-        val output = if (file.uri.scheme == "file") {
-            file.openOutputStream()
-        } else {
-            context.contentResolver.openOutputStream(file.uri, "wt")
-        }
+        val output = LocalChapterStorage.openTruncatingOutputStream(
+            context,
+            materials,
+            file,
+            expectedName = expectedName,
+            allowDotFile = true,
+        )
         (output ?: throw IOException("Cannot write Night source revision")).use { it.write(bytes) }
-        if (!readExact(file, MAX_BYTES).contentEquals(bytes)) throw IOException("Cannot verify Night source revision")
+        if (!readExact(file, MAX_BYTES).contentEquals(bytes)) {
+            throw IOException("Cannot verify Night source revision")
+        }
     }
 
     private fun verifyPublicationSource(

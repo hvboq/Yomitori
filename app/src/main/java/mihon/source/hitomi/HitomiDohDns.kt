@@ -15,18 +15,21 @@ import java.util.concurrent.TimeUnit
 
 /** Public DoH is limited to Hitomi. Private translation endpoints retain their original resolver. */
 internal object HitomiDohDns : Dns {
-    private val resolvers: List<Dns> by lazy {
+    private val resolverPool by lazy {
         val transport = OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
             .cache(null) // No unbounded DNS map or HTTP cache is retained by this resolver.
             .addInterceptor { chain -> boundedResponse(chain.proceed(chain.request())) }
             .build()
-        listOf("1.1.1.1" to byteArrayOf(1, 1, 1, 1), "1.0.0.1" to byteArrayOf(1, 0, 0, 1)).map { (host, bytes) ->
+        val resolvers = listOf(
+            "1.1.1.1" to byteArrayOf(1, 1, 1, 1),
+            "1.0.0.1" to byteArrayOf(1, 0, 0, 1),
+        ).map { (host, bytes) ->
             DnsOverHttps.Builder()
                 .client(transport)
                 // IP SAN verification remains enabled; no DNS or resolver-host SNI is needed.
@@ -34,19 +37,12 @@ internal object HitomiDohDns : Dns {
                 .bootstrapDnsHosts(InetAddress.getByAddress(bytes))
                 .build()
         }
+        HitomiDohResolverPool(resolvers)
     }
 
     override fun lookup(hostname: String): List<InetAddress> {
         if (!allows(hostname)) throw UnknownHostException("Host is outside the Hitomi DNS scope")
-        for (resolver in resolvers) {
-            try {
-                val addresses = resolver.lookup(hostname)
-                if (addresses.isNotEmpty() && addresses.all(::isPublicAddress)) return addresses
-            } catch (_: UnknownHostException) {
-                // Retry only the second pinned DoH endpoint; never the system resolver.
-            }
-        }
-        throw UnknownHostException("Hitomi public DoH lookup failed")
+        return resolverPool.lookup(hostname)
     }
 
     /** Target hosts always use DoH; all other hosts use [fallback], with no public-DNS leakage. */
@@ -106,4 +102,28 @@ internal object HitomiDohDns : Dns {
 
     private val DOMAINS = listOf("hitomi.la", "gold-usergeneratedcontent.net")
     private const val MAX_DNS_BYTES = 64L * 1024L
+}
+
+internal class HitomiDohResolverPool(resolvers: List<Dns>) : Dns {
+    private val resolvers = resolvers.toList().also { require(it.size == 2) }
+
+    // shortcut: cold lookup keeps the original order; revisit if first-lookup latency remains a problem.
+    @Volatile private var preferredIndex = 0
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (!HitomiDohDns.allows(hostname)) throw UnknownHostException("Host is outside the Hitomi DNS scope")
+        val first = preferredIndex
+        for (index in intArrayOf(first, 1 - first)) {
+            try {
+                val addresses = resolvers[index].lookup(hostname)
+                if (addresses.isNotEmpty() && addresses.all(HitomiDohDns::isPublicAddress)) {
+                    preferredIndex = index
+                    return addresses
+                }
+            } catch (_: UnknownHostException) {
+                // Try the other pinned resolver; never the system resolver.
+            }
+        }
+        throw UnknownHostException("Hitomi public DoH lookup failed")
+    }
 }

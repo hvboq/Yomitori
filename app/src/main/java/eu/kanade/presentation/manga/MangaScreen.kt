@@ -132,6 +132,7 @@ fun MangaScreen(
     onReRenderAllClicked: (() -> Unit)?,
     // Yakuyomi：繼續擷取（只 local 漫畫非 null）。
     onContinueCaptureClicked: (() -> Unit)?,
+    onTranslationGlossary: () -> Unit,
     onEditNotesClicked: () -> Unit,
 
     // For bottom action menu
@@ -194,6 +195,7 @@ fun MangaScreen(
                 onMigrateClicked = onMigrateClicked,
                 onReRenderAllClicked = onReRenderAllClicked,
                 onContinueCaptureClicked = onContinueCaptureClicked,
+                onTranslationGlossary = onTranslationGlossary,
                 onEditNotesClicked = onEditNotesClicked,
                 onMultiBookmarkClicked = onMultiBookmarkClicked,
                 onMultiMarkAsReadClicked = onMultiMarkAsReadClicked,
@@ -237,6 +239,7 @@ fun MangaScreen(
                 onMigrateClicked = onMigrateClicked,
                 onReRenderAllClicked = onReRenderAllClicked,
                 onContinueCaptureClicked = onContinueCaptureClicked,
+                onTranslationGlossary = onTranslationGlossary,
                 onEditNotesClicked = onEditNotesClicked,
                 onMultiBookmarkClicked = onMultiBookmarkClicked,
                 onMultiMarkAsReadClicked = onMultiMarkAsReadClicked,
@@ -291,6 +294,7 @@ private fun MangaScreenSmallImpl(
     onMigrateClicked: (() -> Unit)?,
     onReRenderAllClicked: (() -> Unit)?,
     onContinueCaptureClicked: (() -> Unit)?,
+    onTranslationGlossary: () -> Unit,
     onEditNotesClicked: () -> Unit,
 
     // For bottom action menu
@@ -351,6 +355,8 @@ private fun MangaScreenSmallImpl(
                 onClickRefresh = onRefresh,
                 onClickMigrate = onMigrateClicked,
                 onClickReRenderAll = onReRenderAllClicked,
+                glossarySummary = state.glossarySummary,
+                onTranslationGlossary = onTranslationGlossary,
                 onClickEditNotes = onEditNotesClicked,
                 actionModeCounter = selectedChapterCount,
                 onCancelActionMode = { onAllChapterSelected(false) },
@@ -550,6 +556,7 @@ fun MangaScreenLargeImpl(
     onMigrateClicked: (() -> Unit)?,
     onReRenderAllClicked: (() -> Unit)?,
     onContinueCaptureClicked: (() -> Unit)?,
+    onTranslationGlossary: () -> Unit,
     onEditNotesClicked: () -> Unit,
 
     // For bottom action menu
@@ -603,6 +610,8 @@ fun MangaScreenLargeImpl(
                 onClickRefresh = onRefresh,
                 onClickMigrate = onMigrateClicked,
                 onClickReRenderAll = onReRenderAllClicked,
+                glossarySummary = state.glossarySummary,
+                onTranslationGlossary = onTranslationGlossary,
                 onClickEditNotes = onEditNotesClicked,
                 onCancelActionMode = { onAllChapterSelected(false) },
                 actionModeCounter = selectedChapterCount,
@@ -940,6 +949,7 @@ private fun LazyListScope.sharedChapterItems(
                     showDownloadIndicator = !manga.isLocal(),
                     downloadStateProvider = { item.downloadState },
                     downloadProgressProvider = { item.downloadProgress },
+                    downloadFailureProvider = { item.downloadFailure },
                     chapterSwipeStartAction = chapterSwipeStartAction,
                     chapterSwipeEndAction = chapterSwipeEndAction,
                     onLongClick = {
@@ -986,6 +996,9 @@ private fun LazyListScope.sharedChapterItems(
                     onChapterSwipe = {
                         onChapterSwipe(item, it)
                     },
+                    translationFailureCodeProvider = { item.translationFailureCode },
+                    translationFailureHttpCodeProvider = { item.translationFailureHttpCode },
+                    nightFailureCodeProvider = { item.nightFailureCode },
                 )
             }
         }

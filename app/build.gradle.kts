@@ -22,11 +22,51 @@ if (Config.includeTelemetry) {
     }
 }
 
+// Keep destructive UI fixtures out of both the user's release and normal debug stores.
+val isolatedAudit = providers.gradleProperty("yomitoriIsolatedAudit")
+    .map { value ->
+        value.toBooleanStrictOrNull()
+            ?: throw GradleException("yomitoriIsolatedAudit must be true or false")
+    }
+    .getOrElse(false)
+val auditDebugOnly = providers.gradleProperty("yomitoriAuditDebugOnly")
+    .map { value ->
+        value.toBooleanStrictOrNull()
+            ?: throw GradleException("yomitoriAuditDebugOnly must be true or false")
+    }
+    .getOrElse(false)
+if (auditDebugOnly && !isolatedAudit) {
+    throw GradleException("yomitoriAuditDebugOnly requires yomitoriIsolatedAudit=true")
+}
+
 // Release 簽章：從 gitignored keystore.properties 讀（金鑰檔與密碼不進 repo）。
 // 缺檔時 release 退回 debug 簽章 → CI / 沒金鑰的人仍能建（只是出 debug-signed APK）。
+// Pass -PyakuyomiRequireReleaseSigning=true to fail fast instead of falling back to debug signing.
+val requireReleaseSigning = providers.gradleProperty("yakuyomiRequireReleaseSigning")
+    .map { value ->
+        value.toBooleanStrictOrNull()
+            ?: throw GradleException("yakuyomiRequireReleaseSigning must be true or false")
+    }
+    .getOrElse(false)
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val hasReleaseKeystore = !auditDebugOnly && keystorePropertiesFile.exists()
 val yakuyomiKeystore = Properties().apply {
-    val f = rootProject.file("keystore.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
+    if (hasReleaseKeystore) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+        val requiredKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+        val missing = requiredKeys.filter { getProperty(it).isNullOrBlank() }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "keystore.properties is missing required non-blank keys: ${missing.joinToString(", ")}",
+            )
+        }
+    }
+}
+if (requireReleaseSigning && !hasReleaseKeystore) {
+    throw GradleException(
+        "yakuyomiRequireReleaseSigning=true requires keystore.properties (and yomitoriAuditDebugOnly must be false)",
+    )
 }
 
 // Optional tracker application credentials. Never copy upstream credentials into this local file.
@@ -57,14 +97,6 @@ fun String.asBuildConfigString(): String = buildString {
     append('"')
 }
 
-// Keep destructive UI fixtures out of both the user's release and normal debug stores.
-val isolatedAudit = providers.gradleProperty("yomitoriIsolatedAudit")
-    .map { value ->
-        value.toBooleanStrictOrNull()
-            ?: throw GradleException("yomitoriIsolatedAudit must be true or false")
-    }
-    .getOrElse(false)
-
 android {
     namespace = "eu.kanade.tachiyomi"
 
@@ -77,8 +109,8 @@ android {
     defaultConfig {
         applicationId = "app.yomitori.yakuyomi"
 
-        versionCode = 117
-        versionName = "0.23.0-yomitori.51"
+        versionCode = 126
+        versionName = "0.23.0-yomitori.60"
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getLatestCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getLatestCommitSha()}\"")
@@ -97,7 +129,7 @@ android {
     }
 
     signingConfigs {
-        if (rootProject.file("keystore.properties").exists()) {
+        if (hasReleaseKeystore) {
             create("release") {
                 storeFile = file(yakuyomiKeystore.getProperty("storeFile"))
                 storePassword = yakuyomiKeystore.getProperty("storePassword")
@@ -121,8 +153,17 @@ android {
             // （原生 crash 要靠它在電腦上符號化；發版時連同 APK 一起存到 repo 外，build 目錄會被下次建置蓋掉）。
             ndk { debugSymbolLevel = "FULL" }
 
-            // 有 keystore.properties → 用 release 簽章；否則退回 debug（不擋 CI/他人建置）。
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            // 有 keystore.properties → 用 release 簽章；否則退回 debug（不擋 CI/他人建置）並輸出警告。
+            val releaseSigningConfig = signingConfigs.findByName("release")
+            if (releaseSigningConfig != null) {
+                signingConfig = releaseSigningConfig
+            } else {
+                logger.warn(
+                    "Yakuyomi release signingConfig unavailable (keystore.properties absent or auditDebugOnly=true); " +
+                        "falling back to debug signing. Pass -PyakuyomiRequireReleaseSigning=true to fail fast.",
+                )
+                signingConfig = signingConfigs.getByName("debug")
+            }
 
             proguardFiles("proguard-android-optimize.txt", "proguard-rules.pro")
 
@@ -370,10 +411,12 @@ dependencies {
     // Tests
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation(libs.androidx.test.espresso.core)
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     androidTestImplementation(libs.androidx.test.junit)
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test:core:1.7.0")
+    androidTestImplementation("com.microsoft.onnxruntime:onnxruntime-android:1.31.0")
     testImplementation(libs.bundles.test)
     testRuntimeOnly(libs.junit.platform.launcher)
 
@@ -385,6 +428,10 @@ dependencies {
 }
 
 androidComponents {
+    beforeVariants(selector().all()) { variant ->
+        if (auditDebugOnly && variant.buildType != "debug") variant.enable = false
+    }
+
     onVariants { variant ->
         val resSource = variant.sources.res ?: return@onVariants
 

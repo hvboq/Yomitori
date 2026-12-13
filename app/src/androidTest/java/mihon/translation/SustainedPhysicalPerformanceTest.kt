@@ -11,7 +11,6 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
 import android.os.Bundle
-import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
 import android.util.AtomicFile
@@ -75,6 +74,8 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(AndroidJUnit4::class)
 @OptIn(InternalEngineApi::class, NcnnLoadDiagnosticApi::class)
 class SustainedPhysicalPerformanceTest {
+    private val memorySampler = PhysicalProcessMemorySampler(MODEL_PINS.map { it.first }.toSet())
+
     @Test
     fun preparePinnedSyntheticInputs() {
         val args = InstrumentationRegistry.getArguments()
@@ -1091,23 +1092,7 @@ class SustainedPhysicalPerformanceTest {
 
     private fun requireIdentity(expected: JSONObject) = check(identity().toString() == expected.toString())
 
-    private fun memory(detailed: Boolean = false): JSONObject {
-        val started = now()
-        val info = Debug.MemoryInfo().also(Debug::getMemoryInfo)
-        val runtime = Runtime.getRuntime()
-        val result = JSONObject().put("elapsedRealtimeMs", SystemClock.elapsedRealtime())
-            .put("pssKiB", info.totalPss).put("javaPssKiB", info.dalvikPss).put("nativePssKiB", info.nativePss)
-            .put("privateDirtyKiB", info.totalPrivateDirty)
-            .put("javaHeapUsedBytes", runtime.totalMemory() - runtime.freeMemory())
-            .put("javaHeapCommittedBytes", runtime.totalMemory()).put("javaHeapMaxBytes", runtime.maxMemory())
-            .put("nativeHeapAllocatedBytes", Debug.getNativeHeapAllocatedSize())
-            .put("nativeHeapSizeBytes", Debug.getNativeHeapSize())
-            .put("nativeHeapFreeBytes", Debug.getNativeHeapFreeSize())
-            .put("fdCount", File("/proc/self/fd").list()?.size ?: -1)
-            .put("threadCount", File("/proc/self/task").list()?.size ?: -1)
-        if (detailed) result.put("selfSmaps", selfSmaps())
-        return observationTiming(result, started)
-    }
+    private fun memory(detailed: Boolean = false): JSONObject = memorySampler.sample(detailed)
 
     private fun postCloseSample(origin: Long, requestedSeconds: Int): JSONObject = JSONObject()
         .put("requestedOffsetSeconds", requestedSeconds).put("actualOffsetMs", ms(now() - origin))
@@ -1140,64 +1125,6 @@ class SustainedPhysicalPerformanceTest {
             result.put("unavailableClass", error.javaClass.simpleName)
         }
         return observationTiming(result, started)
-    }
-
-    /** Bounded self-only stream. Mapping names select buckets but never leave this method. */
-    private fun selfSmaps(): JSONObject {
-        val started = now()
-        val result = JSONObject().put("available", false).put("complete", false)
-            .put("buckets", JSONObject.NULL).put("totalsKiB", JSONObject.NULL)
-            .put("categoriesDescribeMappingNamesNotOwnership", true)
-            .put("byteLimit", BoundedSmapsReader.BYTE_LIMIT)
-            .put("lineByteLimit", BoundedSmapsReader.LINE_BYTE_LIMIT)
-            .put("mapLimit", BoundedSmapsReader.MAP_LIMIT)
-            .put("timeLimitMsCheckedBetweenLines", BoundedSmapsReader.TIME_LIMIT_MS)
-        val snapshot = BoundedSmapsReader.read(
-            openStream = { File("/proc/self/smaps").inputStream() },
-            startedNanos = started,
-            nowNanos = ::now,
-            bucketForMapping = ::smapsBucket,
-        )
-        try {
-            if (snapshot.complete) {
-                val buckets = JSONObject()
-                for ((name, bucket) in checkNotNull(snapshot.buckets)) {
-                    val values = JSONObject().put("maps", bucket.maps)
-                    SMAPS_METRICS.forEachIndexed { index, metric -> values.put(metric, bucket.metricsKiB[index]) }
-                    buckets.put(name, values)
-                }
-                val combined = JSONObject()
-                SMAPS_METRICS.forEachIndexed { index, metric ->
-                    combined.put(metric, checkNotNull(snapshot.totalsKiB)[index])
-                }
-                result.put("complete", true).put("buckets", buckets).put("totalsKiB", combined)
-            } else {
-                snapshot.unavailableClass?.let { result.put("unavailableClass", it) }
-                snapshot.incompleteReason?.let { result.put("incompleteReason", it) }
-            }
-        } catch (error: Exception) {
-            if (error is kotlinx.coroutines.CancellationException) throw error
-            result.put("complete", false).put("buckets", JSONObject.NULL).put("totalsKiB", JSONObject.NULL)
-                .put("unavailableClass", error.javaClass.simpleName)
-        }
-        result.put("available", snapshot.available).put("bytesRead", snapshot.bytesRead)
-            .put("mapsRead", snapshot.mapsRead)
-        return observationTiming(result, started)
-    }
-
-    private fun smapsBucket(raw: String): String {
-        val name = raw.removeSuffix(" (deleted)")
-        return when {
-            name.isEmpty() -> "unnamedAnonymous"
-            name == "[heap]" || name.startsWith("[anon:libc_malloc") || name.startsWith("[anon:scudo") ->
-                "allocatorNamed"
-            name.startsWith("[anon:dalvik") -> "artNamed"
-            name.startsWith("[stack") || name.startsWith("[anon:stack_and_tls") -> "stackNamed"
-            name.startsWith("[anon:") -> "otherNamedAnonymous"
-            name.startsWith('/') && MODEL_PINS.any { it.first == name.substringAfterLast('/') } -> "modelNamedFile"
-            name.startsWith('/') -> "otherFileNamed"
-            else -> "unknown"
-        }
     }
 
     private suspend fun awaitOffset(origin: Long, milliseconds: Long) {
@@ -1391,7 +1318,6 @@ class SustainedPhysicalPerformanceTest {
         val PAGE_NAME = Regex("[0-9]{5}\\.png")
         val FIXTURE_NAMES = listOf("horizontal", "vertical", "dense")
         val HANGUL = Regex("[가-힣]")
-        val SMAPS_METRICS = BoundedSmapsReader.METRICS
         const val METHOD = "auto_whole"
         const val AOT_FIXTURE_DEFINITION = "Light grayscale diagonal gradient bubbles; actual AOT required per page"
         fun requireAotArgument(args: Bundle): Boolean {

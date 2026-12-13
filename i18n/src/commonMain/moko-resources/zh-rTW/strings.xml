@@ -1081,7 +1081,7 @@
     <string name="pref_translation_on_download">下載時翻譯章節</string>
     <string name="pref_translation_on_download_summary">偵測 / OCR / 去字在裝置上跑；翻譯走雲端 LLM</string>
     <string name="pref_translation_live">即時翻譯（邊讀邊翻）</string>
-    <string name="pref_translation_live_summary">讀未翻章節時逐頁即時翻並置換頁面；需 API key + 模型，與「下載時翻譯章節」獨立</string>
+    <string name="pref_translation_live_summary">線上來源的章節只翻譯目前閱讀的頁面，下載成圖片資料夾的章節也一樣。本機章節會在背景處理已儲存的頁面。從線上來源下載的壓縮檔章節，請使用整話翻譯選單。請先設定翻譯伺服器與裝置上的模型。</string>
     <string name="pref_translation_live_categories">即時翻譯分類</string>
     <string name="pref_translation_live_categories_message">選了「包含」分類＝只翻這些分類的書；選「排除」＝這些分類的書不翻；都不選＝全部</string>
     <string name="pref_translation_live_inpaint_method">即時翻去字方法</string>
@@ -1103,16 +1103,17 @@
     <string name="pref_translation_fetch_models">↻ 抓取可用模型</string>
     <string name="pref_translation_fetch_models_summary">從供應商撈最新清單供選（需先填 key）</string>
     <string name="pref_translation_fetching">抓取中…</string>
-    <string name="pref_translation_fetch_models_empty">撈不到模型清單，請手動輸入 model id</string>
+    <string name="pref_translation_fetch_models_empty">沒有可選擇的模型。請手動輸入模型 ID。</string>
+    <string name="pref_translation_fetch_models_invalid">無法讀取伺服器傳回的模型清單。請確認伺服器網址，或手動輸入模型 ID。</string>
     <string name="pref_translation_pick_model">選擇模型（%d）</string>
     <string name="pref_translation_privacy">隱私</string>
-    <string name="pref_translation_privacy_summary">只有 OCR 後的文字會離開裝置——點選看完整說明</string>
-    <string name="pref_translation_privacy_full">翻譯時：\n• 只有 OCR 後的「文字」會送到你設定的 LLM 服務商（你的金鑰、你的端點）。\n• 圖像、偵測、OCR、去字全在你的裝置上完成，不會外傳。\n• API 金鑰以 Android Keystore 加密存在裝置上。\n• 本 app 不加任何分析 / 遙測。\n• 你送出的內容與用量受你選的服務商條款規範；雲端翻譯可能產生費用。</string>
+    <string name="pref_translation_privacy_summary">設定的翻譯服務會收到 OCR 文字、適用的術語、備註與語氣指引。圖片保留在裝置上。——點選看完整說明</string>
+    <string name="pref_translation_privacy_full">翻譯時：\n• 設定的翻譯服務會收到 OCR 文字、適用的術語、備註與語氣指引。圖片保留在裝置上。（你的金鑰、你的端點）。\n• 圖像、偵測、OCR、去字全在你的裝置上完成，不會外傳。\n• API 金鑰以 Android Keystore 加密存在裝置上。\n• 本 app 不加任何分析 / 遙測。\n• 你送出的內容與用量受你選的服務商條款規範；雲端翻譯可能產生費用。</string>
     <string name="pref_translation_model_status">模型狀態</string>
     <string name="pref_translation_model_status_checking">檢查中…</string>
     <string name="pref_translation_model_status_missing">%1$s（缺＝把模型放到儲存位置的 models/，或用下方「下載模型」）</string>
-    <string name="translation_models_outdated_action">舊版模型，v2 引擎無法使用。請至 設定 → 翻譯 按「更新模型」重新下載。</string>
-    <string name="translation_models_missing_action">尚未下載翻譯模型。請至 設定 → 翻譯 下載模型。</string>
+    <string name="translation_models_outdated_action">模型檔案缺少或不相容。請檢查儲存位置 models/，或至 設定 → 翻譯 更新模型。</string>
+    <string name="translation_models_missing_action">找不到模型。請在儲存位置選擇含 models/ 的資料夾，或至 設定 → 翻譯 下載模型。</string>
     <string name="pref_translation_model_status_outdated">⚠️ 偵測到舊版模型，翻譯目前無法使用——v2 引擎需要 NCNN 模型集，請按下方「更新模型」重新下載。</string>
     <string name="pref_translation_download_models">下載模型</string>
     <string name="pref_translation_update_models">更新模型</string>
@@ -1168,8 +1169,8 @@
     <string name="pref_translation_use_bicubic_desc">OCR 裁切的重取樣方式。bicubic 救小假名（句尾否定不會翻成相反意思），比 bilinear 略慢</string>
     <string name="pref_translation_interp_bicubic">bicubic（建議）</string>
     <string name="pref_translation_interp_bilinear">bilinear</string>
-    <string name="pref_translation_dbnet_size">偵測辨識尺寸 px</string>
-    <string name="pref_translation_dbnet_size_desc">偵測解析度；768–1536。1024 是甜蜜點；960 字糙、1280+ 較慢又字誤、768 漏字</string>
+    <string name="pref_translation_dbnet_size">文字偵測尺寸（像素）</string>
+    <string name="pref_translation_dbnet_size_desc">依此尺寸縮放頁面長邊後偵測文字區域。預設為 1024 像素。數值越大，偵測可能需要較長時間。</string>
     <!-- Yakuyomi：更多進階參數（OCR 銳化 / 去字解析度+膨脹 / 縱中橫 / LLM 溫度） -->
     <string name="pref_translation_ocr_unsharp">OCR 裁切銳利化</string>
     <string name="pref_translation_ocr_unsharp_summary">OCR 裁切前銳化 strip，抵銷把窄直行上採樣的模糊、救回本會被糊掉漏讀的小假名。預設開（對本就讀對的乾淨行無副作用）；關掉退回無銳化，較糊、小假名可能漏讀。</string>
@@ -1192,7 +1193,7 @@
     <string name="pref_translation_summary">AI 翻譯：偵測 / OCR / 去字在裝置上，翻譯走雲端 LLM</string>
     <!-- 翻譯 onboarding / 快速上手 -->
     <string name="onboarding_translation_heading">邊讀邊翻譯漫畫</string>
-    <string name="onboarding_translation_description">Yakuyomi 能幫你偵測對話框、做 OCR、去字並重新排版。除了「翻譯」本身以外，全部都在這台裝置上跑——你的圖片不會外傳。只有辨識出來的文字會送到你選的雲端 LLM（用你自己的 API key——這可能產生費用）。\n\n此功能預設關閉。現在就設定，或隨時到「設定 → 翻譯」設定。</string>
+    <string name="onboarding_translation_description">Yakuyomi 能幫你偵測對話框、做 OCR、去字並重新排版。除了「翻譯」本身以外，全部都在這台裝置上跑——你的圖片不會外傳。設定的翻譯服務會收到 OCR 文字、適用的術語、備註與語氣指引。圖片保留在裝置上。（用你自己的 API key——這可能產生費用）。\n\n此功能預設關閉。現在就設定，或隨時到「設定 → 翻譯」設定。</string>
     <string name="onboarding_translation_action">開啟翻譯設定</string>
     <string name="onboarding_highlights_heading">Yakuyomi 亮點</string>
     <string name="onboarding_highlights_search_title">單手浮動搜尋</string>
@@ -1206,11 +1207,11 @@
     <string name="pref_translation_quickstart">快速上手導覽</string>
     <string name="pref_translation_quickstart_summary">如何設定與使用翻譯</string>
     <string name="quickstart_what_title">在裝置上跑、自帶金鑰</string>
-    <string name="quickstart_what_body">偵測、OCR、去字全在你的手機上完成。只有 OCR 後的文字會送到你選的 LLM 服務商——用你自己的 API key 與端點。你的圖片，以及偵測／OCR／去字這幾步，都不會離開裝置。本 app 不加任何分析／遙測。\n\n雲端翻譯可能產生費用，由你的服務商計費。按下最後的「了解」即表示你了解這點。</string>
+    <string name="quickstart_what_body">偵測、OCR、去字全在你的手機上完成。設定的翻譯服務會收到 OCR 文字、適用的術語、備註與語氣指引。圖片保留在裝置上。——用你自己的 API key 與端點。你的圖片，以及偵測／OCR／去字這幾步，都不會離開裝置。本 app 不加任何分析／遙測。\n\n雲端翻譯可能產生費用，由你的服務商計費。按下最後的「了解」即表示你了解這點。</string>
     <string name="quickstart_setup_title">準備好三件事</string>
-    <string name="quickstart_setup_body">1. 選一個服務商並貼上 API key。\n設定 → 翻譯 → 供應商。預設是 DeepSeek；OpenAI、Gemini、Groq、Qwen、OpenRouter 與自架（Sakura／自訂）也都可用。把服務商後台的金鑰貼進來——它會在這台裝置上加密。若是自架／自訂服務商，還要填「API base」。\n\n2. 取得模型（偵測、OCR、去字）。\n設定 → 翻譯 → 模型 → 下載模型（約 250 MB，會驗證）。或自備模型：把模型檔放到你儲存位置裡的 models 資料夾。「模型狀態」列會顯示每顆的 ✓／✗。\n\n3. 選語言。\n預設是日文 → 繁體中文（台灣）。目標／來源語言隨時可改。</string>
+    <string name="quickstart_setup_body">1. 設定翻譯服務商。\n設定 → 翻譯 → LLM 供應商。預設選擇「自訂（OpenAI 相容）」；也可使用 DeepSeek、OpenAI、Gemini、Groq、Qwen、OpenRouter 與 Sakura。使用自架或自訂伺服器時，請在「API base」填入伺服器地址，並輸入或選擇該伺服器可用的「模型」。只有服務商要求時才需填入 API key；無需驗證的自訂伺服器可留空。金鑰會在這台裝置上加密。\n\n2. 取得模型（偵測、OCR、去字）。\n設定 → 翻譯 → 模型 → 下載模型（約 250 MB，會驗證）。或自備模型：把模型檔放到你儲存位置裡的 models 資料夾。「模型狀態」列會顯示每顆的 ✓／✗。\n\n3. 選語言。\n預設是日文 → 韓文。目標／來源語言隨時可改。</string>
     <string name="quickstart_workflows_title">兩種翻譯方式</string>
-    <string name="quickstart_workflows_body">下載時翻譯——打開「下載時翻譯章節」。之後每一話下載完，就會在背景自動翻譯，頁面圖片就地置換。適合先下載、晚點再讀。\n\n即時翻譯（邊讀邊翻）——打開「即時翻譯」這個獨立開關。當你開啟未翻的章節時，它會在背景翻譯，頁面翻好就換上（左上角會有「翻譯中 X/Y」的小標）。開啟未下載的章節會先下載再翻。用「即時翻譯分類」把它限定在（或排除）某些書庫分類。\n\n這兩個開關彼此獨立：可只用一個、兩個都用、或都不用——而且兩者都受頁面最上方的「啟用翻譯」總開關管控，總開關關掉就完全不翻。</string>
+    <string name="quickstart_workflows_body">下載時翻譯——打開「下載時翻譯章節」。之後每一話下載完，就會在背景自動翻譯，頁面圖片就地置換。適合先下載、晚點再讀。\n\n即時翻譯（邊讀邊翻）——打開「即時翻譯」這個獨立開關。線上來源的章節只翻譯目前選取的頁面，翻好就換上；下載成圖片資料夾的章節也一樣。本機章節會在背景處理已儲存的頁面。從線上來源下載的壓縮檔章節，請使用整話翻譯選單。用「即時翻譯分類」把它限定在（或排除）某些書庫分類。請先設定翻譯伺服器與裝置上的模型。\n\n整話翻譯——長按頁面，使用整話翻譯選單。需要時會先下載章節，再處理已儲存的頁面。已下載與本機章節會直接使用現有檔案。\n\n這兩個開關彼此獨立：可只用一個、兩個都用、或都不用——而且兩者都受頁面最上方的「啟用翻譯」總開關管控，總開關關掉就完全不翻。</string>
     <string name="quickstart_manual_title">手動翻譯與管理</string>
     <string name="quickstart_manual_body">手動翻譯——在某本漫畫的章節清單，已下載的章節會顯示翻譯鈕。翻譯時圖示轉圈，完成變成主色，出錯變紅色。長按可多選，再按底部的「翻譯」。\n\n佇列——底部導覽列的「佇列」分頁列出所有翻譯與夜讀工作及其狀態。可在那裡暫停／繼續、取消，或重試失敗的章節。\n\n重繪——已經翻好某章、但想要更乾淨的去字？在設定改去字方法（會問你要不要更新既有章節），或長按頁面 →「換去字法」。不需重新 OCR 或重新翻譯。</string>
     <string name="quickstart_action_done">了解</string>
@@ -1224,7 +1225,7 @@
     <string name="enhancements_guide_tr_inpaint_title">真去字重建，不是疊字</string>
     <string name="enhancements_guide_tr_inpaint_desc">其他 fork 是在文字上蓋一塊色塊、或把新字疊上去；Yakuyomi 把原文擦掉、重建畫面，再把譯文排回氣泡裡。</string>
     <string name="enhancements_guide_tr_ondevice_title">全裝置端，只有 LLM 離裝置</string>
-    <string name="enhancements_guide_tr_ondevice_desc">偵測、OCR、去字全在你的手機上跑；只有 OCR 出來的文字送到雲端 LLM。你的圖片永遠不出手機。</string>
+    <string name="enhancements_guide_tr_ondevice_desc">偵測、OCR、去字全在你的手機上跑；設定的翻譯服務會收到 OCR 文字、適用的術語、備註與語氣指引。圖片保留在裝置上。</string>
     <string name="enhancements_guide_tr_workflows_title">兩種工作流</string>
     <string name="enhancements_guide_tr_workflows_desc">下載時整章在背景翻，或邊讀邊即時翻。</string>
     <string name="enhancements_guide_tr_byok_title">自備服務商與金鑰</string>
@@ -1342,8 +1343,10 @@
     <string name="pref_translation_inpaint_auto_tile">AI 去字（逐格）</string>
     <string name="pref_translation_source_lang_subtitle">Prompt 標註；留空＝讓 LLM 自行判斷。實際來源由 OCR 模型決定（BYOM）。</string>
     <string name="pref_translation_lang_auto_detect">自動偵測</string>
+    <string name="model_role_layout">版面分析</string>
     <string name="model_role_detect">偵測器</string>
     <string name="model_role_ocr">OCR</string>
+    <string name="model_role_mask">去字遮罩</string>
     <string name="model_role_inpaint">去字</string>
     <string name="model_dl_preparing">準備中…</string>
     <string name="model_dl_downloading">下載 %s</string>
@@ -1352,7 +1355,7 @@
     <string name="model_dl_failed">未知錯誤</string>
     <string name="model_dl_notif_title">下載模型 %d%%</string>
     <string name="model_dl_notif_done">模型下載完成</string>
-    <string name="model_dl_notif_done_text">3 顆模型已就緒</string>
+    <string name="model_dl_notif_done_text">5 顆模型已就緒</string>
     <string name="model_dl_notif_failed">模型下載失敗</string>
     <string name="channel_translation_progress">翻譯與夜讀</string>
     <string name="channel_browse_fetch">探索背景擷取</string>
@@ -1374,6 +1377,7 @@
     <string name="reader_translating_progress">翻譯中 %1$d/%2$d</string>
     <string name="reader_translating">翻譯中</string>
     <string name="reader_translating_queued">翻譯排隊中</string>
+    <string name="reader_translation_paused">翻譯已暫停</string>
     <string name="reader_translate_this_page">翻譯這頁</string>
     <string name="reader_chapter_list">章節</string>
     <string name="reader_translate_this_chapter">開始翻譯這話</string>
@@ -1527,12 +1531,14 @@
     <string name="information_no_translations">佇列中沒有翻譯或夜讀工作</string>
     <string name="queue_all_off_message">翻譯與夜讀都已關閉。到設定開啟其中一個才能排工作</string>
     <string name="translation_status_error">失敗</string>
+    <string name="translation_status_ocr_pending">文字辨識未完成</string>
     <string name="translation_epub_unsupported">EPUB 章節暫不支援翻譯——請改用資料夾或 CBZ/CBR/7z。</string>
     <string name="queue_chapters_failed">%1$d 失敗</string>
     <string name="queue_manga_paused">已暫停</string>
     <string name="action_priority_translate">搶先翻譯</string>
     <string name="action_expand_all">全部展開</string>
     <string name="action_collapse_all">全部收合</string>
+    <string name="translation_status_not_translated">未翻譯</string>
     <string name="translation_status_queued">排隊中</string>
     <string name="translation_status_translating">翻譯中</string>
     <string name="pref_translation_lang_english">英文</string>

@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.ui.reader.viewer
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ViewConfiguration
@@ -18,48 +19,82 @@ open class GestureDetectorWithLongTap(
 ) : GestureDetector(context, listener) {
 
     private val handler = Handler(Looper.getMainLooper())
-    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private val config = ViewConfiguration.get(context)
+    private val slop = config.scaledTouchSlop
+    private val doubleTapSlop = config.scaledDoubleTapSlop.toFloat()
     private val longTapTime = ViewConfiguration.getLongPressTimeout().toLong()
     private val doubleTapTime = ViewConfiguration.getDoubleTapTimeout().toLong()
 
     private var downX = 0f
     private var downY = 0f
-    private var lastUp = 0L
+    internal var lastTapUp: Long? = null
+        private set
     private var lastDownEvent: MotionEvent? = null
+    private var tapEligible = false
 
     /**
      * Runnable to execute when a long tap is confirmed.
      */
-    private val longTapFn = Runnable { listener.onLongTapConfirmed(lastDownEvent!!) }
+    private val longTapFn = Runnable {
+        tapEligible = false
+        listener.onLongTapConfirmed(lastDownEvent!!)
+    }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                tapEligible = true
                 lastDownEvent?.recycle()
                 lastDownEvent = MotionEvent.obtain(ev)
 
-                // This is the key difference with the built-in detector. We have to ignore the
-                // event if the last up and current down are too close in time (double tap).
-                if (ev.downTime - lastUp > doubleTapTime) {
-                    downX = ev.x
-                    downY = ev.y
+                val previousTapUp = lastTapUp
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                downX = ev.x
+                downY = ev.y
+                // Reserve tap-then-hold near the first tap for quick scale.
+                if (previousTapUp == null || ev.downTime - previousTapUp > doubleTapTime ||
+                    dx * dx + dy * dy > doubleTapSlop * doubleTapSlop
+                ) {
                     handler.postDelayed(longTapFn, longTapTime)
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 if (abs(ev.x - downX) > slop || abs(ev.y - downY) > slop) {
+                    tapEligible = false
                     handler.removeCallbacks(longTapFn)
                 }
             }
             MotionEvent.ACTION_UP -> {
-                lastUp = ev.eventTime
+                lastTapUp = if (tapEligible && ev.eventTime - ev.downTime < longTapTime) ev.eventTime else null
+                tapEligible = false
                 handler.removeCallbacks(longTapFn)
             }
             MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                tapEligible = false
+                lastTapUp = null
                 handler.removeCallbacks(longTapFn)
             }
         }
         return super.onTouchEvent(ev)
+    }
+
+    /**
+     * Cancels pending delayed tap and long-tap callbacks when the owning view detaches.
+     */
+    open fun cancel() {
+        lastTapUp = null
+        tapEligible = false
+        handler.removeCallbacks(longTapFn)
+        lastDownEvent?.recycle()
+        lastDownEvent = null
+        val now = SystemClock.uptimeMillis()
+        val cancelEvent = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        try {
+            super.onTouchEvent(cancelEvent)
+        } finally {
+            cancelEvent.recycle()
+        }
     }
 
     /**

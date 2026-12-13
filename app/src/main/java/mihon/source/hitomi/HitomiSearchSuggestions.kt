@@ -114,12 +114,10 @@ internal object HitomiSuggestionProtocol {
             if (row.size != 3) continue
             val nameField = row[0] as? JsonPrimitive ?: continue
             val namespaceField = row[2] as? JsonPrimitive ?: continue
-            if (!nameField.isString || !namespaceField.isString) continue
+            if (!nameField.isString || !namespaceField.isString || nameField.content.any(Char::isISOControl)) continue
             val name = nameField.content.trim()
             val namespace = namespaceField.content.lowercase()
-            if (namespace !in namespaces || name.isEmpty() || name.length > MAX_NAME_LENGTH ||
-                name.any(Char::isISOControl)
-            ) {
+            if (namespace !in namespaces || name.isEmpty() || name.length > MAX_NAME_LENGTH) {
                 continue
             }
             val count = if (row[1] == JsonNull) {

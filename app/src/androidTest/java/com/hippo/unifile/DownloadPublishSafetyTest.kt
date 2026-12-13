@@ -241,6 +241,24 @@ class DownloadPublishSafetyTest {
     }
 
     @Test(timeout = 30_000)
+    fun hiddenRecoveryMaterialStillBlocksDownloadPublication(): Unit = runBlocking {
+        withFixture { f ->
+            val manga = f.caseDirectory("recovery")
+            val loose = File(manga, "Loose").apply { check(mkdir()) }
+            File(loose, ".yakuyomi-backup.png").writeBytes(f.png)
+            val cbz = File(manga, "Archive.cbz")
+            f.archive(cbz, f.png, "__MACOSX/.yakuyomi/001.orig.png")
+            val before = f.snapshot()
+            for (chapter in listOf(loose, cbz).map(::uni)) {
+                assertFalse(f.content.hasReadablePage(chapter))
+                val error = failure { f.content.requireMetadataOnly(chapter) }
+                assertTrue(error is IOException && error.message.orEmpty().contains("Preserved original"))
+            }
+            assertEquals(before, f.snapshot())
+        }
+    }
+
+    @Test(timeout = 30_000)
     fun providerFindsPublishedLooseAliasAfterAnUnchangedCanonicalMetadataDirectory(): Unit = runBlocking {
         withFixture { f ->
             val storageRoot = f.caseDirectory("alias")
@@ -377,9 +395,9 @@ class DownloadPublishSafetyTest {
             File(this, "001.png").writeBytes(png)
         }
 
-        fun archive(file: File, page: ByteArray) {
+        fun archive(file: File, page: ByteArray, pageName: String = "001.png") {
             ZipOutputStream(file.outputStream()).use { zip ->
-                zip.putNextEntry(ZipEntry("001.png"))
+                zip.putNextEntry(ZipEntry(pageName))
                 zip.write(page)
                 zip.closeEntry()
                 zip.putNextEntry(ZipEntry("ComicInfo.xml"))

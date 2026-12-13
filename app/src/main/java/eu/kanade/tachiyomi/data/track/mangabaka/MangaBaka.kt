@@ -5,6 +5,7 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.database.models.Track
 import eu.kanade.tachiyomi.data.track.BaseTracker
 import eu.kanade.tachiyomi.data.track.DeletableTracker
+import eu.kanade.tachiyomi.data.track.executeOAuthLogin
 import eu.kanade.tachiyomi.data.track.mangabaka.dto.MangaBakaOAuth
 import eu.kanade.tachiyomi.data.track.model.TrackSearch
 import kotlinx.collections.immutable.ImmutableList
@@ -132,24 +133,28 @@ class MangaBaka(id: Long) : BaseTracker(id, "MangaBaka"), DeletableTracker {
     override suspend fun login(username: String, password: String) = login(password)
 
     suspend fun login(code: String) {
-        try {
-            val oauth = api.getAccessToken(code)
-            interceptor.setAuth(oauth)
-            val currentUser = api.getCurrentUser()
-            val scoreType = when (currentUser.ratingSteps) {
-                1 -> STEP_1
-                5 -> STEP_5
-                10 -> STEP_10
-                20 -> STEP_20
-                25 -> STEP_25
-                else -> throw Exception("Unknown score step size ${currentUser.ratingSteps}")
-            }
-            scorePreference.set(scoreType)
-            saveDisplayUsername(currentUser.nickname ?: currentUser.preferredUsername ?: currentUser.id)
-            saveCredentials("user", oauth.accessToken)
-        } catch (_: Exception) {
-            logout()
-        }
+        executeOAuthLogin(
+            trackerName = name,
+            authenticate = {
+                val oauth = api.getAccessToken(code)
+                val currentUser = api.getCurrentUser(oauth.accessToken)
+                val scoreType = when (currentUser.ratingSteps) {
+                    1 -> STEP_1
+                    5 -> STEP_5
+                    10 -> STEP_10
+                    20 -> STEP_20
+                    25 -> STEP_25
+                    else -> throw Exception("Unknown score step size ${currentUser.ratingSteps}")
+                }
+                oauth to (currentUser to scoreType)
+            },
+            commit = { oauth, (currentUser, scoreType) ->
+                interceptor.setAuth(oauth)
+                scorePreference.set(scoreType)
+                saveDisplayUsername(currentUser.nickname ?: currentUser.preferredUsername ?: currentUser.id)
+                saveCredentials("user", oauth.accessToken)
+            },
+        )
     }
 
     fun saveToken(oauth: MangaBakaOAuth?) {
@@ -164,7 +169,11 @@ class MangaBaka(id: Long) : BaseTracker(id, "MangaBaka"), DeletableTracker {
         }
     }
 
-    fun verifyOAuthState(state: String): Boolean = api.verifyOAuthState(state)
+    fun consumeOAuthState(state: String?): Boolean = api.consumeOAuthState(state)
+
+    fun verifyOAuthState(state: String): Boolean = consumeOAuthState(state)
+
+    fun clearPendingAuth() = api.clearPendingAuth()
 
     override fun logout() {
         super.logout()

@@ -6,8 +6,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.util.Base64
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.crash.TraceLog
@@ -23,6 +26,7 @@ import eu.kanade.tachiyomi.data.nightread.NightPump
 import eu.kanade.tachiyomi.data.nightread.NightSourceRevision
 import eu.kanade.tachiyomi.data.nightread.NightTicket
 import eu.kanade.tachiyomi.data.translation.model.TranslationFailureCode
+import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -39,13 +43,18 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import li.joye.yakuyomi.engine.CharSegmenter
 import li.joye.yakuyomi.engine.Detector
+import li.joye.yakuyomi.engine.FailureKind
 import li.joye.yakuyomi.engine.Inpainter
+import li.joye.yakuyomi.engine.InpainterConfig
 import li.joye.yakuyomi.engine.NcnnFlavor
 import li.joye.yakuyomi.engine.NcnnForwardAbortedException
 import li.joye.yakuyomi.engine.NightReadRenderer
 import li.joye.yakuyomi.engine.NightReadStats
 import li.joye.yakuyomi.engine.PageAnalysis
+import li.joye.yakuyomi.engine.PageProgress
 import li.joye.yakuyomi.engine.PageResult
+import li.joye.yakuyomi.engine.ProcessingFailure
+import li.joye.yakuyomi.engine.ProcessingStage
 import li.joye.yakuyomi.engine.Pt
 import li.joye.yakuyomi.engine.RenderConfig
 import li.joye.yakuyomi.engine.Renderer
@@ -53,13 +62,19 @@ import li.joye.yakuyomi.engine.TextLine
 import li.joye.yakuyomi.engine.TextRegion
 import li.joye.yakuyomi.nightread.NightReadParams
 import logcat.LogPriority
+import mihon.core.archive.ArchiveReader
 import mihon.core.archive.archiveReader
 import tachiyomi.core.common.i18n.stringResource
+import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.translation.service.TranslationPreferences
 import tachiyomi.i18n.MR
+import tachiyomi.source.local.io.LocalSourcePath
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.IOException
+import java.io.InputStream
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -133,8 +148,27 @@ class PageTranslator(private val context: Context) {
         shouldStop: () -> Boolean = { false },
         nightMaterials: Boolean = true,
         onPageDone: (pageName: String) -> Unit = {},
+    ): Int = translateChapter(
+        chapterDir,
+        null,
+        method,
+        onProgress,
+        shouldStop,
+        nightMaterials,
+        onPageDone,
+    )
+
+    internal suspend fun translateChapter(
+        chapterDir: UniFile,
+        key: MangaGlossaryKey?,
+        method: String = translationPreferences.inpaintMethod.get(),
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        shouldStop: () -> Boolean = { false },
+        nightMaterials: Boolean = true,
+        onPageDone: (pageName: String) -> Unit = {},
     ): Int = translateChapterDetailed(
         chapterDir,
+        key,
         method,
         onProgress,
         shouldStop,
@@ -150,57 +184,168 @@ class PageTranslator(private val context: Context) {
         shouldStop: () -> Boolean = { false },
         nightMaterials: Boolean = true,
         onPageDone: (pageName: String) -> Unit = {},
+    ): ChapterTranslationResult = translateChapterDetailed(
+        chapterDir,
+        null,
+        method,
+        onProgress,
+        shouldStop,
+        nightMaterials,
+        onPageDone,
+    )
+
+    internal suspend fun translateChapterDetailed(
+        chapterDir: UniFile,
+        key: MangaGlossaryKey?,
+        method: String = translationPreferences.inpaintMethod.get(),
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        shouldStop: () -> Boolean = { false },
+        nightMaterials: Boolean = true,
+        onPageDone: (pageName: String) -> Unit = {},
+    ): ChapterTranslationResult = translateQueuedChapter(
+        chapterDir,
+        key,
+        method,
+        onProgress,
+        shouldStop,
+        shouldStop,
+        nightMaterials,
+        onPageDone,
+    )
+
+    internal suspend fun translateQueuedChapter(
+        chapterDir: UniFile,
+        method: String,
+        onProgress: (done: Int, total: Int) -> Unit,
+        shouldStop: () -> Boolean,
+        stopBeforeNextPage: () -> Boolean,
+        nightMaterials: Boolean = true,
+        onPageDone: (pageName: String) -> Unit = {},
+    ): ChapterTranslationResult = translateQueuedChapter(
+        chapterDir,
+        null,
+        method,
+        onProgress,
+        shouldStop,
+        stopBeforeNextPage,
+        nightMaterials,
+        onPageDone,
+    )
+
+    internal suspend fun translateQueuedChapter(
+        chapterDir: UniFile,
+        key: MangaGlossaryKey?,
+        method: String,
+        onProgress: (done: Int, total: Int) -> Unit,
+        shouldStop: () -> Boolean,
+        stopBeforeNextPage: () -> Boolean,
+        nightMaterials: Boolean = true,
+        onPageDone: (pageName: String) -> Unit = {},
     ): ChapterTranslationResult {
-        if (!TranslationEngineConfig.modelsResolvable(context)) {
-            return ChapterTranslationResult(0, TranslationFailureCode.MODEL_UNAVAILABLE)
+        val stopped = ChapterTranslationResult(0, stoppedBeforeAllPages = true)
+        if (stopBeforeNextPage()) return stopped
+        val setupFailure = when {
+            TranslationEngineConfig.isProviderBaseMissing(
+                translationPreferences,
+            ) -> TranslationFailureCode.PROVIDER_CONFIGURATION
+            !engineService.ensureModelsResolvable(context) -> TranslationFailureCode.MODEL_UNAVAILABLE
+            else -> null
         }
-        val images = chapterImages(chapterDir).takeIf { it.isNotEmpty() }
-            ?: return ChapterTranslationResult(0, TranslationFailureCode.NO_PAGES)
+        if (setupFailure != null) {
+            val completed = completedChapterSize(chapterDir, stopBeforeNextPage)
+            if (stopBeforeNextPage()) return stopped
+            if (completed == 0) return ChapterTranslationResult(0, setupFailure)
+            onProgress(completed, completed)
+            return ChapterTranslationResult(0)
+        }
+        val pages = unsortedChapterImages(chapterDir) { if (stopBeforeNextPage()) return stopped }
+        val images = pages.writable.sortedWith(readerPageOrder)
+        val total = images.size + pages.readerOnly.size
+        if (stopBeforeNextPage()) return stopped
+        if (total == 0) return ChapterTranslationResult(0, TranslationFailureCode.NO_PAGES)
         for (image in images) {
             val name = image.name ?: continue
-            pageLock(image).withLock { recoverCapturedSourceLocked(chapterDir, image, name) }
+            pageLock(image).withPreparationLock(stopBeforeNextPage, onStop = { return stopped }) {
+                recoverCapturedSourceLocked(chapterDir, image, name)
+            }
         }
         // Metadata is deliberately cheap. A journal-backed completed page is additionally checked
         // under its page lock before it is skipped; damaged bytes cannot inherit an old checkpoint.
+        if (stopBeforeNextPage()) return stopped
         val done = readDonePages(chapterDir).toMutableSet()
         for (image in images) {
             val name = image.name ?: continue
             if (name !in done) continue
-            val valid = pageLock(image).withLock {
-                runCatching { loadJournal(chapterDir, name)?.complete != false }.getOrDefault(false)
+            val valid = pageLock(image).withPreparationLock(stopBeforeNextPage, onStop = { return stopped }) {
+                runCatchingNonFatal { loadJournal(chapterDir, name)?.complete != false } ?: false
             }
             if (!valid) done.remove(name)
         }
+        if (stopBeforeNextPage()) return stopped
         val pending = images.filter { it.name !in done }
-        onProgress(images.size - pending.size, images.size)
-        if (pending.isEmpty()) return ChapterTranslationResult(0)
+        // Honor a verified existing completion even if this installation cannot write the format.
+        val readOnlyDone = pages.readerOnly.count { page ->
+            if (stopBeforeNextPage()) return stopped
+            val name = page.name ?: return@count false
+            name in done && pageLock(page).withPreparationLock(stopBeforeNextPage, onStop = { return stopped }) {
+                runCatchingNonFatal { loadJournal(chapterDir, name, recover = false)?.complete != false } ?: false
+            }
+        }
+        val unsupported = TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT.takeIf { readOnlyDone < pages.readerOnly.size }
+        var processed = images.size - pending.size + readOnlyDone
+        onProgress(processed, total)
+        if (pending.isEmpty()) return ChapterTranslationResult(0, unsupported)
 
         val keepMaterials = translationPreferences.keepMaterials.get() || translationPreferences.liveTranslate.get()
         val nightOnly = nightMaterials && !keepMaterials && translationPreferences.nightReadEnabled.get()
         val stateMutex = Mutex()
         val gate = Semaphore(pipelineDepth(method))
-        var processed = images.size - pending.size
+        val chapterSetup = TranslationEngineService.ChapterModelSetup()
         var translated = 0
+        var recordedUnchangedPage = false
         var promptTokens = 0
         var completionTokens = 0
         var materialsWarningRecorded = false
-        var failureCode: TranslationFailureCode? = null
+        var failureCode = unsupported
+        var failureHttpCode: Int? = null
+        var failureHttpAmbiguous = false
+        var stoppedBeforeAllPages = false
         coroutineScope {
             for (image in pending) {
-                if (shouldStop()) break
+                if (stopBeforeNextPage()) {
+                    stateMutex.withLock { stoppedBeforeAllPages = true }
+                    break
+                }
                 gate.acquire()
                 launch(Dispatchers.Default) {
                     try {
-                        if (shouldStop()) return@launch
+                        if (stopBeforeNextPage()) {
+                            stateMutex.withLock { stoppedBeforeAllPages = true }
+                            return@launch
+                        }
                         val name = image.name ?: return@launch
-                        val attempt =
-                            translateStoredPage(chapterDir, image, method, false, keepMaterials, nightOnly, shouldStop)
-                        if (attempt.kind == AttemptKind.STOPPED) return@launch
+                        val attempt = translateStoredPage(
+                            chapterDir,
+                            key,
+                            image,
+                            method,
+                            false,
+                            keepMaterials,
+                            nightOnly,
+                            chapterSetup,
+                            shouldStop,
+                        )
+                        if (attempt.kind == AttemptKind.STOPPED) {
+                            stateMutex.withLock { stoppedBeforeAllPages = true }
+                            return@launch
+                        }
                         // A committed partial already recorded its diagnostic under the page lock.
                         // Publish other failures before callbacks can start a newer page operation.
-                        if (attempt.kind != AttemptKind.PARTIAL || !attempt.displayChanged) {
+                        if (attempt.kind != AttemptKind.PARTIAL || !attempt.committed) {
                             attempt.error?.let { reason ->
-                                pageLock(image).withLock { recordSinglePageError(chapterDir, name, reason) }
+                                pageLock(image).withLock {
+                                    recordSinglePageError(chapterDir, name, reason, attempt.diagnosticCode)
+                                }
                             }
                         }
                         attempt.materialsWarning?.let { warning ->
@@ -215,18 +360,30 @@ class PageTranslator(private val context: Context) {
                             if (recordWarning) recordMaterialsWarning(chapterDir, warning)
                         }
                         stateMutex.withLock {
-                            failureCode = TranslationFailureCode.merge(failureCode, attempt.chapterFailureCode())
+                            val pageCode = attempt.chapterFailureCode()
+                            failureCode = TranslationFailureCode.merge(failureCode, pageCode)
+                            if (failureCode == TranslationFailureCode.MULTIPLE) {
+                                failureHttpCode = null
+                                failureHttpAmbiguous = true
+                            } else if (!failureHttpAmbiguous && attempt.failureHttpCode != null) {
+                                if (failureHttpCode == null || failureHttpCode == attempt.failureHttpCode) {
+                                    failureHttpCode = attempt.failureHttpCode
+                                } else {
+                                    failureHttpCode = null
+                                    failureHttpAmbiguous = true
+                                }
+                            }
                             promptTokens += attempt.stats?.promptTokens ?: 0
                             completionTokens += attempt.stats?.completionTokens ?: 0
                             if (attempt.kind == AttemptKind.TRANSLATED) translated++
-                            done.clear()
-                            done.addAll(readDonePages(chapterDir))
-                            processed++
-                            onProgress(processed, images.size)
+                            if (attempt.kind == AttemptKind.SKIPPED || attempt.kind == AttemptKind.TOO_LARGE) {
+                                recordedUnchangedPage = true
+                            }
+                            if (pageCode != TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT) processed++
+                            onProgress(processed, total)
                         }
-                        // Display refresh is independent of page completion. A durable partial must
-                        // be shown now, and remain tracked so a later successful retry refreshes it.
-                        if (attempt.displayChanged) onPageDone(name)
+                        // A newly journaled partial must reach chapter observers even when its display is unchanged.
+                        if (attempt.committed) onPageDone(name)
                     } finally {
                         gate.release()
                     }
@@ -249,7 +406,13 @@ class PageTranslator(private val context: Context) {
         }
         // Count fully translated pages as before. Archive callers separately preserve partial work
         // using hasPartialProgress; a useful output is not the same as completing all OCR groups.
-        return ChapterTranslationResult(translated, failureCode)
+        return ChapterTranslationResult(
+            translated,
+            failureCode,
+            stoppedBeforeAllPages,
+            failureHttpCode,
+            hasNewCompletion = translated > 0 || recordedUnchangedPage,
+        )
     }
 
     private enum class AttemptKind {
@@ -271,7 +434,11 @@ class PageTranslator(private val context: Context) {
         val materialsWarning: String? = null,
         val displayChanged: Boolean = false,
         val failureCode: TranslationFailureCode? = null,
-        val skipped: Boolean = false,
+        val skipReason: PageProcessingReason? = null,
+        // Keep explicit engine metadata separate from the legacy queue fallback to UNKNOWN.
+        val diagnosticCode: TranslationFailureCode? = null,
+        val failureHttpCode: Int? = null,
+        val committed: Boolean = false,
     )
 
     private fun PageAttempt.chapterFailureCode(): TranslationFailureCode? = failureCode ?: when (kind) {
@@ -294,25 +461,112 @@ class PageTranslator(private val context: Context) {
 
     private data class SourceToken(val epoch: String?, val processFence: Long)
 
-    private fun capturedStore(chapterDir: UniFile): CapturedSourceStore? {
-        val directory = chapterDir.findFile(MATERIALS_DIR) ?: return null
-        check(directory.isDirectory && directory.name == MATERIALS_DIR) { "Invalid capture materials directory" }
-        return CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, directory))
+    private fun capturedStore(chapterDir: UniFile): CapturedSourceStore? = existingMaterialsDir(chapterDir)?.let {
+        CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, it))
     }
 
-    private fun sourceToken(chapterDir: UniFile, page: UniFile, name: String): SourceToken = SourceToken(
-        capturedStore(chapterDir)?.sourceEpoch(name),
-        captureFences[PageIdentity.fromUri(page.uri)] ?: 0L,
-    )
+    private class PageLockMaterialsSnapshot(
+        val dir: UniFile,
+        val allFiles: Map<String, UniFile>,
+        val captureFiles: Map<String, UniFile>,
+        val captureNames: Set<String>,
+        val partialNames: Set<String>,
+    ) {
+        val allNames: Set<String> get() = allFiles.keys
+        fun asPreloadedPair(): Pair<UniFile, Pair<Set<String>, Set<String>>> = dir to (captureNames to partialNames)
+    }
 
-    private fun verifySourceToken(chapterDir: UniFile, page: UniFile, name: String, expected: SourceToken) {
-        check(sourceToken(chapterDir, page, name) == expected) { "Captured source changed during processing" }
+    private fun snapshotPageLockMaterials(chapterDir: UniFile): PageLockMaterialsSnapshot? {
+        val matDir = existingMaterialsDir(chapterDir) ?: return null
+        LocalChapterStorage.requireContainedDirectory(
+            chapterDir,
+            matDir,
+            expectedName = matDir.name,
+            allowDotFile = true,
+            message = "Invalid translation materials directory",
+        )
+        val allFiles = NightSourceRevision.inventory(matDir)
+        if (allFiles.isEmpty()) {
+            return PageLockMaterialsSnapshot(matDir, allFiles, emptyMap(), emptySet(), emptySet())
+        }
+        val captureFiles = LinkedHashMap<String, UniFile>()
+        val partialNames = LinkedHashSet<String>()
+        for ((fileName, file) in allFiles) {
+            if (fileName.startsWith("capture-")) captureFiles[fileName] = file
+            if (fileName.startsWith("partial-")) partialNames += fileName
+        }
+        return PageLockMaterialsSnapshot(matDir, allFiles, captureFiles, captureFiles.keys, partialNames)
+    }
+
+    private fun hasAnyWipInPartialNames(partialNames: Set<String>): Boolean =
+        partialNames.any { it.endsWith(".wip") }
+
+    private fun sourceToken(chapterDir: UniFile, page: UniFile, name: String): SourceToken =
+        sourceTokenWithSnapshot(chapterDir, page, name, null)
+
+    private fun sourceTokenWithSnapshot(
+        chapterDir: UniFile,
+        page: UniFile,
+        name: String,
+        preloadedSnapshot: PageLockMaterialsSnapshot?,
+    ): SourceToken {
+        val epoch = if (preloadedSnapshot != null) {
+            NightSourceRevision.capturedEpoch(preloadedSnapshot.captureFiles, name, preloadedSnapshot.captureNames)
+        } else {
+            capturedStore(chapterDir)?.sourceEpoch(name)
+        }
+        return SourceToken(epoch, captureFences[PageIdentity.fromUri(page.uri)] ?: 0L)
+    }
+
+    private fun verifySourceToken(
+        chapterDir: UniFile,
+        page: UniFile,
+        name: String,
+        expected: SourceToken,
+        preloadedSnapshot: PageLockMaterialsSnapshot? = null,
+    ) {
+        check(sourceTokenWithSnapshot(chapterDir, page, name, preloadedSnapshot) == expected) {
+            "Captured source changed during processing"
+        }
+    }
+
+    /** The caller holds this page's lock. Shares one capture scan when no recovery is needed. */
+    private suspend fun recoverAndSourceTokenLocked(
+        chapterDir: UniFile,
+        page: UniFile,
+        name: String,
+        preloadedCaptureNames: Set<String>? = null,
+        onRecovered: () -> Unit = {},
+    ): SourceToken {
+        val store = capturedStore(chapterDir)
+        val epoch = if (store == null) {
+            null
+        } else {
+            val state = store.pageState(name, preloadedCaptureNames)
+            if (!state.hasPending) {
+                state.epoch
+            } else {
+                recoverPendingCaptureLocked(chapterDir, page, name, store)
+                onRecovered()
+                store.sourceEpoch(name)
+            }
+        }
+        return SourceToken(epoch, captureFences[PageIdentity.fromUri(page.uri)] ?: 0L)
     }
 
     /** The caller holds this page's lock. A failed recapture invalidates old inference too. */
     private suspend fun recoverCapturedSourceLocked(chapterDir: UniFile, page: UniFile, name: String) {
         val store = capturedStore(chapterDir) ?: return
         if (!store.hasPending(name)) return
+        recoverPendingCaptureLocked(chapterDir, page, name, store)
+    }
+
+    private suspend fun recoverPendingCaptureLocked(
+        chapterDir: UniFile,
+        page: UniFile,
+        name: String,
+        store: CapturedSourceStore,
+    ) {
         captureFences[PageIdentity.fromUri(page.uri)] = captureFenceSequence.incrementAndGet()
         withContext(NonCancellable) {
             manifestMutex.withLock {
@@ -363,26 +617,26 @@ class PageTranslator(private val context: Context) {
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 ?: throw java.io.IOException("Cannot decode captured PNG")
             decoded.recycle()
-            val page = chapterDir.findFile(pageName)
-                ?.takeIf { it.isFile && it.name == pageName }
+            LocalChapterStorage.requireDirectory(chapterDir, "Invalid capture chapter directory")
+            val page = findChild(chapterDir, pageName, dotFile = false)
                 ?: throw java.io.IOException("Existing capture page is missing")
             pageLock(page).withLock {
                 captureFences[PageIdentity.fromUri(page.uri)] = captureFenceSequence.incrementAndGet()
+                try {
+                    checkNotNull(selectedChapterImage(chapterDir, pageName))
+                } catch (conflict: PageMaterialNameConflict) {
+                    throw IllegalStateException("Capture page shares materials with another image", conflict)
+                }
                 recoverCapturedSourceLocked(chapterDir, page, pageName)
-                // These legacy sidecars share a basename. Never retire another page's materials.
-                check(
-                    chapterImages(chapterDir).none {
-                        it.name != pageName && it.name?.let(OriginalMaterial::base) == OriginalMaterial.base(pageName)
-                    },
-                ) { "Capture page shares materials with another image" }
                 manifestMutex.withLock {
                     // Read/recover all authoritative OCR state before archiving or mutating files.
                     loadJournal(chapterDir, pageName)
                     readDonePages(chapterDir)
                     val previousComplete = pageName in CompletionManifestCodec.resolve(readManifestFiles(chapterDir))
                     val directory = materialsDir(chapterDir) ?: throw java.io.IOException("Cannot archive capture")
-                    val names = directory.listFiles()?.mapTo(linkedSetOf()) {
-                        it.name ?: throw java.io.IOException("Capture material has no name")
+                    val names = directory.listFiles()?.mapNotNullTo(linkedSetOf()) { file ->
+                        val entryName = file.name ?: throw java.io.IOException("Capture material has no name")
+                        entryName.takeIf { LocalChapterStorage.isContainedFile(directory, file, entryName, true) }
                     } ?: throw java.io.IOException("Cannot list capture materials")
                     val store = CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, directory))
                     val coroutineContext = kotlinx.coroutines.currentCoroutineContext()
@@ -412,6 +666,65 @@ class PageTranslator(private val context: Context) {
         }
     }
 
+    /** A deleted filename can still own an original, a completion entry or a recovery journal. */
+    internal fun capturePageSlots(
+        chapterDir: UniFile,
+        children: Array<out UniFile> = requireNotNull(chapterDir.listFiles()),
+    ): CapturePageSlots {
+        LocalChapterStorage.requireDirectory(chapterDir, "Invalid capture chapter directory")
+        val names = children.map { requireNotNull(it.name) }
+        val materials = children.firstOrNull { it.name == MATERIALS_DIR }?.let { directory ->
+            LocalChapterStorage.requireContainedDirectory(chapterDir, directory, MATERIALS_DIR)
+            requireNotNull(directory.listFiles()).mapNotNullTo(HashSet()) { file ->
+                val entryName = requireNotNull(file.name)
+                entryName.takeIf { LocalChapterStorage.isContainedFile(directory, file, entryName, true) }
+            }
+        }.orEmpty()
+        val completed = if (names.any { it.startsWith(MARKER) }) {
+            CompletionManifestCodec.resolve(readManifestFiles(chapterDir))
+        } else {
+            emptySet()
+        }
+        val errorPages = if (ERRORS_FILE in names) {
+            synchronized(errorsFileLock) {
+                readErrorLinesForUpdate(chapterDir)
+            }.map { line ->
+                line.removePrefix("$NIGHT_ERROR_PREFIX\t").substringBefore('\t')
+            }
+        } else {
+            emptyList()
+        }
+        return CapturePageSlots(names + completed + errorPages, materials)
+    }
+
+    internal inner class CapturePageSlots(private val names: List<String>, private val materials: Set<String>) {
+        private val occupiedStems = names.mapTo(HashSet()) { it.substringBeforeLast('.').lowercase() }.apply {
+            for (material in materials) {
+                val stem = material.lowercase().substringBefore(".orig.", "")
+                if (stem.isNotEmpty()) add(stem)
+            }
+        }
+
+        fun reserved(name: String): Boolean {
+            if (name.substringBeforeLast('.').lowercase() in occupiedStems) return true
+            if (materials.isEmpty()) return false
+            return capturedMaterialNames(name, materials).isNotEmpty() ||
+                CapturedSourceStore.hasArtifacts(name, materials) || NightSourceRevision.fileName(name) in materials ||
+                materials.any { NightPolicy.belongsTo(it, name) }
+        }
+
+        fun nextPageNumber(): Int {
+            var number = (names.asSequence() + materials.asSequence()).mapNotNull {
+                it.substringBefore('.').substringBefore('!').substringBefore('~').toIntOrNull()
+            }.maxOrNull()?.coerceAtLeast(0) ?: 0
+            while (number < Int.MAX_VALUE) {
+                number++
+                if (!reserved("%03d.png".format(Locale.US, number))) return number
+            }
+            throw java.io.IOException("No capture page number available")
+        }
+    }
+
     private fun capturedMaterialNames(pageName: String, names: Set<String>): Set<String> {
         val base = OriginalMaterial.base(pageName)
         val originalNames = listOf(OriginalMaterial.exactName(pageName), OriginalMaterial.legacyName(pageName))
@@ -424,7 +737,8 @@ class PageTranslator(private val context: Context) {
         ) +
             NightPages.artifactNames(pageName).flatMap { listOf(it, NightPages.tmpName(it)) }
         return names.filterTo(linkedSetOf()) { name ->
-            name in exactNames || originalNames.any { it.equals(name, ignoreCase = true) } ||
+            exactNames.any { it.equals(name, ignoreCase = true) } ||
+                originalNames.any { it.equals(name, ignoreCase = true) } ||
                 NightPages.parseRulesStamp(name)?.first == pageName
         } + PartialPageStore.artifactNames(pageName, names)
     }
@@ -437,11 +751,13 @@ class PageTranslator(private val context: Context) {
     /** Inference runs outside the page lock; source digest and journal revision bind its commit. */
     private suspend fun translateStoredPage(
         chapterDir: UniFile,
+        key: MangaGlossaryKey?,
         pageFile: UniFile,
         method: String,
         forceRetranslate: Boolean,
         keepMaterials: Boolean,
         nightOnly: Boolean,
+        chapterSetup: TranslationEngineService.ChapterModelSetup? = null,
         shouldStop: () -> Boolean,
     ): PageAttempt {
         val name = pageFile.name ?: return PageAttempt(
@@ -455,19 +771,21 @@ class PageTranslator(private val context: Context) {
         // evidence of a storage failure or a particular transport problem.
         var exceptionCode = TranslationFailureCode.STORAGE
         try {
-            val input = pageLock(pageFile).withLock {
-                recoverCapturedSourceLocked(chapterDir, pageFile, name)
-                val token = sourceToken(chapterDir, pageFile, name)
+            val input = pageLock(pageFile).withPreparationLock(shouldStop, onStop = {
+                return PageAttempt(AttemptKind.STOPPED)
+            }) {
+                LocalChapterStorage.requireContainedFile(chapterDir, pageFile, name)
+                val token = recoverAndSourceTokenLocked(chapterDir, pageFile, name)
                 val journal = loadJournal(chapterDir, name)
                 val alreadyDone = name in readDonePages(chapterDir)
                 if (!forceRetranslate && alreadyDone) return PageAttempt(AttemptKind.ALREADY_DONE)
                 var detachedOriginal: Pair<UniFile, Boolean>? = null
+                val existingMaterials = existingMaterialsDir(chapterDir)
                 val kept = if (journal != null) {
-                    chapterDir.findFile(MATERIALS_DIR)?.findFile(journal.original.name)
-                        ?: run {
-                            exceptionCode = TranslationFailureCode.ORIGINAL_MISSING
-                            throw java.io.IOException("Missing journal original")
-                        }
+                    existingMaterials?.let { findChild(it, journal.original.name) } ?: run {
+                        exceptionCode = TranslationFailureCode.ORIGINAL_MISSING
+                        throw java.io.IOException("Missing journal original")
+                    }
                 } else if (alreadyDone) {
                     ownOutputOriginal(chapterDir, pageFile, name)
                 } else {
@@ -480,7 +798,7 @@ class PageTranslator(private val context: Context) {
                     }
                     // Missing records cannot authorize replacing a source: the visible page
                     // could be our old output or an externally replaced, unrelated image.
-                    detachedOriginal = chapterDir.findFile(MATERIALS_DIR)?.let { findOriginalMaterial(it, name) }
+                    detachedOriginal = existingMaterials?.let { findOriginalMaterial(it, name) }
                     detachedOriginal?.first
                 }
                 // Legacy completion does not prove that the displayed pixels are an OCR source.
@@ -488,15 +806,24 @@ class PageTranslator(private val context: Context) {
                 if (kept == null && alreadyDone) {
                     return PageAttempt(AttemptKind.NO_ORIGINAL)
                 }
+                val sourceParent = if (kept != null) checkNotNull(existingMaterials) else chapterDir
                 val source = kept ?: pageFile
-                when (val decoded = decodePageCapped(source)) {
+                if (shouldStop()) return PageAttempt(AttemptKind.STOPPED)
+                when (
+                    val decoded = decodePageCapped(
+                        sourceParent,
+                        source,
+                        allowDotFile = kept != null,
+                        forTranslation = true,
+                    )
+                ) {
                     is PageDecode.TooLarge -> {
                         val targetSha256 = if (kept ==
                             null
                         ) {
                             decoded.sha256
                         } else {
-                            PartialPageStore.sha256(readPageBytes(pageFile))
+                            PartialPageStore.sha256(readPageBytes(chapterDir, pageFile, allowDotFile = false))
                         }
                         if (detachedOriginal != null && decoded.sha256 != targetSha256) return ambiguousSourceAttempt()
                         return completeUnchangedPageLocked(
@@ -509,15 +836,26 @@ class PageTranslator(private val context: Context) {
                     is PageDecode.Unreadable -> return PageAttempt(
                         AttemptKind.FAILED,
                         error = decoded.reason,
-                        failureCode = TranslationFailureCode.IMAGE_READ,
+                        failureCode = decoded.failureCode,
                     )
                     is PageDecode.Ok -> {
                         val targetSha256 = try {
-                            val displayBytes = if (kept == null) null else readPageBytes(pageFile)
+                            val displayBytes = if (kept == null) {
+                                null
+                            } else {
+                                readPageBytes(chapterDir, pageFile, allowDotFile = false)
+                            }
                             val targetSha = displayBytes?.let { PartialPageStore.sha256(it) } ?: decoded.sha256
                             val detached = detachedOriginal
                             if (detached != null && decoded.sha256 != targetSha &&
-                                (detached.second || !encodePage(name, decoded.bitmap).contentEquals(displayBytes!!))
+                                (
+                                    detached.second ||
+                                        !encodeStoredPage(
+                                            chapterDir,
+                                            pageFile,
+                                            decoded.bitmap,
+                                        ).contentEquals(displayBytes!!)
+                                    )
                             ) {
                                 decoded.bitmap.recycle()
                                 return ambiguousSourceAttempt()
@@ -560,7 +898,14 @@ class PageTranslator(private val context: Context) {
                 shouldStop,
                 { operation: StoredPageResult -> recyclePageResult(operation.result) },
             ) {
-                engineService.translateStoredPage(bitmap, borrowedAnalysis, previous?.safeContextPayload, method)
+                engineService.translateStoredPage(
+                    bitmap,
+                    borrowedAnalysis,
+                    previous?.safeContextPayload,
+                    method,
+                    chapterSetup,
+                    key,
+                )
             } ?: return PageAttempt(AttemptKind.STOPPED)
             result = inference.result
             exceptionCode = TranslationFailureCode.STORAGE
@@ -607,15 +952,27 @@ class PageTranslator(private val context: Context) {
                         }
                     }
                 }
-                is PageResult.Failed -> PageAttempt(
-                    AttemptKind.FAILED,
-                    error = pageResult.reason,
-                    failureCode = TranslationFailureCode.fromProcessingFailure(pageResult.failure),
-                )
+                is PageResult.Failed -> {
+                    val code = inference.setupFailure ?: pageResult.failure?.let {
+                        TranslationFailureCode.fromProcessingFailure(it)
+                    }
+                    val httpCode = if (inference.setupFailure == null) {
+                        extractSafeTranslateHttpCode(pageResult.failure, pageResult.reason)
+                    } else {
+                        null
+                    }
+                    PageAttempt(
+                        AttemptKind.FAILED,
+                        error = pageResult.reason,
+                        failureCode = code ?: TranslationFailureCode.UNKNOWN,
+                        diagnosticCode = code,
+                        failureHttpCode = httpCode,
+                    )
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Throwable) {
+        } catch (failure: Exception) {
             logcat(LogPriority.WARN, failure) { "Page translation failed without discarding preserved progress: $name" }
             return PageAttempt(
                 AttemptKind.FAILED,
@@ -625,7 +982,7 @@ class PageTranslator(private val context: Context) {
                     is PageResult.Skipped -> attempted.stats
                     else -> null
                 },
-                error = "${failure.javaClass.simpleName}: ${failure.message}",
+                error = safePageFailureSummary(failure),
                 failureCode = exceptionCode,
             )
         } finally {
@@ -659,11 +1016,14 @@ class PageTranslator(private val context: Context) {
         verifySourceToken(chapterDir, pageFile, name, expectedSourceToken)
         val latest = loadJournal(chapterDir, name)
         check(latest?.revision == journal?.revision) { "Stale unchanged-page classification" }
-        check(PartialPageStore.sha256(readPageBytes(pageFile)) == expectedPageSha256) {
+        val currentSha256 = PartialPageStore.sha256(readPageBytes(chapterDir, pageFile, allowDotFile = false))
+        check(currentSha256 == expectedPageSha256) {
             "Page changed during classification"
         }
         preservedOriginal?.let {
-            check(PartialPageStore.sha256(readPageBytes(it)) == sourceSha256) {
+            val matDir = existingMaterialsDir(chapterDir)
+                ?: throw java.io.IOException("Missing page materials directory")
+            check(PartialPageStore.sha256(readPageBytes(matDir, it, allowDotFile = true)) == sourceSha256) {
                 "Preserved source changed during classification"
             }
         }
@@ -685,7 +1045,7 @@ class PageTranslator(private val context: Context) {
                 it,
             )
         }
-        return PageAttempt(kind, stats, error)
+        return PageAttempt(kind, stats, error, skipReason = processingOutcome?.reason)
     }
 
     private suspend fun persistStoredResult(
@@ -701,137 +1061,267 @@ class PageTranslator(private val context: Context) {
         nightOnly: Boolean,
         safeContextPayload: String? = null,
         skipped: Boolean = false,
+    ): PageAttempt = pageLock(pageFile).withLock {
+        persistStoredResultLocked(
+            chapterDir = chapterDir,
+            pageFile = pageFile,
+            input = input,
+            output = output,
+            analysis = analysis,
+            stats = stats,
+            method = method,
+            partial = partial,
+            keepMaterials = keepMaterials,
+            nightOnly = nightOnly,
+            safeContextPayload = safeContextPayload,
+            skipped = skipped,
+            preVerified = false,
+        )
+    }
+
+    private fun PageProgress.hasTranslatedRegions(): Boolean =
+        regions.any { it.state == li.joye.yakuyomi.engine.RegionState.TRANSLATED }
+
+    /** Caller holds [pageLock] for [pageFile]. */
+    private suspend fun persistStoredResultLocked(
+        chapterDir: UniFile,
+        pageFile: UniFile,
+        input: PreparedInput,
+        output: Bitmap,
+        analysis: PageAnalysis?,
+        stats: li.joye.yakuyomi.engine.PageStats,
+        method: String,
+        partial: Boolean,
+        keepMaterials: Boolean,
+        nightOnly: Boolean,
+        safeContextPayload: String? = null,
+        skipped: Boolean = false,
+        preVerified: Boolean = false,
+        capturedPreviousOutputBytes: ByteArray? = null,
+        preloadedMaterials: PageLockMaterialsSnapshot? = null,
     ): PageAttempt {
         val name = pageFile.name ?: throw java.io.IOException("Missing page name")
         val coroutineContext = kotlinx.coroutines.currentCoroutineContext()
-        return pageLock(pageFile).withLock {
-            verifySourceToken(chapterDir, pageFile, name, input.sourceToken)
-            val store = partialStore(chapterDir)
-            val latest = loadJournal(chapterDir, name)
-            check(output.width == input.decoded.bitmap.width && output.height == input.decoded.bitmap.height) {
-                "Translation output dimensions changed"
+        var materialsSnapshot = preloadedMaterials ?: snapshotPageLockMaterials(chapterDir)
+        if (!preVerified) {
+            LocalChapterStorage.requireContainedFile(chapterDir, pageFile, name)
+            verifySourceToken(chapterDir, pageFile, name, input.sourceToken, materialsSnapshot)
+        }
+        val latest = if (preVerified) {
+            input.journal
+        } else {
+            val hadWip = materialsSnapshot?.let { hasAnyWipInPartialNames(it.partialNames) } == true
+            loadJournal(chapterDir, name, preloadedSnapshot = materialsSnapshot).also {
+                if (hadWip) materialsSnapshot = snapshotPageLockMaterials(chapterDir)
             }
-            check(latest?.revision == input.journal?.revision) { "Stale page translation revision" }
-            if (input.wasPending &&
-                name in readDonePages(chapterDir)
-            ) {
-                return@withLock PageAttempt(AttemptKind.ALREADY_DONE, stats)
-            }
-            val previousOutputBytes = readPageBytes(pageFile)
-            check(PartialPageStore.sha256(previousOutputBytes) == input.expectedPageSha256) {
-                "Page changed during translation"
-            }
-            val materialDir = materialsDir(chapterDir) ?: throw java.io.IOException("Cannot preserve page materials")
-            val saved = if (latest != null || input.keepExistingOriginal) {
-                (input.preservedOriginal ?: materialDir.findFile(OriginalMaterial.exactName(name)))
-                    ?.takeIf { it.isFile }?.let { SavedOriginal(it, null) }
-            } else {
-                saveOriginalBytes(chapterDir, pageFile)
-            } ?: throw java.io.IOException("Cannot preserve exact original")
-            val originalBytes = readPageBytes(saved.file)
-            check(
-                PartialPageStore.sha256(originalBytes) == input.decoded.sha256 &&
-                    originalBytes.size.toLong() == input.decoded.length,
-            ) {
-                "Original changed during translation"
-            }
-            val journaled = partial || latest != null || (input.keepExistingOriginal && analysis?.progress != null)
-            var committedJournal: PartialPageStore.State? = null
-            val displaySha256: String
-            if (journaled) {
-                val resumableAnalysis = checkNotNull(analysis) { "Missing resumable OCR analysis" }
-                val progress = checkNotNull(resumableAnalysis.progress) { "Missing resumable OCR progress" }
-                progress.validateFor(input.decoded.bitmap.width, input.decoded.bitmap.height)
-                check(progress.hasPending == partial) { "OCR result completion disagrees with its progress" }
-                val encodedOutput = encodePage(name, output)
-                val rawMask = encodeRawMask(resumableAnalysis.mask)
-                val descriptor = latest?.original ?: PartialPageStore.Original(
-                    saved.file.name!!,
-                    input.decoded.sha256,
-                    input.decoded.length,
-                    when {
-                        !input.keepExistingOriginal -> PartialPageStore.OriginalProvenance.EXACT_BYTES
-                        OriginalMaterial.extension(name).equals("webp", ignoreCase = true) ->
-                            PartialPageStore.OriginalProvenance.WEBP_COMPATIBLE_UNKNOWN
-                        saved.file.name.equals(OriginalMaterial.exactName(name), ignoreCase = true) ->
-                            PartialPageStore.OriginalProvenance.EXACT_BYTES
-                        else -> PartialPageStore.OriginalProvenance.LEGACY_REENCODED
-                    },
-                )
-                val journalStore = store ?: PartialPageStore.forUniFile(context, chapterDir, materialDir)
-                committedJournal = journalStore.commit(
-                    name, descriptor, output.width, output.height, OcrProgressCodec.encode(progress),
-                    encodedOutput, rawMask, input.journal?.revision, !partial,
-                    initialBaseline = if (latest == null && input.expectedPageSha256 != input.decoded.sha256) {
-                        PartialPageStore.InitialBaseline(previousOutputBytes, input.expectedPageSha256)
-                    } else {
-                        null
-                    },
-                    safeContextPayload = safeContextPayload,
-                    checkCancellation = { coroutineContext.ensureActive() },
-                )
-                displaySha256 = committedJournal.outputSha256
-            } else {
-                coroutineContext.ensureActive()
-                val encodedOutput = encodePage(name, output)
-                writeBackOrRestore(chapterDir, pageFile, output, saved, previousOutputBytes, encodedOutput)
-                displaySha256 = PartialPageStore.sha256(encodedOutput)
-            }
-            invalidateNightPage(materialDir, name)
-            val materialsWarning = if ((keepMaterials || journaled) && analysis != null) {
-                saveMaterials(chapterDir, name, input.decoded.bitmap, analysis, method, true)
-            } else if (nightOnly && analysis != null) {
-                saveNightMaterials(chapterDir, pageFile, name, analysis, output.width, output.height)
-            } else {
-                null
-            }
-            // Pending journals override old manifest checkpoints. A final journal is independently
-            // durable, so a failed legacy manifest update must not hide an already committed image.
-            var warning = materialsWarning
-            if (!partial) {
-                if (journaled) {
-                    runCatching { commitManifest(chapterDir, setOf(name)) }.onFailure {
-                        if (it is CancellationException) throw it
-                        warning = warning ?: "Completed journal saved; legacy completion manifest update failed"
-                    }
-                } else {
-                    commitManifest(chapterDir, setOf(name))
+        }
+        check(output.width == input.decoded.bitmap.width && output.height == input.decoded.bitmap.height) {
+            "Translation output dimensions changed"
+        }
+        check(latest?.revision == input.journal?.revision) { "Stale page translation revision" }
+        if (!preVerified && input.wasPending &&
+            name in readDonePages(chapterDir, materialsSnapshot?.asPreloadedPair())
+        ) {
+            return PageAttempt(AttemptKind.ALREADY_DONE, stats)
+        }
+        val previousOutputBytes = if (preVerified && capturedPreviousOutputBytes != null) {
+            capturedPreviousOutputBytes
+        } else {
+            readPageBytes(chapterDir, pageFile, allowDotFile = false).also {
+                check(PartialPageStore.sha256(it) == input.expectedPageSha256) {
+                    "Page changed during translation"
                 }
             }
-            deleteFileOnly(
-                materialDir.findFile(OriginalMaterial.inflightName(name)),
-                OriginalMaterial.inflightName(name),
+        }
+        val materialDir = materialsSnapshot?.dir
+            ?: materialsDir(chapterDir)
+            ?: throw java.io.IOException("Cannot preserve page materials")
+        val knownSourceBytes = previousOutputBytes.takeIf { input.expectedPageSha256 == input.decoded.sha256 }
+        val saved = if (latest != null || input.keepExistingOriginal) {
+            (
+                input.preservedOriginal?.takeIf {
+                    LocalChapterStorage.isContainedFile(materialDir, it, allowDotFile = true)
+                }
+                    ?: materialsSnapshot?.allFiles?.get(OriginalMaterial.exactName(name))
+                    ?: findChild(materialDir, OriginalMaterial.exactName(name))
+                )?.let { SavedOriginal(it, null) }
+        } else {
+            saveOriginalBytes(
+                chapterDir,
+                pageFile,
+                knownSourceBytes = knownSourceBytes,
+                existingMaterialsSnapshot = materialsSnapshot,
             )
-            val error = if (partial) {
-                "OCR_PENDING: ${analysis!!.progress!!.pendingRegionIds.size} region(s) need recognition; " +
-                    "retry uses preserved original"
+        } ?: throw java.io.IOException("Cannot preserve exact original")
+        val originalBytes = readPageBytes(materialDir, saved.file, allowDotFile = true)
+        val originalMatches = if (knownSourceBytes != null) {
+            originalBytes.contentEquals(knownSourceBytes)
+        } else {
+            PartialPageStore.sha256(originalBytes) == input.decoded.sha256
+        }
+        check(originalMatches && originalBytes.size.toLong() == input.decoded.length) {
+            "Original changed during translation"
+        }
+        val journaled = partial || latest != null || (input.keepExistingOriginal && analysis?.progress != null)
+        var committedJournal: PartialPageStore.State? = null
+        var preEncodedMask: ByteArray? = null
+        val displaySha256: String
+        if (journaled) {
+            val resumableAnalysis = checkNotNull(analysis) { "Missing resumable OCR analysis" }
+            val progress = checkNotNull(resumableAnalysis.progress) { "Missing resumable OCR progress" }
+            progress.validateFor(input.decoded.bitmap.width, input.decoded.bitmap.height)
+            check(progress.hasPending == partial) { "OCR result completion disagrees with its progress" }
+            val rawMask = encodeRawMask(resumableAnalysis.mask)
+            preEncodedMask = rawMask
+            val descriptor = latest?.original ?: PartialPageStore.Original(
+                saved.file.name!!,
+                input.decoded.sha256,
+                input.decoded.length,
+                when {
+                    !input.keepExistingOriginal -> PartialPageStore.OriginalProvenance.EXACT_BYTES
+                    OriginalMaterial.extension(name).equals("webp", ignoreCase = true) ->
+                        PartialPageStore.OriginalProvenance.WEBP_COMPATIBLE_UNKNOWN
+                    saved.file.name.equals(OriginalMaterial.exactName(name), ignoreCase = true) ->
+                        PartialPageStore.OriginalProvenance.EXACT_BYTES
+                    else -> PartialPageStore.OriginalProvenance.LEGACY_REENCODED
+                },
+            )
+            // No rendered region: keep the verified source encoding, including JPEG metadata and pixels.
+            val encodedOutput = if ((skipped || !progress.hasTranslatedRegions()) &&
+                descriptor.canRestoreBytesTo(name)
+            ) {
+                originalBytes
+            } else {
+                encodeStoredPage(chapterDir, pageFile, output)
+            }
+            val journalStore = PartialPageStore.forUniFile(
+                context,
+                chapterDir,
+                materialDir,
+                preloadedCaptureFiles = materialsSnapshot?.captureFiles,
+            )
+            committedJournal = journalStore.commit(
+                name,
+                descriptor,
+                output.width,
+                output.height,
+                OcrProgressCodec.encode(progress),
+                encodedOutput,
+                rawMask,
+                input.journal?.revision,
+                !partial,
+                initialBaseline = if (latest == null && input.expectedPageSha256 != input.decoded.sha256) {
+                    PartialPageStore.InitialBaseline(previousOutputBytes, input.expectedPageSha256)
+                } else {
+                    null
+                },
+                safeContextPayload = safeContextPayload,
+                reuseIdenticalPartial = true,
+                preloadedPartialNames = materialsSnapshot?.partialNames,
+                checkCancellation = { coroutineContext.ensureActive() },
+            )
+            displaySha256 = committedJournal.outputSha256
+        } else {
+            coroutineContext.ensureActive()
+            val encodedOutput = encodeStoredPage(chapterDir, pageFile, output)
+            writeBackOrRestore(
+                chapterDir,
+                pageFile,
+                saved,
+                previousOutputBytes,
+                encodedOutput,
+                preloadedCaptureFiles = materialsSnapshot?.captureFiles,
+            )
+            displaySha256 = PartialPageStore.sha256(encodedOutput)
+        }
+        invalidateNightPage(materialDir, name, preloadedMaterialNames = materialsSnapshot?.allNames)
+        val materialsWarning = if ((keepMaterials || journaled) && analysis != null) {
+            saveMaterials(
+                chapterDir,
+                name,
+                input.decoded.bitmap,
+                analysis,
+                method,
+                true,
+                preEncodedMask,
+                preloadedSnapshot = materialsSnapshot,
+            )
+        } else if (nightOnly && analysis != null) {
+            saveNightMaterials(
+                chapterDir,
+                pageFile,
+                name,
+                analysis,
+                output.width,
+                output.height,
+                preloadedSnapshot = materialsSnapshot,
+            )
+        } else {
+            null
+        }
+        // Pending journals override old manifest checkpoints. A final journal is independently
+        // durable, so a failed legacy manifest update must not hide an already committed image.
+        var warning = materialsWarning
+        if (!partial) {
+            if (journaled) {
+                try {
+                    commitManifest(chapterDir, setOf(name))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Error) {
+                    throw e
+                } catch (_: Exception) {
+                    warning = warning ?: "Completed journal saved; legacy completion manifest update failed"
+                }
+            } else {
+                commitManifest(chapterDir, setOf(name))
+            }
+        }
+        val inflightName = OriginalMaterial.inflightName(name)
+        val inflightFile = saved.marker
+            ?: if (materialsSnapshot == null || inflightName in materialsSnapshot!!.allNames) {
+                materialDir.findFile(inflightName)
             } else {
                 null
             }
-            if (partial) {
-                recordSinglePageError(chapterDir, name, error!!)
-            } else {
-                clearCompletedPageErrorLocked(chapterDir, name)
-            }
-            saveProcessingSummaryLocked(
-                chapterDir,
-                name,
-                input.decoded.sha256,
-                displaySha256,
-                input.sourceToken,
-                committedJournal?.revision,
-                safeContextPayload,
-                PageProcessingOutcome.fromProgress(analysis?.progress, stats.lines, skipped),
-            )
-            PageAttempt(
-                if (partial) AttemptKind.PARTIAL else AttemptKind.TRANSLATED,
-                stats,
-                error,
-                warning,
-                true,
-                skipped = skipped,
-            )
+        deleteFileOnly(
+            materialDir,
+            inflightFile,
+            inflightName,
+        )
+        val error = if (partial) {
+            "OCR_PENDING: ${analysis!!.progress!!.pendingRegionIds.size} region(s) need recognition; " +
+                "retry uses preserved original"
+        } else {
+            null
         }
+        if (partial) {
+            recordSinglePageError(chapterDir, name, error!!)
+        } else {
+            clearCompletedPageErrorLocked(chapterDir, name)
+        }
+        val processing = PageProcessingOutcome.fromProgress(analysis?.progress, stats.lines, skipped)
+        saveProcessingSummaryLocked(
+            chapterDir,
+            name,
+            input.decoded.sha256,
+            displaySha256,
+            input.sourceToken,
+            committedJournal?.revision,
+            safeContextPayload,
+            processing,
+            knownMaterialDir = materialDir,
+            knownExistingMaterialNames = materialsSnapshot?.allNames,
+        )
+        return PageAttempt(
+            if (partial) AttemptKind.PARTIAL else AttemptKind.TRANSLATED,
+            stats,
+            error,
+            warning,
+            displayChanged = displaySha256 != input.expectedPageSha256,
+            skipReason = processing.reason.takeIf { skipped },
+            committed = true,
+        )
     }
 
     /** Optional observations never authorize completion or turn a committed page into a failure. */
@@ -844,10 +1334,12 @@ class PageTranslator(private val context: Context) {
         journalRevision: String?,
         safeContextPayload: String?,
         outcome: PageProcessingOutcome,
+        knownMaterialDir: UniFile? = null,
+        knownExistingMaterialNames: Set<String>? = null,
     ) {
         try {
-            val directory = materialsDir(chapterDir) ?: return
-            val store = processingSummaryStore(chapterDir, directory)
+            val directory = knownMaterialDir ?: materialsDir(chapterDir) ?: return
+            val store = processingSummaryStore(chapterDir, directory, knownExistingMaterialNames)
             val binding = PageProcessingBinding(
                 pageNameSha256 = PartialPageStore.sha256(name.toByteArray(Charsets.UTF_8)),
                 sourceSha256 = sourceSha256,
@@ -863,14 +1355,26 @@ class PageTranslator(private val context: Context) {
         }
     }
 
-    private fun processingSummaryStore(chapterDir: UniFile, directory: UniFile): PageProcessingSummaryStore {
+    private fun processingSummaryStore(
+        chapterDir: UniFile,
+        directory: UniFile,
+        knownExistingMaterialNames: Set<String>? = null,
+    ): PageProcessingSummaryStore {
         val io = CapturedSourceUniFileIo(context, chapterDir, directory)
+        var writeAttempted = false
         return PageProcessingSummaryStore(
             readBytes = { name -> io.readMaterial(name, PageProcessingSummaryCodec.MAX_BYTES) },
             writeBytes = { name, bytes ->
+                writeAttempted = true
                 check(io.replaceMaterial(name, bytes)) { "Cannot write processing summary" }
             },
-            delete = { name -> check(io.deleteMaterial(name)) { "Cannot retire processing summary" } },
+            delete = { name ->
+                if (!writeAttempted && knownExistingMaterialNames != null && name !in knownExistingMaterialNames) {
+                    // Snapshot under pageLock already proved no prior summary file existed.
+                } else {
+                    check(io.deleteMaterial(name)) { "Cannot retire processing summary" }
+                }
+            },
         )
     }
 
@@ -884,6 +1388,7 @@ class PageTranslator(private val context: Context) {
         try {
             val chapter = pageFile.parentFile ?: pageFile.uri.takeIf { it.scheme == "file" }?.path
                 ?.let { java.io.File(it).parentFile }?.let(UniFile::fromFile) ?: return@withContext null
+            if (!LocalChapterStorage.isContainedFile(chapter, pageFile, allowDotFile = false)) return@withContext null
             readPageProcessingDetails(chapter, pageFile)
         } catch (exception: Exception) {
             if (exception is CancellationException) throw exception
@@ -895,9 +1400,34 @@ class PageTranslator(private val context: Context) {
     suspend fun getPageProcessingDetails(chapterDir: UniFile, pageFileName: String): PageProcessingDetails? =
         withContext(Dispatchers.IO) {
             try {
-                val page = chapterDir.findFile(pageFileName)
-                    ?.takeIf { it.isFile && it.name == pageFileName } ?: return@withContext null
+                val page = findChild(chapterDir, pageFileName, dotFile = false) ?: return@withContext null
                 readPageProcessingDetails(chapterDir, page)
+            } catch (exception: Exception) {
+                if (exception is CancellationException) throw exception
+                null
+            }
+        }
+
+    /** Explicit diagnostic query; it never recovers or grants completion/resume authority. */
+    internal suspend fun getPageDiagnosticSnapshot(pageFile: UniFile): PageDiagnosticSnapshot? =
+        withContext(Dispatchers.IO) {
+            try {
+                val chapter = pageFile.parentFile ?: pageFile.uri.takeIf { it.scheme == "file" }?.path
+                    ?.let { java.io.File(it).parentFile }?.let(UniFile::fromFile) ?: return@withContext null
+                if (!LocalChapterStorage.isContainedFile(chapter, pageFile)) return@withContext null
+                readPageDiagnosticSnapshot(chapter, pageFile)
+            } catch (exception: Exception) {
+                if (exception is CancellationException) throw exception
+                null
+            }
+        }
+
+    /** SAF uses the exact chapter held by the Reader loader, as does the ordinary status query. */
+    internal suspend fun getPageDiagnosticSnapshot(chapterDir: UniFile, pageFileName: String): PageDiagnosticSnapshot? =
+        withContext(Dispatchers.IO) {
+            try {
+                val page = findChild(chapterDir, pageFileName, dotFile = false) ?: return@withContext null
+                readPageDiagnosticSnapshot(chapterDir, page)
             } catch (exception: Exception) {
                 if (exception is CancellationException) throw exception
                 null
@@ -907,43 +1437,9 @@ class PageTranslator(private val context: Context) {
     private suspend fun readPageProcessingDetails(chapter: UniFile, pageFile: UniFile): PageProcessingDetails? {
         return try {
             pageLock(pageFile).withLock {
-                val name = pageFile.name ?: return@withLock null
-                val directory = chapter.findFile(MATERIALS_DIR)
-                    ?.takeIf { it.isDirectory && it.name == MATERIALS_DIR } ?: return@withLock null
-                val bytes = CapturedSourceUniFileIo(context, chapter, directory)
-                    .readMaterial(PageProcessingSummaryCodec.exactName(name), PageProcessingSummaryCodec.MAX_BYTES)
-                    ?: return@withLock null
-                val saved = PageProcessingSummaryCodec.decode(bytes) ?: return@withLock null
-                val epoch = capturedStore(chapter)?.sourceEpoch(name) // Pending capture is rejected, never recovered.
-                val journal = partialStore(chapter)?.currentStateInfo(name)
-                val original = if (journal != null) {
-                    directory.findFile(journal.original.name) ?: return@withLock null
-                } else {
-                    findOriginalMaterial(directory, name)?.first ?: pageFile
+                readValidatedPageProcessingRecordLocked(chapter, pageFile)?.record?.let {
+                    PageProcessingDetails(it.outcome, it.recordedAtEpochMs)
                 }
-                val sourceSha256 = processingFileSha256(original)
-                val displaySha256 = if (original.uri == pageFile.uri) {
-                    sourceSha256
-                } else {
-                    processingFileSha256(pageFile)
-                }
-                if (journal != null && journal.original.sha256 != sourceSha256) return@withLock null
-                val expected = PageProcessingBinding(
-                    pageNameSha256 = PartialPageStore.sha256(name.toByteArray(Charsets.UTF_8)),
-                    sourceSha256 = sourceSha256,
-                    displaySha256 = displaySha256,
-                    sourceTokenSha256 = processingSourceDigest(epoch),
-                    journalRevision = journal?.revision,
-                    // Fresh unchanged pages have no journal context authority. Their checked
-                    // historical context stays descriptive; it is never compared to preferences.
-                    contextSha256 = if (journal == null) {
-                        saved.binding.contextSha256
-                    } else {
-                        journal.safeContextPayload?.let { StoredTranslationContext.decode(it).semanticFingerprint }
-                    },
-                )
-                saved.takeIf { PageProcessingSummaryCodec.matchesPageName(name, expected) && it.binding == expected }
-                    ?.let { PageProcessingDetails(it.outcome, it.recordedAtEpochMs) }
             }
         } catch (exception: Exception) {
             if (exception is CancellationException) throw exception
@@ -951,15 +1447,78 @@ class PageTranslator(private val context: Context) {
         }
     }
 
+    private suspend fun readPageDiagnosticSnapshot(chapter: UniFile, pageFile: UniFile): PageDiagnosticSnapshot? = try {
+        pageLock(pageFile).withLock {
+            readValidatedPageProcessingRecordLocked(chapter, pageFile)?.let {
+                // The additional 2MiB strict progress decode belongs only to this opt-in query.
+                PageDiagnosticProjection.fromValidatedRecord(it.record, it.journal)
+            }
+        }
+    } catch (exception: Exception) {
+        if (exception is CancellationException) throw exception
+        null
+    }
+
+    private data class ValidatedPageProcessingRecord(
+        val record: PageProcessingRecord,
+        val journal: PartialPageStore.State?,
+    )
+
+    /** Caller holds the exact page lock. No current settings or recovery operation is consulted. */
+    private suspend fun readValidatedPageProcessingRecordLocked(
+        chapter: UniFile,
+        pageFile: UniFile,
+    ): ValidatedPageProcessingRecord? {
+        val name = pageFile.name ?: return null
+        if (!LocalChapterStorage.isContainedFile(chapter, pageFile, name)) return null
+        val directory = findMaterialsDir(chapter) ?: return null
+        val bytes = CapturedSourceUniFileIo(context, chapter, directory)
+            .readMaterial(PageProcessingSummaryCodec.exactName(name), PageProcessingSummaryCodec.MAX_BYTES)
+            ?: return null
+        val saved = PageProcessingSummaryCodec.decode(bytes) ?: return null
+        val epoch = capturedStore(chapter)?.sourceEpoch(name) // Pending capture is rejected, never recovered.
+        val journal = partialStore(chapter)?.currentStateInfo(name)
+        val original = if (journal != null) {
+            findChild(directory, journal.original.name) ?: return null
+        } else {
+            findOriginalMaterial(directory, name)?.first ?: pageFile
+        }
+        val sourceParent = if (original.uri == pageFile.uri) chapter else directory
+        val sourceSha256 = processingFileSha256(sourceParent, original, allowDotFile = sourceParent === directory)
+        val displaySha256 = if (original.uri == pageFile.uri) {
+            sourceSha256
+        } else {
+            processingFileSha256(chapter, pageFile, allowDotFile = false)
+        }
+        if (journal != null && journal.original.sha256 != sourceSha256) return null
+        val expected = PageProcessingBinding(
+            pageNameSha256 = PartialPageStore.sha256(name.toByteArray(Charsets.UTF_8)),
+            sourceSha256 = sourceSha256,
+            displaySha256 = displaySha256,
+            sourceTokenSha256 = processingSourceDigest(epoch),
+            journalRevision = journal?.revision,
+            // Fresh unchanged pages have no journal context authority. Their checked
+            // historical context stays descriptive; it is never compared to preferences.
+            contextSha256 = if (journal == null) {
+                saved.binding.contextSha256
+            } else {
+                journal.safeContextPayload?.let { StoredTranslationContext.decode(it).semanticFingerprint }
+            },
+        )
+        return saved.takeIf {
+            PageProcessingSummaryCodec.matchesPageName(name, expected) && it.binding == expected
+        }?.let { ValidatedPageProcessingRecord(it, journal) }
+    }
+
     /** A Reader status query needs a bounded digest, never another full-page byte array or bitmap. */
-    private suspend fun processingFileSha256(file: UniFile): String {
-        check(file.isFile && file.length() <= MAX_PAGE_BYTES) { "Invalid processing summary image" }
-        val input = context.contentResolver.openInputStream(file.uri)
+    private suspend fun processingFileSha256(parent: UniFile, file: UniFile, allowDotFile: Boolean): String {
+        val input = openInput(parent, file, allowDotFile)
             ?: throw java.io.IOException("Cannot verify processing summary image")
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val operationContext = kotlinx.coroutines.currentCoroutineContext()
         var length = 0L
         input.use { stream ->
+            check(file.length() <= MAX_PAGE_BYTES) { "Invalid processing summary image" }
             val buffer = ByteArray(8192)
             while (true) {
                 operationContext.ensureActive()
@@ -1032,61 +1591,110 @@ class PageTranslator(private val context: Context) {
     ): Boolean {
         val name = pageFile.name ?: return false
         return try {
-            val input = pageLock(pageFile).withLock {
-                recoverCapturedSourceLocked(chapterDir, pageFile, name)
-                val token = sourceToken(chapterDir, pageFile, name)
+            val attempt = pageLock(pageFile).withLock {
+                LocalChapterStorage.requireContainedFile(chapterDir, pageFile, name)
+                if (selectedChapterImage(chapterDir, name) == null) return@withLock null
+                var materialsSnapshot = snapshotPageLockMaterials(chapterDir)
+                val token = recoverAndSourceTokenLocked(
+                    chapterDir,
+                    pageFile,
+                    name,
+                    preloadedCaptureNames = materialsSnapshot?.captureNames,
+                ) {
+                    materialsSnapshot = snapshotPageLockMaterials(chapterDir)
+                }
                 // This compatibility API receives already-computed pixels, not a pre-inference
                 // token. After an explicit recapture it cannot prove which source produced them.
-                if (token.epoch != null || token.processFence != 0L) return false
-                val journal = loadJournal(chapterDir, name)
-                val alreadyDone = name in readDonePages(chapterDir)
-                if (wasPending && alreadyDone) return true
-                if (journal == null && !alreadyDone && !recoverInterrupted(chapterDir, pageFile, name)) return false
+                if (token.epoch != null || token.processFence != 0L) return@withLock null
+                val hadWip = materialsSnapshot?.let { hasAnyWipInPartialNames(it.partialNames) } == true
+                val journal = loadJournal(chapterDir, name, preloadedSnapshot = materialsSnapshot).also {
+                    if (hadWip) materialsSnapshot = snapshotPageLockMaterials(chapterDir)
+                }
+                val alreadyDone = name in readDonePages(chapterDir, materialsSnapshot?.asPreloadedPair())
+                if (wasPending && alreadyDone) return@withLock PageAttempt(AttemptKind.ALREADY_DONE)
+                if (journal == null && !alreadyDone) {
+                    val inflightPresent = materialsSnapshot?.let {
+                        OriginalMaterial.inflightName(name) in it.allNames
+                    } ?: true
+                    if (inflightPresent) {
+                        if (!recoverInterrupted(chapterDir, pageFile, name)) return@withLock null
+                        materialsSnapshot = snapshotPageLockMaterials(chapterDir)
+                    }
+                }
+                val existingMaterials = materialsSnapshot?.dir
                 val detached = if (journal == null && !alreadyDone && !keepExistingOriginal) {
-                    chapterDir.findFile(MATERIALS_DIR)?.let { findOriginalMaterial(it, name) }
+                    existingMaterials?.let { findOriginalMaterial(it, name, materialsSnapshot?.allFiles) }
                 } else {
                     null
                 }
                 val keep = journal != null || keepExistingOriginal || alreadyDone || detached != null
                 val source = if (keep) {
-                    chapterDir.findFile(MATERIALS_DIR)?.let { directory ->
-                        if (journal !=
-                            null
-                        ) {
-                            directory.findFile(journal.original.name)
+                    existingMaterials?.let { directory ->
+                        if (journal != null) {
+                            materialsSnapshot?.allFiles?.get(journal.original.name)
+                                ?: findChild(directory, journal.original.name)
                         } else {
-                            findOriginalMaterial(directory, name)?.first
+                            findOriginalMaterial(directory, name, materialsSnapshot?.allFiles)?.first
                         }
-                    } ?: return false
+                    } ?: return@withLock null
                 } else {
                     pageFile
                 }
-                val bytes = readPageBytes(source)
-                val displayBytes = readPageBytes(pageFile)
-                // Compatibility callers can retry a recovered exact source, but cannot
-                // silently replace an unrelated original after completion records disappeared.
-                if (detached != null && !bytes.contentEquals(displayBytes)) return false
-                PreparedInput(
-                    PageDecode.Ok(original, PartialPageStore.sha256(bytes), bytes.size.toLong()),
+                val bytes: ByteArray
+                val displayBytes: ByteArray
+                val sourceSha: String
+                val displaySha: String
+                if (keep) {
+                    bytes = readPageBytes(checkNotNull(existingMaterials), source, allowDotFile = true)
+                    displayBytes = readPageBytes(chapterDir, pageFile, allowDotFile = false)
+                    // Compatibility callers can retry a recovered exact source, but cannot
+                    // silently replace an unrelated original after completion records disappeared.
+                    if (detached != null && !bytes.contentEquals(displayBytes)) return@withLock null
+                    sourceSha = PartialPageStore.sha256(bytes)
+                    displaySha = if (bytes.contentEquals(displayBytes)) {
+                        sourceSha
+                    } else {
+                        PartialPageStore.sha256(displayBytes)
+                    }
+                } else {
+                    // source === pageFile: read and hash once under continuous pageLock.
+                    bytes = readPageBytes(chapterDir, pageFile, allowDotFile = false)
+                    displayBytes = bytes
+                    sourceSha = PartialPageStore.sha256(bytes)
+                    displaySha = sourceSha
+                }
+                if (isReaderOnlyImage(bytes) || !isReadableOriginal { bytes.inputStream() }) return@withLock null
+                val input = PreparedInput(
+                    PageDecode.Ok(original, sourceSha, bytes.size.toLong()),
                     journal,
-                    PartialPageStore.sha256(displayBytes),
+                    displaySha,
                     keep,
                     wasPending,
                     source.takeIf { keep },
                     token,
                 )
-            }
-            val partial = analysis?.progress?.hasPending == true
-            val attempt = persistStoredResult(
-                chapterDir, pageFile, input, translated, analysis,
-                li.joye.yakuyomi.engine.PageStats(0, 0, 0, 0, 0, 0, 0, 0),
-                methodRaw, partial, true, false,
-            )
+                val partial = analysis?.progress?.hasPending == true
+                persistStoredResultLocked(
+                    chapterDir = chapterDir,
+                    pageFile = pageFile,
+                    input = input,
+                    output = translated,
+                    analysis = analysis,
+                    stats = li.joye.yakuyomi.engine.PageStats(0, 0, 0, 0, 0, 0, 0, 0),
+                    method = methodRaw,
+                    partial = partial,
+                    keepMaterials = true,
+                    nightOnly = false,
+                    preVerified = true,
+                    capturedPreviousOutputBytes = displayBytes,
+                    preloadedMaterials = materialsSnapshot,
+                )
+            } ?: return false
             attempt.kind == AttemptKind.TRANSLATED || attempt.kind == AttemptKind.PARTIAL ||
                 attempt.kind == AttemptKind.ALREADY_DONE
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Throwable) {
+        } catch (failure: Exception) {
             logcat(LogPriority.WARN, failure) { "Cannot persist live translation: $name" }
             false
         }
@@ -1116,35 +1724,89 @@ class PageTranslator(private val context: Context) {
         chapterDir: UniFile,
         pageFileName: String,
         method: String = translationPreferences.inpaintMethod.get(),
-    ): SinglePageResult = translateSinglePageDetailed(chapterDir, pageFileName, method).result
+    ): SinglePageResult = translateSinglePage(
+        chapterDir,
+        null,
+        pageFileName,
+        method,
+    )
+
+    internal suspend fun translateSinglePage(
+        chapterDir: UniFile,
+        key: MangaGlossaryKey?,
+        pageFileName: String,
+        method: String = translationPreferences.inpaintMethod.get(),
+    ): SinglePageResult = translateSinglePageDetailed(chapterDir, key, pageFileName, method).result
 
     /** The current attempt's result and actual storage mutation, independent of optional summaries. */
     suspend fun translateSinglePageDetailed(
         chapterDir: UniFile,
         pageFileName: String,
         method: String = translationPreferences.inpaintMethod.get(),
-    ): SinglePageOutcome = TranslationBusy.track { translateSinglePageImpl(chapterDir, pageFileName, method) }
+    ): SinglePageOutcome = translateSinglePageDetailed(
+        chapterDir,
+        null,
+        pageFileName,
+        method,
+    )
+
+    internal suspend fun translateSinglePageDetailed(
+        chapterDir: UniFile,
+        key: MangaGlossaryKey?,
+        pageFileName: String,
+        method: String = translationPreferences.inpaintMethod.get(),
+    ): SinglePageOutcome = TranslationBusy.track { translateSinglePageImpl(chapterDir, key, pageFileName, method) }
 
     private suspend fun translateSinglePageImpl(
         chapterDir: UniFile,
+        key: MangaGlossaryKey?,
         pageFileName: String,
         method: String,
     ): SinglePageOutcome {
-        if (!TranslationEngineConfig.modelsResolvable(context)) {
-            return SinglePageOutcome(SinglePageResult.NOT_TRANSLATED, displayChanged = false)
+        // Recheck at the operation boundary: a queued selection may outlive a settings edit.
+        // Reject local configuration errors before model resolution, page I/O or inference.
+        if (TranslationEngineConfig.isProviderBaseMissing(translationPreferences)) {
+            return SinglePageOutcome(
+                SinglePageResult.NOT_TRANSLATED,
+                displayChanged = false,
+                failureCode = TranslationFailureCode.PROVIDER_CONFIGURATION,
+            )
         }
-        val page = chapterImages(chapterDir).firstOrNull { it.name == pageFileName }
-            ?: return SinglePageOutcome(SinglePageResult.NOT_TRANSLATED, displayChanged = false)
-        val attempt = translateStoredPage(chapterDir, page, method, true, true, false) { false }
+        if (!engineService.ensureModelsResolvable(context)) {
+            return SinglePageOutcome(
+                SinglePageResult.NOT_TRANSLATED,
+                displayChanged = false,
+                failureCode = TranslationFailureCode.MODEL_UNAVAILABLE,
+            )
+        }
+        val pages = try {
+            selectedChapterPages(chapterDir, pageFileName)
+        } catch (_: PageMaterialNameConflict) {
+            return SinglePageOutcome(SinglePageResult.NOT_TRANSLATED, false, TranslationFailureCode.PAGE_NAME_CONFLICT)
+        }
+        val page = pages.writable.firstOrNull { it.name == pageFileName } ?: return SinglePageOutcome(
+            SinglePageResult.NOT_TRANSLATED,
+            displayChanged = false,
+            failureCode = TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT.takeIf {
+                pages.readerOnly.any { it.name == pageFileName }
+            },
+        )
+        val attempt = translateStoredPage(chapterDir, key, page, method, true, true, false) { false }
         // Persisted partials already recorded their diagnostic under the page lock. Repeating
         // that write here could replace a newer completion/failure with an old pending message.
-        if (attempt.kind != AttemptKind.PARTIAL || !attempt.displayChanged) {
+        if (attempt.kind != AttemptKind.PARTIAL || !attempt.committed) {
             attempt.error?.let { reason ->
-                pageLock(page).withLock { recordSinglePageError(chapterDir, pageFileName, reason) }
+                pageLock(page).withLock {
+                    recordSinglePageError(chapterDir, pageFileName, reason, attempt.diagnosticCode)
+                }
             }
         }
         val result = when (attempt.kind) {
-            AttemptKind.TRANSLATED -> if (attempt.skipped) SinglePageResult.SKIPPED else SinglePageResult.TRANSLATED
+            AttemptKind.TRANSLATED -> if (attempt.skipReason != null) {
+                SinglePageResult.SKIPPED
+            } else {
+                SinglePageResult.TRANSLATED
+            }
             AttemptKind.ALREADY_DONE -> SinglePageResult.TRANSLATED
             AttemptKind.SKIPPED -> SinglePageResult.SKIPPED
             AttemptKind.PARTIAL -> SinglePageResult.PARTIAL
@@ -1153,7 +1815,13 @@ class PageTranslator(private val context: Context) {
             AttemptKind.TOO_LARGE -> SinglePageResult.TOO_LARGE
             else -> SinglePageResult.NOT_TRANSLATED
         }
-        return SinglePageOutcome(result, attempt.displayChanged, attempt.failureCode)
+        return SinglePageOutcome(
+            result,
+            attempt.displayChanged,
+            attempt.failureCode,
+            attempt.skipReason,
+            attempt.failureHttpCode,
+        )
     }
 
     /** A completed call's outcome; displayChanged does not grant translated-completion authority. */
@@ -1161,6 +1829,8 @@ class PageTranslator(private val context: Context) {
         val result: SinglePageResult,
         val displayChanged: Boolean,
         val failureCode: TranslationFailureCode? = null,
+        val skipReason: PageProcessingReason? = null,
+        val failureHttpCode: Int? = null,
     )
 
     /** [translateSinglePage] 的結果。 */
@@ -1192,18 +1862,69 @@ class PageTranslator(private val context: Context) {
      * 只存夜讀素材的頁（遮罩＋夜讀文字框）、沒存素材的頁 → false。reader 開重繪對話框前先問（沒有就直接提示、不開），
      * [reRenderPage] 載去字模型前也先問。讀不到 → false。IO。
      */
-    fun hasReRenderMaterials(chapterDir: UniFile, pageFileName: String): Boolean = runCatching {
+    fun hasReRenderMaterials(chapterDir: UniFile, pageFileName: String): Boolean =
+        hasPageMaterials(chapterDir, pageFileName) &&
+            runCatchingNonFatal { selectedChapterImage(chapterDir, pageFileName) != null } == true
+
+    private fun hasPageMaterials(chapterDir: UniFile, pageFileName: String): Boolean = runCatchingNonFatal {
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) return false
         capturedStore(chapterDir)?.sourceEpoch(pageFileName)
         partialStore(chapterDir)?.currentStateInfo(pageFileName)?.let { return true }
-        val matDir = chapterDir.findFile(MATERIALS_DIR) ?: return false
-        matDir.findFile(NightTextBoxes.materialsJsonName(pageFileName))?.isFile == true &&
+        val matDir = findMaterialsDir(chapterDir) ?: return false
+        findChild(matDir, NightTextBoxes.materialsJsonName(pageFileName)) != null &&
             findOriginalMaterial(matDir, pageFileName) != null
-    }.getOrDefault(false)
+    } ?: false
 
     /** Display-only completion status. Processing uses the authoritative [readDonePages] directly. */
-    fun isPageTranslated(chapterDir: UniFile, pageName: String): Boolean = runCatching {
-        pageName in readDonePages(chapterDir)
-    }.getOrDefault(false)
+    fun isPageTranslated(chapterDir: UniFile, pageName: String): Boolean = runCatchingNonFatal {
+        findChild(chapterDir, pageName, dotFile = false) != null && pageName in readDonePages(chapterDir)
+    } ?: false
+
+    /**
+     * Read-only display lookup for page-scoped UI (never skip/write authority).
+     * Returns null when completion metadata is unreadable, corrupt, or requires source recovery.
+     */
+    internal fun completedPageNamesReadOnly(chapterDir: UniFile): Set<String>? = try {
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) {
+            null
+        } else {
+            // Reuses manifestSnapshotLock + CompletionManifestCodec.resolve + PartialPageStore.applyDoneOverlay
+            // and rejects pending captured-source recovery or corrupt/unreadable manifests.
+            val done = readDonePages(chapterDir)
+            if (done.isEmpty()) {
+                emptySet()
+            } else {
+                val store = partialStore(chapterDir)
+                if (store == null) {
+                    done
+                } else {
+                    val stateForPage = store.indexedStateInfo()
+                    done.filterTo(LinkedHashSet()) { name ->
+                        try {
+                            val state = stateForPage(name)
+                            state?.safeContextPayload?.let(StoredTranslationContext::decode)
+                            state == null || (
+                                state.complete &&
+                                    !OcrProgressCodec.decode(
+                                        state.progressPayload,
+                                        state.width,
+                                        state.height,
+                                    ).hasPending
+                                )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
 
     /**
      * Read-only eviction authority for one private online-cache page. The cache must hold its
@@ -1219,28 +1940,36 @@ class PageTranslator(private val context: Context) {
         expectedDisplaySha256: String? = null,
     ): Boolean {
         val digestPattern = Regex("[a-f0-9]{64}")
-        if (pageFileName.isBlank() || pageFileName == "." || pageFileName == ".." ||
-            pageFileName.any { it == '/' || it == '\\' || it.code < 32 || it.code == 127 } ||
+        if (!LocalSourcePath.isValidSegment(pageFileName, allowDotFile = false) ||
+            pageFileName.toByteArray(Charsets.UTF_8).size > 1024 ||
             !digestPattern.matches(expectedSourceSha256) || expectedSourceBytes !in 1..MAX_PAGE_BYTES.toLong() ||
             (expectedDisplaySha256 != null && !digestPattern.matches(expectedDisplaySha256))
         ) {
             return false
         }
-        val page = runCatching {
-            chapterDir.findFile(pageFileName)?.takeIf { it.isFile && it.name == pageFileName }
-        }.getOrNull() ?: return false
+        val page = runCatchingNonFatal { findChild(chapterDir, pageFileName, dotFile = false) } ?: return false
         val lock = pageLock(page)
         if (!lock.tryLock()) return false
         return try {
-            fun matches(file: UniFile?, sha256: String, length: Long? = null, mask: Pair<Int, Int>? = null): Boolean {
-                if (file == null || !file.isFile || file.length() !in 1..MAX_PAGE_BYTES.toLong()) return false
-                if (length != null && file.length() != length) return false
-                val input = context.contentResolver.openInputStream(file.uri) ?: return false
+            fun matches(
+                parent: UniFile,
+                file: UniFile?,
+                sha256: String,
+                length: Long? = null,
+                mask: Pair<Int, Int>? = null,
+                allowDotFile: Boolean = true,
+            ): Boolean {
+                if (file == null) return false
+                val input = openInput(parent, file, allowDotFile) ?: return false
                 val digest = java.security.MessageDigest.getInstance("SHA-256")
                 val header = ByteArray(33)
                 var headerLength = 0
                 var bytes = 0L
-                input.use { source ->
+                val expectedFileLength = input.use { source ->
+                    val fileLen = file.length()
+                    if (fileLen !in 1..MAX_PAGE_BYTES.toLong() || (length != null && fileLen != length)) {
+                        return false
+                    }
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
                         val read = source.read(buffer)
@@ -1255,8 +1984,9 @@ class PageTranslator(private val context: Context) {
                         }
                         digest.update(buffer, 0, read)
                     }
+                    fileLen
                 }
-                if (bytes != file.length() || (length != null && bytes != length)) return false
+                if (bytes != expectedFileLength || (length != null && bytes != length)) return false
                 if (digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) } != sha256) return false
                 if (mask != null) {
                     if (headerLength != header.size || !header.copyOfRange(0, 8).contentEquals(CAPTURE_PNG_SIGNATURE) ||
@@ -1272,19 +2002,43 @@ class PageTranslator(private val context: Context) {
                 return true
             }
 
-            if (chapterImages(chapterDir).map { it.name } != listOf(pageFileName)) return false
-            val materials = chapterDir.findFile(MATERIALS_DIR)
+            val listedImages = chapterImages(chapterDir)
+            val extraOnlineImages = listedImages.filter { it.name != pageFileName }
+            val hasExpectedTarget = listedImages.size - extraOnlineImages.size == 1
+            if (!hasExpectedTarget) return false
+            if (extraOnlineImages.isNotEmpty()) {
+                // OnlinePageCache keeps its immutable source bytes in source.bin beside origin.json.
+                if (pageFileName == "source.bin" ||
+                    extraOnlineImages.map { it.name } != listOf("source.bin") ||
+                    findChild(chapterDir, "origin.json", dotFile = false) == null ||
+                    !matches(
+                        chapterDir,
+                        extraOnlineImages.single(),
+                        expectedSourceSha256,
+                        expectedSourceBytes,
+                        allowDotFile = false,
+                    )
+                ) {
+                    return false
+                }
+            }
+            val materials = existingMaterialsDir(chapterDir)
             if (materials == null) {
                 readDonePages(chapterDir) // Reject an unreadable/corrupt completion ledger even for an untouched page.
                 if (expectedDisplaySha256 != null && expectedDisplaySha256 != expectedSourceSha256) return false
-                return matches(page, expectedSourceSha256, expectedSourceBytes)
+                return matches(chapterDir, page, expectedSourceSha256, expectedSourceBytes, allowDotFile = false)
             }
-            if (!materials.isDirectory || materials.name != MATERIALS_DIR) return false
-            val names = materials.listFiles()?.map { it.name ?: return false }?.toSet() ?: return false
+            val listedMaterials = materials.listFiles() ?: return false
+            val names = linkedSetOf<String>()
+            for (entry in listedMaterials) {
+                val entryName = entry.name ?: return false
+                if (!LocalChapterStorage.isContainedFile(materials, entry, entryName, allowDotFile = true)) return false
+                names += entryName
+            }
             // Explicit recapture archives and interrupted writes remain recoverable evidence.
             if (names.any { it.startsWith("capture-") || it.endsWith(".wip") || it.endsWith(".tmp") }) return false
             val epoch = capturedStore(chapterDir)?.sourceEpoch(pageFileName) // Read-only; never recover here.
-            materials.findFile(NightSourceRevision.fileName(pageFileName))?.let { revisionFile ->
+            findChild(materials, NightSourceRevision.fileName(pageFileName))?.let { revisionFile ->
                 val revision = NightSourceRevision.read(revisionFile)
                 if (!revision.committed || revision.capturedEpoch != epoch) return false
             }
@@ -1307,15 +2061,16 @@ class PageTranslator(private val context: Context) {
                 val progress = OcrProgressCodec.decode(journal.progressPayload, journal.width, journal.height)
                 if (progress.hasPending) return false
                 journal.safeContextPayload?.let(StoredTranslationContext::decode)
-                if (!matches(materials.findFile(journal.original.name), expectedSourceSha256, expectedSourceBytes) ||
-                    !matches(page, journal.outputSha256, journal.outputLength.toLong()) ||
+                val origMat = findChild(materials, journal.original.name)
+                val outSnap = findChild(materials, journal.outputSnapshotName)
+                val maskSnap = findChild(materials, journal.rawMaskSnapshotName)
+                val outLen = journal.outputLength.toLong()
+                if (!matches(materials, origMat, expectedSourceSha256, expectedSourceBytes) ||
+                    !matches(chapterDir, page, journal.outputSha256, outLen, allowDotFile = false) ||
+                    !matches(materials, outSnap, journal.outputSha256, outLen) ||
                     !matches(
-                        materials.findFile(journal.outputSnapshotName),
-                        journal.outputSha256,
-                        journal.outputLength.toLong(),
-                    ) ||
-                    !matches(
-                        materials.findFile(journal.rawMaskSnapshotName),
+                        materials,
+                        maskSnap,
                         journal.rawMaskSha256,
                         journal.rawMaskLength.toLong(),
                         journal.width to journal.height,
@@ -1324,22 +2079,22 @@ class PageTranslator(private val context: Context) {
                     return false
                 }
                 journal.initialBaseline?.let { baseline ->
-                    if (!matches(
-                            materials.findFile(checkNotNull(journal.initialBaselineSnapshotName)),
-                            baseline.sha256,
-                            baseline.length.toLong(),
-                        )
-                    ) {
-                        return false
-                    }
+                    val baselineFile = findChild(materials, checkNotNull(journal.initialBaselineSnapshotName))
+                    if (!matches(materials, baselineFile, baseline.sha256, baseline.length.toLong())) return false
                 }
                 if (expectedDisplaySha256 != null && expectedDisplaySha256 != journal.outputSha256) return false
             } else {
                 if (expectedDisplaySha256 == null) return false
-                val original = OriginalMaterial.resolve(pageFileName, names)?.let { materials.findFile(it.name) }
-                if (!matches(original ?: page, expectedSourceSha256, expectedSourceBytes) ||
-                    !matches(page, expectedDisplaySha256)
-                ) {
+                val original = OriginalMaterial.resolve(pageFileName, names)?.let { findChild(materials, it.name) }
+                val sourceParent = if (original != null) materials else chapterDir
+                val srcOk = matches(
+                    sourceParent,
+                    original ?: page,
+                    expectedSourceSha256,
+                    expectedSourceBytes,
+                    allowDotFile = original != null,
+                )
+                if (!srcOk || !matches(chapterDir, page, expectedDisplaySha256, allowDotFile = false)) {
                     return false
                 }
             }
@@ -1352,17 +2107,48 @@ class PageTranslator(private val context: Context) {
         }
     }
 
+    internal data class PageDisplayState(val displayable: Boolean, val complete: Boolean)
+
+    /** Single-scan display status combining [hasDisplayableTranslation] and [isPageTranslated]. */
+    internal fun pageDisplayState(chapterDir: UniFile, pageName: String): PageDisplayState = runCatchingNonFatal {
+        val matDir = existingMaterialsDir(chapterDir)
+        val preloaded = matDir?.let { it to listCaptureAndPartialMaterialNames(chapterDir, it) }
+        val captureNames = preloaded?.second?.first
+        val partialNames = preloaded?.second?.second
+        if (matDir != null) {
+            CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, matDir))
+                .sourceEpoch(pageName, captureNames)
+            val journal = PartialPageStore.forUniFile(context, chapterDir, matDir)
+                .currentStateInfo(pageName, partialNames)
+            if (journal != null) {
+                val displayable = OcrProgressCodec.decode(journal.progressPayload, journal.width, journal.height)
+                    .hasTranslatedRegions()
+                if (!journal.complete) {
+                    return@runCatchingNonFatal PageDisplayState(displayable = displayable, complete = false)
+                }
+                val complete = runCatchingNonFatal {
+                    findChild(chapterDir, pageName, dotFile = false) != null &&
+                        pageName in readDonePages(chapterDir, preloaded)
+                } ?: false
+                return@runCatchingNonFatal PageDisplayState(displayable = displayable, complete = complete)
+            }
+        }
+        val inDone = pageName in readDonePages(chapterDir, preloaded)
+        val complete = inDone && findChild(chapterDir, pageName, dotFile = false) != null
+        PageDisplayState(displayable = inDone, complete = complete)
+    } ?: PageDisplayState(displayable = false, complete = false)
+
     /** UI-only metadata status: partial output can be visible without completing every OCR group. */
-    fun hasDisplayableTranslation(chapterDir: UniFile, pageName: String): Boolean = runCatching {
+    fun hasDisplayableTranslation(chapterDir: UniFile, pageName: String): Boolean = runCatchingNonFatal {
         capturedStore(chapterDir)?.sourceEpoch(pageName)
         val journal = partialStore(chapterDir)?.currentStateInfo(pageName)
         if (journal != null) {
             OcrProgressCodec.decode(journal.progressPayload, journal.width, journal.height)
-                .regions.any { it.state == li.joye.yakuyomi.engine.RegionState.TRANSLATED }
+                .hasTranslatedRegions()
         } else {
             pageName in readDonePages(chapterDir)
         }
-    }.getOrDefault(false)
+    } ?: false
 
     /** Metadata only; safe for the same inexpensive UI queries as [isPageTranslated]. */
     fun displayablePages(chapterDir: UniFile): Set<String> = chapterImages(chapterDir)
@@ -1371,25 +2157,151 @@ class PageTranslator(private val context: Context) {
     /** Archive persistence gate. A partial-only chapter still contains valuable durable progress. */
     fun hasPartialProgress(chapterDir: UniFile): Boolean = chapterImages(chapterDir).any { page ->
         val name = page.name ?: return@any false
-        runCatching { partialStore(chapterDir)?.currentStateInfo(name)?.complete == false }.getOrDefault(false)
+        runCatchingNonFatal { partialStore(chapterDir)?.currentStateInfo(name)?.complete == false } ?: false
     }
 
-    private fun chapterImages(chapterDir: UniFile): List<UniFile> = chapterDir.listFiles().orEmpty()
-        .filter { it.isFile && it.name?.substringAfterLast('.', "")?.lowercase() in IMAGE_EXT }
-        .sortedBy { it.name.orEmpty() }
-
-    private fun partialStore(chapterDir: UniFile): PartialPageStore? {
-        val directory = chapterDir.findFile(MATERIALS_DIR) ?: return null
-        check(directory.isDirectory && directory.name == MATERIALS_DIR) { "Invalid page materials directory" }
-        return PartialPageStore.forUniFile(context, chapterDir, directory)
+    private data class ChapterPages<T>(val writable: List<T>, val readerOnly: List<T>) {
+        val all get() = if (readerOnly.isEmpty()) writable else writable + readerOnly
     }
 
-    private fun loadJournal(chapterDir: UniFile, pageName: String, recover: Boolean = true): PartialPageStore.State? =
-        partialStore(chapterDir)?.load(pageName, recover = recover)?.also { state ->
+    private inline fun unsortedChapterImages(
+        chapterDir: UniFile,
+        requireUniqueMaterials: Boolean = true,
+        beforeFile: () -> Unit = {},
+    ): ChapterPages<UniFile> {
+        beforeFile()
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) return ChapterPages(emptyList(), emptyList())
+        return chapterImageFiles(
+            chapterDir,
+            chapterDir.listFiles().orEmpty().asList(),
+            requireUniqueMaterials,
+            beforeFile,
+        )
+    }
+
+    private inline fun chapterImageFiles(
+        chapterDir: UniFile,
+        listed: List<UniFile>,
+        requireUniqueMaterials: Boolean = true,
+        beforeFile: () -> Unit = {},
+    ): ChapterPages<UniFile> {
+        val files = listed.filter { file ->
+            beforeFile()
+            val name = file.name ?: return@filter false
+            LocalChapterStorage.isContainedFile(chapterDir, file, expectedName = name, allowDotFile = false)
+        }
+        // An interrupted write can destroy the visible header. Keep the page eligible for recovery.
+        val originals by lazy {
+            existingMaterialsDir(chapterDir)?.let { dir ->
+                LocalChapterStorage.listContainedFileNames(dir, nameFilter = { it.endsWith(".orig") || ".orig." in it })
+                    ?: throw IOException("Cannot list saved originals")
+            }.orEmpty()
+        }
+        return translationPages(
+            files,
+            nameOf = { file ->
+                beforeFile()
+                file.name.orEmpty()
+            },
+            requireUniqueMaterials = requireUniqueMaterials,
+            hasOriginal = { OriginalMaterial.exactName(it) in originals },
+            imageType = { readPageImageType(chapterDir, it) },
+        )
+    }
+
+    /** A single-page operation only needs unambiguous ownership for its own materials. */
+    private fun selectedChapterImage(chapterDir: UniFile, name: String): UniFile? =
+        selectedChapterPages(chapterDir, name).writable.firstOrNull { it.name == name }
+
+    private fun selectedChapterPages(chapterDir: UniFile, name: String): ChapterPages<UniFile> {
+        val base = OriginalMaterial.base(name).lowercase()
+        val siblings = chapterDir.listFiles()?.filter { file ->
+            file.name?.let { OriginalMaterial.base(it).lowercase() == base } == true
+        } ?: return ChapterPages(emptyList(), emptyList())
+        return chapterImageFiles(chapterDir, siblings)
+    }
+
+    private fun readPageImageType(dir: UniFile, file: UniFile): ImageUtil.ImageType? {
+        val stream = openInput(dir, file, dotFile = false) ?: throw IOException("Cannot open chapter page")
+        return stream.use(ImageUtil::readImageType)
+    }
+
+    private inline fun <T> translationPages(
+        files: Collection<T>,
+        nameOf: (T) -> String,
+        requireUniqueMaterials: Boolean = true,
+        hasOriginal: (String) -> Boolean,
+        imageType: (T) -> ImageUtil.ImageType?,
+    ): ChapterPages<T> {
+        // Read-only chapter menus can offer the operation when a saved original exists.
+        // Before any writes, each material stem needs a single owner.
+        val bases = if (requireUniqueMaterials) HashMap<String, Boolean>() else null
+        val writable = ArrayList<T>()
+        val readerOnly = ArrayList<T>()
+        for (file in files) {
+            val name = nameOf(file)
+            if (!LocalSourcePath.isValidSegment(name, allowDotFile = false)) continue
+            val canTranslate = if (isReaderPageImageName(name)) {
+                OriginalMaterial.extension(name).lowercase() in IMAGE_EXT
+            } else {
+                val type = imageType(file)
+                if (type == null && !hasOriginal(name)) continue
+                type == null || type.extension in IMAGE_EXT
+            }
+            val previous = bases?.put(OriginalMaterial.base(name).lowercase(), canTranslate)
+            if (previous != null && (canTranslate || previous)) throw PageMaterialNameConflict()
+            if (canTranslate) writable += file else readerOnly += file
+        }
+        return ChapterPages(writable, readerOnly)
+    }
+
+    private val readerPageOrder = Comparator<UniFile> { left, right ->
+        left.name.orEmpty().compareToCaseInsensitiveNaturalOrder(right.name.orEmpty())
+    }
+
+    private inline fun chapterImages(chapterDir: UniFile, beforeFile: () -> Unit = {}) =
+        unsortedChapterImages(chapterDir, beforeFile = beforeFile).writable.sortedWith(readerPageOrder)
+
+    private fun partialStore(
+        chapterDir: UniFile,
+        preloadedSnapshot: PageLockMaterialsSnapshot? = null,
+    ): PartialPageStore? {
+        val dir = preloadedSnapshot?.dir ?: existingMaterialsDir(chapterDir) ?: return null
+        return PartialPageStore.forUniFile(
+            context,
+            chapterDir,
+            dir,
+            preloadedCaptureFiles = preloadedSnapshot?.captureFiles,
+        )
+    }
+
+    private fun loadJournal(
+        chapterDir: UniFile,
+        pageName: String,
+        recover: Boolean = true,
+        preloadedSnapshot: PageLockMaterialsSnapshot? = null,
+    ): PartialPageStore.State? {
+        if (preloadedSnapshot != null && preloadedSnapshot.partialNames.isEmpty()) return null
+        val store = if (preloadedSnapshot != null) {
+            PartialPageStore.forUniFile(
+                context,
+                chapterDir,
+                preloadedSnapshot.dir,
+                preloadedCaptureFiles = preloadedSnapshot.captureFiles,
+            )
+        } else {
+            partialStore(chapterDir)
+        }
+        return store?.load(
+            pageName,
+            recover = recover,
+            preloadedPartialNames = preloadedSnapshot?.partialNames,
+        )?.also { state ->
             state.safeContextPayload?.let(StoredTranslationContext::decode)
             val progress = OcrProgressCodec.decode(state.progressPayload, state.width, state.height)
             check(progress.hasPending != state.complete) { "Page journal completion disagrees with OCR progress" }
         }
+    }
 
     /**
      * 讀某章已存的去字法（任一頁素材 json 的 method）；無素材＝null（不可便宜重繪）。
@@ -1397,7 +2309,7 @@ class PageTranslator(private val context: Context) {
      * stored rank ≤ 新 rank 才重繪、向下保留最好結果。只看鬆散章（CBZ 素材在壓縮檔內、呼叫端不會傳進來）。
      */
     fun storedInpaintMethod(chapterDir: UniFile): String? {
-        val matDir = chapterDir.findFile(MATERIALS_DIR) ?: return null
+        val matDir = findMaterialsDir(chapterDir) ?: return null
         // 只認完整素材 json：夜讀文字框檔（`<頁檔名>.nightboxes.json`）也是 .json 結尾，不排除的話只存文字框的章會被當成有素材
         // （先比檔名、再問 isFile：SAF 上 isFile 是逐檔查詢）。逐個試到解得開為止：萬一有個解不開的 .json 排在前面，
         // 這章照樣認得出有素材（正常第一個就解得開，只讀一個檔）。
@@ -1405,8 +2317,8 @@ class PageTranslator(private val context: Context) {
             ?.filter { f -> f.name?.let(NightTextBoxes::isMaterialsJson) == true }
             .orEmpty()
         for (f in candidates) {
-            if (!f.isFile) continue
-            decodeMaterialsFile(f)?.let { return it.method }
+            if (!LocalChapterStorage.isContainedFile(matDir, f, f.name, allowDotFile = true)) continue
+            decodeMaterialsFile(matDir, f)?.let { return it.method }
         }
         return null
     }
@@ -1429,77 +2341,63 @@ class PageTranslator(private val context: Context) {
         newMethod: String,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
         shouldStop: () -> Boolean = { false },
+    ): Int = reRenderChapter(chapterDir, newMethod, onProgress, shouldStop) {}
+
+    internal suspend fun reRenderChapter(
+        chapterDir: UniFile,
+        newMethod: String,
+        onProgress: (done: Int, total: Int) -> Unit,
+        shouldStop: () -> Boolean,
+        onFailure: (TranslationFailureCode) -> Unit,
     ): Int {
-        for (image in chapterImages(chapterDir)) {
-            val name = image.name ?: continue
-            pageLock(image).withLock { recoverCapturedSourceLocked(chapterDir, image, name) }
+        if (shouldStop()) return 0
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) {
+            onProgress(0, 0)
+            return 0
         }
-        // Original restoration needs only a saved source. Each page validates that source;
-        // optional OCR JSON/masks remain requirements of the text-removal path below.
-        if (newMethod == ORIGINAL_METHOD) {
-            val matDir = chapterDir.findFile(MATERIALS_DIR) ?: run {
-                onProgress(0, 0)
-                return 0
+        val initialImages = chapterImages(chapterDir) { if (shouldStop()) return 0 }
+        for (image in initialImages) {
+            val name = image.name ?: continue
+            pageLock(image).withPreparationLock(shouldStop, onStop = { return 0 }) {
+                recoverCapturedSourceLocked(chapterDir, image, name)
             }
-            val workList = chapterDir.listFiles()
-                ?.filter { f -> f.isFile && (f.name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXT }
-                ?.sortedBy { it.name.orEmpty() }
-                ?.filter { img ->
-                    val name = img.name ?: return@filter false
-                    findOriginalMaterial(matDir, name) != null
-                }
-                ?: return 0
-            onProgress(0, workList.size)
+        }
+        if (shouldStop()) return 0
+        val matDir = findMaterialsDir(chapterDir)
+        if (shouldStop()) return 0
+        if (matDir == null) {
+            onProgress(0, 0)
+            return 0
+        }
+        // Recovery can change which pages or saved originals are readable.
+        val originals = newMethod == ORIGINAL_METHOD
+        val workList = chapterImages(chapterDir) { if (shouldStop()) return 0 }.filter { img ->
+            if (shouldStop()) return 0
+            val name = img.name ?: return@filter false
+            if (originals) findOriginalMaterial(matDir, name) != null else hasPageMaterials(chapterDir, name)
+        }
+        if (shouldStop()) return 0
+        onProgress(0, workList.size)
+        if (workList.isEmpty() || shouldStop()) return 0
+
+        suspend fun renderPages(inpainter: Inpainter?, renderCfg: RenderConfig?): Int {
             var processed = 0
             for (img in workList) {
                 if (shouldStop()) break
-                if (reRenderOnePage(chapterDir, matDir, img, newMethod, null, null)) {
+                if (reRenderOnePage(chapterDir, matDir, img, newMethod, inpainter, renderCfg, shouldStop)) {
                     processed++
                     onProgress(processed, workList.size)
                 }
             }
+            if (processed < workList.size && !shouldStop()) onFailure(TranslationFailureCode.RERENDER_PAGE)
             return processed
         }
-        // 只需去字模型（偵測/OCR/翻譯都不跑）→ NCNN AOT 優先（.param+.bin），模型解析委派共用 [TranslationEngineConfig]。
-        val inpaintPath = TranslationEngineConfig.resolveInpaintModel(context) ?: return 0
-
-        // 去字＋排版設定：與翻譯（常駐引擎的 buildEngineConfig）同一份映射（[EngineConfigMapping]），含去字解析度、
-        // 遮罩膨脹、縱中橫——以前這裡內聯一份、漏了這三個，重繪一律用引擎預設 768／24／開。
-        // 偵測／OCR／翻譯的設定這裡用不到：不跑偵測（遮罩取素材裡的原始 seg 遮罩，bbox 外擴與膨脹由 Inpainter 照設定再做）。
+        if (originals) return renderPages(null, null)
         val inpainterCfg = EngineConfigMapping.inpainterConfig(translationPreferences, newMethod)
         val renderCfg = EngineConfigMapping.renderConfig(translationPreferences)
-
-        // 頂層圖檔（同 translateChapter 的 filter/sort）；只取「有素材 json」的頁＝工作清單。
-        val images = chapterDir.listFiles()
-            ?.filter { f -> f.isFile && (f.name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXT }
-            ?.sortedBy { it.name.orEmpty() }
-            ?: return 0
-        val matDir = chapterDir.findFile(MATERIALS_DIR)
-        val workList = if (matDir == null) {
-            emptyList()
-        } else {
-            images.filter { img ->
-                // 完整素材 json（[NightTextBoxes.materialsJsonName]）；只有遮罩／夜讀文字框的頁不算
-                val name = img.name ?: return@filter false
-                hasReRenderMaterials(chapterDir, name)
-            }
-        }
-        onProgress(0, workList.size)
-        if (workList.isEmpty()) return 0
-
-        var processed = 0
-        // 一顆 lama session 跨整章復用（別逐頁重建：載入 ~100MB native + 編譯耗時）；`use { }` 確保釋放。
-        Inpainter(inpaintPath, inpainterCfg).use { inpainter ->
-            for (img in workList) {
-                if (shouldStop()) break // 合作式中止：停在頁邊界
-                // 單頁失敗（素材壞/原圖缺）不該中斷整章：reRenderOnePage 內已包 try/catch、回 false 略過。
-                if (reRenderOnePage(chapterDir, matDir!!, img, newMethod, inpainter, renderCfg)) {
-                    processed++
-                    onProgress(processed, workList.size)
-                }
-            }
-        }
-        return processed
+        // Reuse one inpainter for every admitted page in the chapter.
+        val inpainter = reRenderInpainter(inpainterCfg, onFailure) ?: return 0
+        return inpainter.use { renderPages(it, renderCfg) }
     }
 
     /**
@@ -1514,48 +2412,59 @@ class PageTranslator(private val context: Context) {
         chapterDir: UniFile,
         pageFileName: String,
         newMethod: String,
-    ): Boolean = TranslationBusy.track { reRenderPageImpl(chapterDir, pageFileName, newMethod) }
+        onSetupFailure: (TranslationFailureCode) -> Unit = {},
+    ): Boolean = TranslationBusy.track { reRenderPageImpl(chapterDir, pageFileName, newMethod, onSetupFailure) }
 
-    private suspend fun reRenderPageImpl(chapterDir: UniFile, pageFileName: String, newMethod: String): Boolean {
-        chapterDir.findFile(pageFileName)?.takeIf { it.isFile && it.name == pageFileName }?.let { page ->
-            pageLock(page).withLock { recoverCapturedSourceLocked(chapterDir, page, pageFileName) }
-        }
+    private suspend fun reRenderPageImpl(
+        chapterDir: UniFile,
+        pageFileName: String,
+        newMethod: String,
+        onSetupFailure: (TranslationFailureCode) -> Unit,
+    ): Boolean {
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) return false
+        val img = try {
+            selectedChapterImage(chapterDir, pageFileName)
+        } catch (_: PageMaterialNameConflict) {
+            onSetupFailure(TranslationFailureCode.PAGE_NAME_CONFLICT)
+            return false
+        } ?: return false
+        pageLock(img).withLock { recoverCapturedSourceLocked(chapterDir, img, pageFileName) }
         // 原圖：用素材的原圖還原該頁，不需 lama / 排版 → 早於 lama 載入處理（避免為還原白載 ~100MB）。
         if (newMethod == ORIGINAL_METHOD) {
-            val img = chapterDir.listFiles()
-                ?.firstOrNull { f ->
-                    f.isFile &&
-                        (f.name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXT &&
-                        f.name == pageFileName
-                }
-                ?: return false
-            val matDir = chapterDir.findFile(MATERIALS_DIR) ?: return false
+            val matDir = findMaterialsDir(chapterDir) ?: return false
             return reRenderOnePage(chapterDir, matDir, img, newMethod, null, null)
         }
         // 沒有重繪素材（沒存素材、只存夜讀素材的頁）→ 載去字模型之前就回 false，別為一定失敗的重繪白載 ~100MB。
-        if (!hasReRenderMaterials(chapterDir, pageFileName)) return false
-        // 只需去字模型（同 reRenderChapter）→ NCNN AOT 優先（.param+.bin）。模型解析委派共用 [TranslationEngineConfig]。
-        val inpaintPath = TranslationEngineConfig.resolveInpaintModel(context) ?: return false
-
-        // 去字＋排版設定：與 reRenderChapter／翻譯同一份映射（[EngineConfigMapping]）。
+        if (!hasPageMaterials(chapterDir, pageFileName)) return false
         val inpainterCfg = EngineConfigMapping.inpainterConfig(translationPreferences, newMethod)
         val renderCfg = EngineConfigMapping.renderConfig(translationPreferences)
 
-        // 解析目標頁圖檔（頂層、副檔名為圖、檔名 == pageFileName）；不存在 → 回 false。
-        val img = chapterDir.listFiles()
-            ?.firstOrNull { f ->
-                f.isFile &&
-                    (f.name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXT &&
-                    f.name == pageFileName
-            }
-            ?: return false
         // 素材子夾不在 → 沒東西可重繪（回 false，保留原圖）。
-        val matDir = chapterDir.findFile(MATERIALS_DIR) ?: return false
+        val matDir = findMaterialsDir(chapterDir) ?: return false
 
-        // 只開一顆 lama session（單頁重繪、跑完即釋放）。
-        return Inpainter(inpaintPath, inpainterCfg).use { inpainter ->
+        return reRenderInpainter(inpainterCfg, onSetupFailure)?.use { inpainter ->
             reRenderOnePage(chapterDir, matDir, img, newMethod, inpainter, renderCfg)
+        } ?: false
+    }
+
+    private fun reRenderInpainter(
+        config: InpainterConfig,
+        onSetupFailure: (TranslationFailureCode) -> Unit,
+    ): Inpainter? {
+        if (config.method == "boxfill") return Inpainter(null, config)
+        val model = try {
+            TranslationEngineConfig.resolveInpaintModel(context)
+        } catch (_: ModelSourceException) {
+            null
+        } catch (_: ModelCacheStorageException) {
+            onSetupFailure(TranslationFailureCode.STORAGE)
+            return null
         }
+        if (model == null) {
+            onSetupFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
+            return null
+        }
+        return Inpainter(model, config)
     }
 
     /**
@@ -1602,6 +2511,7 @@ class PageTranslator(private val context: Context) {
      *   從多條 worker 呼叫，但在同一把鎖內、done 單調遞增。
      * @param shouldStop 合作式中止（暫停/取消）：放行前後與每頁的檢查點（推論前、等鎖時、重繪前）檢查，已產生的夜讀版保留。
      * @param forceBefore >0＝完成標記（std 或三檔格式的 l1）修改時間早於此（epoch ms）的頁一律重做；0＝照一般新鮮度。
+     * @param onFailure Reports a terminal setup error or the combined cause of failed pages, including partial runs.
      * @return 跑完後有夜讀版的頁數（含跳過的新鮮頁；被 [shouldStop] 中途停下時沒做到的頁不計入）；有頁的版本記號寫不出來
      *   時回 0（佇列標 ERROR，見 [NightChapter.result]）。
      * @throws IllegalStateException 人物分割／偵測模型缺、此儲存位置建不出 `.yakuyomi/` 子夾（一頁都存不了），或寫不出版本
@@ -1613,25 +2523,34 @@ class PageTranslator(private val context: Context) {
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
         shouldStop: () -> Boolean = { false },
         forceBefore: Long = 0L,
+        onFailure: (TranslationFailureCode) -> Unit = {},
     ): Int {
         // 開跑時間（列章節夾之前記）：頁檔比它新（減寬限）的頁，文字框可能是列快照之後才寫的（[NightTextBoxes.mayHaveLateBoxes]）
         val startedAt = System.currentTimeMillis()
+        if (shouldStop()) return 0
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) {
+            onFailure(TranslationFailureCode.NO_PAGES)
+            onProgress(0, 0)
+            return 0
+        }
         val listed = chapterDir.listFiles().orEmpty()
-        val images = listed
-            .filter { f -> f.isFile && (f.name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXT }
-            .sortedBy { it.name.orEmpty() }
+        val images = chapterImageFiles(chapterDir, listed.asList()) {
+            if (shouldStop()) return 0
+        }.writable.sortedWith(readerPageOrder)
         for (image in images) {
             val name = image.name ?: continue
-            pageLock(image).withLock {
+            pageLock(image).withPreparationLock(shouldStop, onStop = { return 0 }) {
                 recoverCapturedSourceLocked(chapterDir, image, name)
                 val journal = loadJournal(chapterDir, name)
                 if (journal == null && name !in readDonePages(chapterDir) &&
                     !recoverInterrupted(chapterDir, image, name)
                 ) {
+                    onFailure(TranslationFailureCode.STORAGE)
                     throw java.io.IOException("Cannot settle interrupted source before Night generation")
                 }
             }
         }
+        if (shouldStop()) return 0
         val total = images.size
 
         // 列一次素材夾（無素材夾＝沒東西可清、也沒有夜讀版；這裡只 find 不 create，全章新鮮時不必建夾），照
@@ -1644,33 +2563,76 @@ class PageTranslator(private val context: Context) {
         //  - 孤兒與被更大版本取代的規則版本記號（[NightPages.staleStamps]）。
         // 其餘夜讀最終檔與記號留在 [existing]，下面判新鮮度直接查這張表（不逐頁 findFile）。
         // 清理放在「沒有頁」的提早結束之前：頁圖都不在了、`.yakuyomi/` 還有舊夜讀檔的章，不清的話會永遠顯示「可更新」。
+        val cleanupDirectory = try {
+            existingMaterialsDir(chapterDir)
+        } catch (failure: IOException) {
+            onFailure(TranslationFailureCode.STORAGE)
+            throw failure
+        }
         val matFiles = HashMap<String, UniFile>()
-        chapterDir.findFile(MATERIALS_DIR)?.listFiles()?.forEach { f -> f.name?.let { matFiles[it] = f } }
+        cleanupDirectory?.let { dir ->
+            LocalChapterStorage.listContainedFiles(dir, allowDotFile = true)?.forEach { f ->
+                f.name?.let { matFiles[it] = f }
+            }
+        }
         // 「頁還在」看章節夾頂層的所有檔名（不過 isFile／副檔名）：SAF 上 isFile 是逐檔查詢，偶發失敗不該讓好好的頁被當成不在、
         // 夜讀版被刪。列出來的東西裡沒有頁圖、也沒有素材夾本身＝這次列目錄不可信（失敗時是空的），不清「不在本章的頁」——
         // 否則一次列目錄失敗會把整章的夜讀版刪光。
-        val pageNames = listed.mapNotNullTo(HashSet()) { it.name }.takeIf { total > 0 || MATERIALS_DIR in it }
+        val pageNames = listed.mapNotNullTo(HashSet()) { file ->
+            if (shouldStop()) return 0
+            val name = file.name ?: return@mapNotNullTo null
+            name.takeIf { LocalSourcePath.isContainedChild(chapterDir, file, expectedName = name, allowDotFile = true) }
+        }.takeIf { total > 0 || MATERIALS_DIR in it }
         val doomed = NightPages.cleanupPlan(matFiles.keys, pageNames)
-        val cleanupDirectory = chapterDir.findFile(MATERIALS_DIR)
+        val imagesByName = LinkedHashMap<String, UniFile>(images.size)
+        val imagesByPageKey = LinkedHashMap<String, UniFile>(images.size)
+        val imagesByHashedStem = LinkedHashMap<String, UniFile>(images.size)
+        for (img in images) {
+            val imgName = img.name ?: continue
+            val pageKey = NightSourceRevision.pageKey(imgName)
+            imagesByName.putIfAbsent(imgName, img)
+            imagesByPageKey.putIfAbsent(pageKey, img)
+            imagesByHashedStem.putIfAbsent("night-$pageKey", img)
+        }
         val cleanupOwners = doomed.groupBy { name ->
-            images.firstOrNull { name.startsWith("${it.name}.night") }
+            val stem = NightPages.pageOf(name.removeSuffix(NightPages.TMP_SUFFIX))
+                ?: NightPages.parseRulesStamp(name)?.first
+            when {
+                stem != null -> imagesByName[stem] ?: imagesByHashedStem[stem]
+                else -> NightPolicy.parse(name)?.pageKey?.let(imagesByPageKey::get)
+                    ?: images.firstOrNull { img ->
+                        val imgName = img.name ?: return@firstOrNull false
+                        name.startsWith("$imgName.night") ||
+                            name.startsWith("night-${NightSourceRevision.pageKey(imgName)}.night")
+                    }
+            }
         }
         for ((owner, names) in cleanupOwners) {
+            if (shouldStop()) return 0
             fun cleanCurrent() {
                 val directory = cleanupDirectory ?: return
-                val currentNames = directory.listFiles()?.mapNotNullTo(mutableSetOf()) { it.name } ?: return
+                val currentNames = LocalChapterStorage.listContainedFiles(directory, allowDotFile = true)
+                    ?.mapNotNullTo(mutableSetOf()) { it.name } ?: return
                 val stillDoomed = NightPages.cleanupPlan(currentNames, pageNames)
                 for (name in names) {
-                    if (name in stillDoomed) runCatching { deleteFileOnly(directory.findFile(name), name) }
+                    if (shouldStop()) return
+                    if (name in stillDoomed) runCatching { deleteFileOnly(directory, directory.findFile(name), name) }
                 }
             }
-            if (owner == null) cleanCurrent() else pageLock(owner).withLock { cleanCurrent() }
+            if (owner == null) {
+                cleanCurrent()
+            } else {
+                pageLock(owner).withPreparationLock(shouldStop, onStop = { return 0 }) { cleanCurrent() }
+            }
         }
         // 已經不在這章的頁留下的夜讀文字框檔（[NightTextBoxes.orphans]；列目錄不可信時不清，同上）。只給夜讀用的檔，在這裡一起清。
         for (n in NightTextBoxes.orphans(matFiles.keys, pageNames)) {
-            runCatching { deleteFileOnly(matFiles.getValue(n), n) }
+            if (shouldStop()) return 0
+            val directory = cleanupDirectory ?: break
+            runCatching { deleteFileOnly(directory, matFiles.getValue(n), n) }
                 .onFailure { logcat(LogPriority.WARN, it) { "清孤兒夜讀文字框檔失敗 $n" } }
         }
+        if (shouldStop()) return 0
         val existing = HashMap<String, UniFile>()
         for ((n, f) in matFiles) {
             if (n !in doomed &&
@@ -1681,6 +2643,7 @@ class PageTranslator(private val context: Context) {
             }
         }
         if (total == 0) {
+            onFailure(TranslationFailureCode.NO_PAGES)
             onProgress(0, 0)
             return 0
         }
@@ -1689,21 +2652,23 @@ class PageTranslator(private val context: Context) {
         // （std；沒有就看三檔格式的 l1）、不比頁圖舊、而且是目前規則產生的（[NightPages.isPageOutdated]：版本記號
         // < RULES_VERSION 的、只有三檔格式或舊版單檔的都算舊版——章節列標「可更新」的就是這些頁，排進來就只補它們）。
         // [forceBefore] > 0（「以目前設定重新產生」）：標記早於它的也重做。無檔名（SAF 異常）的頁既做不了也不算有。
-        val kept = existing.keys
-        val stamps = NightPages.rulesStamps(kept)
+        val recipes = NightPolicy.Recipes(existing.keys)
+        val captureNames = matFiles.keys.filterTo(HashSet()) { it.startsWith("capture-") }
         val pending = ArrayList<NightJob>(total)
         var fresh = 0
         for (img in images) {
+            if (shouldStop()) return fresh
             val name = img.name ?: continue
-            val todo = NightPages.needsRender(kept, name, stamps) { m ->
-                val marker = existing.getValue(m)
+            val recipe = recipes.forPage(name, NightLevel.STANDARD)
+            val needsRender = NightPages.needsRender(recipe) { markerName ->
+                val marker = existing.getValue(markerName)
                 NightPages.isFresh(marker, img) && (forceBefore <= 0L || marker.lastModified() >= forceBefore)
-            } || !runCatching {
-                // Initial scan only. Actual decode paths never rebuild this authority adapter.
-                val io = NightPolicy.entry(img, name, matFiles)
-                NightPolicy.reusable(kept, name, io)
-            }.getOrDefault(false)
-            if (todo) {
+            }
+            val reusable = !needsRender && runCatchingNonFatal {
+                val io = NightPolicy.entry(img, name, matFiles, captureNames)
+                NightPolicy.reusable(checkNotNull(recipe), io)
+            } == true
+            if (!reusable) {
                 // 有去字遮罩檔＝譯後頁，重繪時多帶一份遮罩（估 heap 用，見 [NightJob.hasMask]）；文字框檔順手從同一次列目錄帶上
                 pending += NightJob(
                     img,
@@ -1716,29 +2681,54 @@ class PageTranslator(private val context: Context) {
             }
         }
         onProgress(fresh, total)
+        if (shouldStop()) return fresh
         if (pending.isEmpty()) {
             logcat { "夜讀版已齊、跳過 ${chapterDir.name}" }
             return fresh
         }
 
         // 素材子夾 get-or-create 一次（與 saveMaterials 同鎖：同章可能正被翻譯佇列併發建夾）。建不出來＝一頁都存不了 → 拋。
-        val matDir = synchronized(materialsDirLock) {
-            chapterDir.findFile(MATERIALS_DIR) ?: chapterDir.createDirectory(MATERIALS_DIR)
-        } ?: throw IllegalStateException("無法建立 .yakuyomi 子夾（此儲存位置可能不支援，建議改用內部儲存）")
+        val matDir = materialsDir(chapterDir) ?: run {
+            onFailure(TranslationFailureCode.STORAGE)
+            throw IllegalStateException("無法建立 .yakuyomi 子夾（此儲存位置可能不支援，建議改用內部儲存）")
+        }
 
         // 版本記號寫得出來才開始（[NightPages.STAMP_PROBE]）：寫不出來的話做完的每頁都會一直是舊版，使用者每按一次更新
         // 整章（整庫）就重做一次。先試、不行就整章報錯（佇列標 ERROR），原因也寫進這章的錯誤檔。
+        if (shouldStop()) return fresh
         if (!probeStampWritable(matDir)) {
+            if (shouldStop()) return fresh
+            onFailure(TranslationFailureCode.STORAGE)
             val reason = "規則版本記號寫不出來（此儲存位置可能不支援這種空檔），整章沒有產生"
             writeNightErrors(chapterDir, listOf("*\t$reason"))
             throw IllegalStateException(reason)
         }
 
         // 模型：先全解析（缺就拋、還沒開任何 native handle），開組交給 NightPump（在 worker 上開、依模式選組）。
-        val detectorPath = TranslationEngineConfig.resolveDetectorModel(context)
-            ?: throw IllegalStateException("偵測模型（dbnet）缺失，無法產生夜讀版")
-        val (yoloParam, csegParam) = TranslationEngineConfig.resolveCharSegModels(context)
+        if (shouldStop()) return fresh
+        val detectorPath = try {
+            TranslationEngineConfig.resolveDetectorModel(context)
+        } catch (e: ModelCacheStorageException) {
+            onFailure(TranslationFailureCode.STORAGE)
+            throw e
+        } catch (e: ModelSourceException) {
+            onFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
+            throw e
+        } ?: run {
+            onFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
+            throw IllegalStateException("偵測模型（dbnet）缺失，無法產生夜讀版")
+        }
+        val (yoloParam, csegParam) = try {
+            TranslationEngineConfig.resolveCharSegModels(context)
+        } catch (e: ModelCacheStorageException) {
+            onFailure(TranslationFailureCode.STORAGE)
+            throw e
+        } catch (e: ModelSourceException) {
+            onFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
+            throw e
+        }
         if (yoloParam == null && csegParam == null) {
+            onFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
             throw IllegalStateException(context.stringResource(MR.strings.nightread_missing_models))
         }
 
@@ -1761,6 +2751,7 @@ class PageTranslator(private val context: Context) {
             },
         )
         TraceLog.log("night", "renderNightChapter.start ${chapterDir.name} pages=$total pending=${pending.size}")
+        var modelOpenFailed = false
         try {
             NightPump<NightJob, NightNets>(governor).run(
                 pages = pending,
@@ -1768,14 +2759,17 @@ class PageTranslator(private val context: Context) {
                     // NightPump 開組失敗會退回另一組、只記一行進 governor.log（TraceLog，診斷紀錄預設關、沒有堆疊）；
                     // 這裡另記 logcat 帶堆疊，某台裝置 LOCKED 組一直開不起來、每章默默退回 FREE 時才查得到
                     try {
-                        openNightNets(detectorPath, yoloParam, csegParam, kind, governor)
+                        openNightNets(detectorPath, yoloParam, csegParam, kind, governor).also {
+                            modelOpenFailed = false
+                        }
                     } catch (t: Throwable) {
                         logcat(LogPriority.WARN, t) { "夜讀開組失敗 ${kind.tag}" }
+                        modelOpenFailed = true
                         throw t
                     }
                 },
                 estimate = { job ->
-                    val bounds = probeNightBounds(job.img) ?: throw IllegalStateException("頁圖解碼失敗")
+                    val bounds = probeNightBounds(chapterDir, job.img) ?: throw NightImageReadException()
                     job.bounds = bounds
                     NightConcurrency.estBytes(bounds.workPx, inpaintMask = job.hasMask)
                 },
@@ -1783,17 +2777,43 @@ class PageTranslator(private val context: Context) {
                 onError = { job, t ->
                     TraceLog.log("night", "${job.name} EXCEPTION ${t.javaClass.simpleName}: ${t.message}")
                     logcat(LogPriority.ERROR, t) { "夜讀頁例外（已隔離、續其他頁）${job.name}" }
-                    chapter.error("${job.name}\t例外 ${t.javaClass.simpleName}: ${t.message}")
+                    val code = if (t is IOException) {
+                        TranslationFailureCode.IMAGE_READ
+                    } else {
+                        TranslationFailureCode.RENDER
+                    }
+                    chapter.error("${job.name}\t例外 ${safeExceptionSummary(t)}", code)
                 },
-                onOomFinal = { job -> chapter.error("${job.name}\t記憶體不足（OutOfMemoryError），留待下次補做") },
+                onOomFinal = { job ->
+                    chapter.error("${job.name}\t記憶體不足（OutOfMemoryError），留待下次補做", TranslationFailureCode.IMAGE_READ)
+                },
                 shouldStop = shouldStop,
             )
         } finally {
             // 章中途換組失敗往外拋（或協程被取消）時，前面各頁記的錯誤也要落地；例外照樣往外給佇列標 ERROR。
             // writeNightErrors 自己吞例外，不會蓋掉原本的例外。
             writeNightErrors(chapterDir, chapter.errors())
+            // The pump can recover from an open failure by successfully opening the other model group.
+            if (modelOpenFailed && !shouldStop()) onFailure(TranslationFailureCode.MODEL_UNAVAILABLE)
         }
+        if (!shouldStop()) chapter.failureCode?.let(onFailure)
         return chapter.result()
+    }
+
+    // Stop only the lock wait. Once started, recovery must finish before releasing the page.
+    private suspend inline fun <T> Mutex.withPreparationLock(
+        noinline shouldStop: () -> Boolean,
+        onStop: () -> Nothing,
+        action: () -> T,
+    ): T {
+        if (shouldStop()) onStop()
+        if (!tryLock() && runTranslationUntilStopped(shouldStop, discard = { unlock() }) { lock() } == null) onStop()
+        try {
+            if (shouldStop()) onStop()
+            return action()
+        } finally {
+            unlock()
+        }
     }
 
     /**
@@ -1855,6 +2875,9 @@ class PageTranslator(private val context: Context) {
             .mapNotNull { n -> NightPages.parseRulesStamp(n)?.let { (page, _) -> page to n } }
             .groupBy({ it.first }, { it.second })
 
+        var failureCode: TranslationFailureCode? = null
+            private set
+
         private var skipped = 0
         private var stampFailures = 0
         private val errors = ArrayList<String>()
@@ -1867,15 +2890,16 @@ class PageTranslator(private val context: Context) {
         }
 
         @Synchronized
-        fun error(line: String) {
+        fun error(line: String, code: TranslationFailureCode) {
             errors += line
+            failureCode = TranslationFailureCode.merge(failureCode, code)
         }
 
         /** 某頁夜讀版換好了、版本記號卻寫不出來（[writeRulesStamp]）：記錯，整章算失敗（見 [result]）。 */
         @Synchronized
         fun stampFailed(line: String) {
             stampFailures++
-            errors += line
+            error(line, TranslationFailureCode.STORAGE)
         }
 
         @Synchronized
@@ -1918,8 +2942,17 @@ class PageTranslator(private val context: Context) {
             throw t
         }
         if (kind == NetKind.LOCKED) {
-            seg.warmUp()
-            detector.warmUp()
+            try {
+                seg.warmUp()
+                detector.warmUp()
+            } catch (e: NcnnForwardAbortedException) {
+                logcat(LogPriority.WARN, e) { "Night net warm-up aborted; keeping initialized handles" }
+                return NightNets(detector, seg)
+            } catch (t: Throwable) {
+                runCatching { detector.close() }.onFailure { if (it !== t) t.addSuppressed(it) }
+                runCatching { seg.close() }.onFailure { if (it !== t) t.addSuppressed(it) }
+                throw t
+            }
         }
         return NightNets(detector, seg)
     }
@@ -1972,14 +3005,16 @@ class PageTranslator(private val context: Context) {
             }
             round.bindSource(token, policyWitness)
             // The producer's budget probe can precede a recapture; decode using current bounds.
-            val bounds = probeNightBounds(img) ?: throw IllegalStateException("頁圖解碼失敗")
+            val bounds = probeNightBounds(chapter.chapterDir, img) ?: throw NightImageReadException()
             // 過期競態的前置快照：decode 前記成品頁 (mtime, size)，寫完後再比（見下）。
             val stamp = img.lastModified() to img.length()
             TraceLog.log("night", "$name decode.start")
             // 逐頁效能探針（見 NightPerfProbe）：分辨 CPU 限速、記憶體回收與讓路。
             val probe = NightPerfProbe.start()
             val tDecode = SystemClock.elapsedRealtime()
-            val page = decodeForNight(img, bounds.sample) ?: throw IllegalStateException("頁圖解碼失敗")
+            val page =
+                decodeForNight(chapter.chapterDir, img, BitmapFactory.Options().apply { inSampleSize = bounds.sample })
+                    ?: throw NightImageReadException()
             val decodeMs = SystemClock.elapsedRealtime() - tDecode
             val stats = NightReadStats()
             var extraCount = 0
@@ -1999,7 +3034,11 @@ class PageTranslator(private val context: Context) {
                     try {
                         if (sourceToken(chapter.chapterDir, img, name) != token) return NightPageOutcome.DROPPED
                         if (!retireNightForColor(chapter.chapterDir, chapter.matDir, name, policyWitness)) {
-                            chapter.error("$name\tCannot retire previous Night image for skipped color page")
+                            chapter.error(
+                                "$name\tCannot retire previous Night image for skipped color page",
+                                TranslationFailureCode.STORAGE,
+                            )
+                            return NightPageOutcome.DONE
                         }
                     } finally {
                         sourceLock.unlock(round)
@@ -2026,11 +3065,11 @@ class PageTranslator(private val context: Context) {
                         } else {
                             null
                         }
-                    boxes = boxesFile?.let { readNightBoxes(it, name) }
+                    boxes = boxesFile?.let { readNightBoxes(chapter.matDir, it, name) }
                     if (boxes == null && job.boxes != null) {
                         // 開章快照的檔案句柄讀不出來（檔被刪掉重寫過，句柄指到舊的）→ 照名字再找一次
                         boxesFile = findNightBoxes(chapter.matDir, name)
-                        boxes = boxesFile?.let { readNightBoxes(it, name) }
+                        boxes = boxesFile?.let { readNightBoxes(chapter.matDir, it, name) }
                     }
                 }
                 // 開章時看到過文字框檔、現在卻找不到也算「有、但拿不準」（遮罩一起不帶），不退回只存遮罩的舊頁那條
@@ -2134,7 +3173,7 @@ class PageTranslator(private val context: Context) {
                     round.discard()
                     TraceLog.log("night", "$name CLEAR FAILED old night files kept")
                     logcat(LogPriority.WARN) { "夜讀頁 $name 舊夜讀檔刪不掉，放棄這頁、留待下次補做" }
-                    chapter.error("$name\t舊夜讀檔刪不掉，留待下次補做")
+                    chapter.error("$name\t舊夜讀檔刪不掉，留待下次補做", TranslationFailureCode.STORAGE)
                     return NightPageOutcome.DONE
                 }
                 // 5. 改名後再驗一次過期，然後刪舊格式
@@ -2181,6 +3220,9 @@ class PageTranslator(private val context: Context) {
             // 推論階段還沒刪舊檔、也沒寫新檔）
             TraceLog.log("night", "$name DROPPED before inference ${ticket.describe()}")
             return NightPageOutcome.DROPPED
+        } catch (e: CancellationException) {
+            round.discard()
+            throw e
         } catch (oom: OutOfMemoryError) {
             // ★ OOM 不混進一般例外：page 已由 finally recycle、這一輪寫出的檔已由 discard 刪掉（寫檔階段的 OOM 由
             // compressToFile 吞成 false → 拋 IllegalStateException、同樣先 discard）。交給 NightPump：這章剩下的上限 1，
@@ -2189,12 +3231,20 @@ class PageTranslator(private val context: Context) {
             TraceLog.log("night", "$name OOM ${oom.message}")
             logcat(LogPriority.ERROR, oom) { "夜讀頁記憶體不足（已隔離、稍後一次一頁補跑）$name" }
             return NightPageOutcome.OOM
-        } catch (t: Throwable) {
+        } catch (e: Error) {
+            if (e !is VirtualMachineError) round.discard()
+            throw e
+        } catch (t: Exception) {
             // ★ 單頁例外隔離（解碼／IO／native）：記錯、續其他頁，不炸整章。
             round.discard()
             TraceLog.log("night", "$name EXCEPTION ${t.javaClass.simpleName}: ${t.message}")
             logcat(LogPriority.ERROR, t) { "夜讀頁例外（已隔離、續其他頁）$name" }
-            chapter.error("$name\t例外 ${t.javaClass.simpleName}: ${t.message}")
+            val code = when (t) {
+                is NightImageReadException -> TranslationFailureCode.IMAGE_READ
+                is IOException -> TranslationFailureCode.STORAGE
+                else -> TranslationFailureCode.RENDER
+            }
+            chapter.error("$name\t例外 ${safeExceptionSummary(t)}", code)
             return NightPageOutcome.DONE
         }
     }
@@ -2217,14 +3267,13 @@ class PageTranslator(private val context: Context) {
         try {
             for (name in policyStamps) {
                 // Generation-specific authorities are never reused or overwritten.
-                if (chapter.matDir.findFile(name) != null) return false
-                val file = chapter.matDir.createFile(name) ?: return false
+                val file = LocalChapterStorage.createNewContainedFile(chapter.matDir, name, allowDotFile = true)
+                    ?: return false
                 created += file
-                if (!file.isFile || file.name != name) return false
                 val bytes = NightPolicy.encode(checkNotNull(NightPolicy.parse(name)), witness)
-                val output = openTruncating(file) ?: return false
+                val output = openTruncating(chapter.matDir, file, name, allowDotFile = true) ?: return false
                 output.use { it.write(bytes) }
-                val actual = file.openInputStream()?.use { NightPolicy.readBounded(it, 512) } ?: return false
+                val actual = openInput(chapter.matDir, file)?.use { NightPolicy.readBounded(it, 512) } ?: return false
                 if (!actual.contentEquals(bytes)) return false
             }
             // Remove old numeric records only after the complete pair has been published.
@@ -2235,7 +3284,14 @@ class PageTranslator(private val context: Context) {
             return true
         } finally {
             // Failure never deletes originals/unrelated metadata or reuses an old proof.
-            created.forEach { file -> runCatching { if (file.isFile && file.name in policyStamps) file.delete() } }
+            created.forEach { file ->
+                runCatching {
+                    val fileName = file.name
+                    if (fileName != null && fileName in policyStamps) {
+                        deleteFileOnly(chapter.matDir, file, fileName)
+                    }
+                }
+            }
         }
     }
 
@@ -2243,10 +3299,14 @@ class PageTranslator(private val context: Context) {
      * 在 [dir] 建（或重用）名叫 [name] 的空檔，而且檔名要**一字不差**：有的儲存位置會替不認得的副檔名補副檔名、或在同名時
      * 改名成「name (1)」，那樣記號等於沒寫（查的是原名）——建出來名字不對就刪掉、回 false。例外也回 false。
      */
-    private fun createEmptyNamed(dir: UniFile, name: String): Boolean = runCatching {
-        val f = dir.findFile(name) ?: dir.createFile(name) ?: return@runCatching false
-        f.isFile && f.name == name
-    }.onFailure { logcat(LogPriority.WARN, it) { "建空檔失敗 $name" } }.getOrDefault(false)
+    private fun createEmptyNamed(dir: UniFile, name: String): Boolean = try {
+        LocalChapterStorage.findOrCreateContainedFile(dir, name, allowDotFile = true) != null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logcat(LogPriority.WARN, e) { "建空檔失敗 $name" }
+        false
+    }
 
     /**
      * 這個素材夾寫不寫得出版本記號（[NightPages.STAMP_PROBE]：建一個同類的空檔、檢查檔名、再刪掉）。產生端在載模型之前問一次，
@@ -2254,7 +3314,7 @@ class PageTranslator(private val context: Context) {
      */
     private fun probeStampWritable(matDir: UniFile): Boolean {
         val ok = createEmptyNamed(matDir, NightPages.STAMP_PROBE)
-        deleteFileOnly(matDir.findFile(NightPages.STAMP_PROBE), NightPages.STAMP_PROBE)
+        deleteFileOnly(matDir, matDir.findFile(NightPages.STAMP_PROBE), NightPages.STAMP_PROBE)
         return ok
     }
 
@@ -2266,7 +3326,7 @@ class PageTranslator(private val context: Context) {
     ): NightPageOutcome {
         TraceLog.log("night", "$name STALE during render, night files dropped: $reason")
         logcat(LogPriority.WARN) { "夜讀頁 $name 丟棄：$reason" }
-        chapter.error("$name\t$reason")
+        chapter.error("$name\t$reason", TranslationFailureCode.RENDER)
         return NightPageOutcome.DONE
     }
 
@@ -2284,18 +3344,20 @@ class PageTranslator(private val context: Context) {
         pageBytes: Long,
     ): Boolean {
         if (source != NightTextBoxes.Source.NONE && source != NightTextBoxes.Source.STALE_BOXES) return false
-        val files = runCatching { matDir.listFiles() }.getOrNull() ?: return false
+        val files = runCatchingNonFatal { matDir.listFiles() } ?: return false
         val jsonName = NightTextBoxes.materialsJsonName(name)
         val boxesName = NightTextBoxes.fileName(name)
         var hasJson = false
         var boxesFile: UniFile? = null
         for (f in files) {
-            when (f.name) {
+            val fileName = f.name ?: continue
+            if (!LocalChapterStorage.isContainedFile(matDir, f, expectedName = fileName, allowDotFile = true)) continue
+            when (fileName) {
                 jsonName -> hasJson = true
                 boxesName -> boxesFile = f
             }
         }
-        val boxesNow = if (hasJson) null else boxesFile?.let { readNightBoxes(it, name) }
+        val boxesNow = if (hasJson) null else boxesFile?.let { readNightBoxes(matDir, it, name) }
         return NightTextBoxes.appearedLate(source, true, hasJson, boxesNow, pageWidth, pageHeight, pageBytes)
     }
 
@@ -2375,9 +3437,17 @@ class PageTranslator(private val context: Context) {
                     },
                 )
             }
-            check(proofs.none { matDir.findFile(it) != null }) { "Night proof generation collision" }
+            check(
+                proofs.all { LocalSourcePath.isSafeWriteTarget(matDir, it, allowDotFile = true) } &&
+                    proofs.none { matDir.findFile(it) != null },
+            ) { "Night proof generation collision" }
             val oldProofs = matDir.listFiles()?.mapNotNull { file ->
-                file.name?.takeIf { NightPolicy.belongsTo(it, page) }
+                val fileName = file.name ?: return@mapNotNull null
+                if (!NightPolicy.belongsTo(fileName, page)) return@mapNotNull null
+                if (!LocalChapterStorage.isContainedFile(matDir, file, expectedName = fileName, allowDotFile = true)) {
+                    return false
+                }
+                fileName
             } ?: throw java.io.IOException("Cannot list existing night authority")
             if (!deleteNightFiles(matDir, oldProofs, stopOnFailure = true)) return false
             // Revoke cached old proof URIs durably before touching fixed final image names as
@@ -2417,12 +3487,12 @@ class PageTranslator(private val context: Context) {
             if (!alreadyHeld && !lock.tryLock(this)) return
             try {
                 val expected = expectedSourceToken ?: return
-                if (runCatching { sourceToken(chapterDir, sourcePage, page) }.getOrNull() != expected) {
+                if (runCatchingNonFatal { sourceToken(chapterDir, sourcePage, page) } != expected) {
                     tmps.clear()
                     finals.clear()
                     return
                 }
-                if (runCatching { NightPolicy.snapshot(chapterDir, matDir, page) }.getOrNull() !=
+                if (runCatchingNonFatal { NightPolicy.snapshot(chapterDir, matDir, page) } !=
                     expectedPolicyWitness
                 ) {
                     tmps.clear()
@@ -2430,13 +3500,11 @@ class PageTranslator(private val context: Context) {
                     return
                 }
                 tmps.forEach { level ->
-                    deleteFileOnly(
-                        matDir.findFile(NightPages.tmpName(NightPages.levelName(page, level))),
-                        NightPages.tmpName(NightPages.levelName(page, level)),
-                    )
+                    val tmpName = NightPages.tmpName(NightPages.levelName(page, level))
+                    deleteFileOnly(matDir, matDir.findFile(tmpName), tmpName)
                 }
                 tmps.clear()
-                finals.forEach { n -> deleteFileOnly(matDir.findFile(n), n) }
+                finals.forEach { n -> deleteFileOnly(matDir, matDir.findFile(n), n) }
                 finals.clear()
             } finally {
                 if (!alreadyHeld) lock.unlock(this)
@@ -2454,10 +3522,9 @@ class PageTranslator(private val context: Context) {
      * 2 的冪降採樣好）。縮後邊長用 ceil 估（保守）：解碼器對非整除邊長的取整因格式而異，寧可多縮一階也別超預算。
      * 開不了串流／讀不到尺寸／不是圖 → null。
      */
-    private fun probeNightBounds(img: UniFile): NightBounds? {
+    private fun probeNightBounds(chapterDir: UniFile, img: UniFile): NightBounds? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val probe = context.contentResolver.openInputStream(img.uri) ?: return null
-        probe.use { BitmapFactory.decodeStream(it, null, bounds) }
+        decodeForNight(chapterDir, img, bounds)
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w <= 0 || h <= 0) return null
@@ -2468,11 +3535,12 @@ class PageTranslator(private val context: Context) {
         return NightBounds(w, h, sample)
     }
 
-    /** 以 [probeNightBounds] 定好的 [sample] 解碼。開不了串流／解不出 → null；OOM 照拋（呼叫端單獨 catch）。 */
-    private fun decodeForNight(img: UniFile, sample: Int): Bitmap? {
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val input = context.contentResolver.openInputStream(img.uri) ?: return null
-        return input.use { BitmapFactory.decodeStream(it, null, opts) }
+    private class NightImageReadException(cause: IOException? = null) : IOException("頁圖解碼失敗", cause)
+
+    private fun decodeForNight(chapterDir: UniFile, img: UniFile, options: BitmapFactory.Options): Bitmap? = try {
+        openInput(chapterDir, img, dotFile = false)?.use { BitmapFactory.decodeStream(it, null, options) }
+    } catch (e: IOException) {
+        throw NightImageReadException(e)
     }
 
     /**
@@ -2546,13 +3614,18 @@ class PageTranslator(private val context: Context) {
      * 開章快照沒看到這頁的夜讀文字框檔時再找一次（夜讀開跑之後才翻好的頁；SAF 上一次 findFile＝列一次素材夾，跟每頁數秒的
      * 夜讀比可以忽略）。找不到或例外 → null。
      */
-    private fun findNightBoxes(matDir: UniFile, pageFileName: String): UniFile? =
-        runCatching { matDir.findFile(NightTextBoxes.fileName(pageFileName))?.takeIf { it.isFile } }.getOrNull()
+    private fun findNightBoxes(matDir: UniFile, pageFileName: String): UniFile? = runCatchingNonFatal {
+        findChild(matDir, NightTextBoxes.fileName(pageFileName))
+    }
 
     /** 讀夜讀文字框檔（[NightTextBoxes.decode]）。讀不出、解不開 → null（記 log，這頁當作沒有）。OOM 照拋。 */
-    private fun readNightBoxes(file: UniFile, pageFileName: String): NightTextBoxes.Boxes? {
+    private fun readNightBoxes(matDir: UniFile, file: UniFile, pageFileName: String): NightTextBoxes.Boxes? {
         val text = try {
-            context.contentResolver.openInputStream(file.uri)?.use { it.bufferedReader().readText() }
+            readBoundedText(matDir, file, MAX_SIDECAR_TEXT_BYTES)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.WARN, e) { "夜讀頁 $pageFileName 文字框檔讀不出來，這頁不帶" }
             null
@@ -2620,13 +3693,13 @@ class PageTranslator(private val context: Context) {
     ) {
         val tmpName = NightPages.tmpName(finalName)
         if (!compressToFile(matDir, tmpName, bmp, format, nightQuality(format))) {
-            deleteFileOnly(matDir.findFile(tmpName), tmpName)
+            deleteFileOnly(matDir, matDir.findFile(tmpName), tmpName)
             throw IllegalStateException("夜讀版寫檔失敗")
         }
-        val tmp = matDir.findFile(tmpName) ?: throw IllegalStateException("夜讀版暫存檔寫完卻找不到")
+        val tmp = findChild(matDir, tmpName) ?: throw IllegalStateException("夜讀版暫存檔寫完卻找不到")
         if (tmp.length() <= 0L) {
             // compress 回 true 但檔是空的（SAF 串流異常）：別把空檔升成最終名、reader 會端出解不開的夜讀版
-            deleteFileOnly(tmp, tmpName)
+            deleteFileOnly(matDir, tmp, tmpName)
             throw IllegalStateException("夜讀版暫存為空")
         }
         if (commit) commitNightTmp(matDir, finalName)
@@ -2646,13 +3719,12 @@ class PageTranslator(private val context: Context) {
      */
     private fun commitNightTmp(matDir: UniFile, finalName: String) {
         val tmpName = NightPages.tmpName(finalName)
-        val tmp = matDir.findFile(tmpName) ?: throw IllegalStateException("夜讀版暫存檔不見了")
-        check(tmp.isFile && tmp.name == tmpName) { "Invalid night image temporary file" }
-        val previous = matDir.findFile(finalName)
-        check(previous == null || deleteFileOnly(previous, finalName)) { "Cannot replace night image file" }
-        val renamed = runCatching { tmp.renameTo(finalName) }.getOrDefault(false)
+        val tmp = findChild(matDir, tmpName) ?: throw IllegalStateException("夜讀版暫存檔不見了")
+        val previous = LocalChapterStorage.findExistingFileStrict(matDir, finalName, true, "Invalid night image file")
+        check(previous == null || deleteFileOnly(matDir, previous, finalName)) { "Cannot replace night image file" }
+        val renamed = LocalChapterStorage.renameContainedFile(matDir, tmp, tmpName, finalName, allowDotFile = true)
         if (!renamed) {
-            deleteFileOnly(tmp, tmpName)
+            deleteFileOnly(matDir, tmp, tmpName)
             throw IllegalStateException("夜讀版暫存改名失敗（暫存已刪）")
         }
     }
@@ -2670,12 +3742,14 @@ class PageTranslator(private val context: Context) {
         for (n in names) {
             val f = try {
                 matDir.findFile(n)
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 ok = false
                 if (stopOnFailure) return false
                 continue
             } ?: continue
-            if (!deleteFileOnly(f, n) || !runCatching { matDir.findFile(n) == null }.getOrDefault(false)) {
+            if (!deleteFileOnly(matDir, f, n) || !(runCatchingNonFatal { matDir.findFile(n) == null } ?: false)) {
                 logcat(LogPriority.WARN) { "刪夜讀檔失敗 $n" }
                 ok = false
                 if (stopOnFailure) break
@@ -2690,24 +3764,38 @@ class PageTranslator(private val context: Context) {
      * 重複行。合併後為空 → 刪檔（與 [translateChapter] 的「本輪無錯清舊檔」一致）。best-effort：失敗只記 log。
      */
     private suspend fun writeNightErrors(chapterDir: UniFile, nightErrors: List<String>) {
-        runCatching {
+        try {
             // renderNightChapter also calls this from its cancellation finally block. Waiting for
             // a translation writer must not discard the night errors already collected there.
             withContext(NonCancellable) {
                 manifestMutex.withLock {
-                    val existing = chapterDir.findFile(ERRORS_FILE)?.let { f ->
-                        context.contentResolver.openInputStream(f.uri)?.use { it.bufferedReader().readLines() }
-                    }.orEmpty()
-                    val kept = existing.filterNot { it.isBlank() || it.startsWith(NIGHT_ERROR_PREFIX) }
-                    val merged = kept + nightErrors.map { "$NIGHT_ERROR_PREFIX\t$it" }
-                    if (merged.isEmpty()) {
-                        deleteFileOnly(chapterDir.findFile(ERRORS_FILE), ERRORS_FILE)
-                    } else {
-                        overwriteBytes(chapterDir, ERRORS_FILE, merged.joinToString("\n").toByteArray())
+                    synchronized(errorsFileLock) {
+                        val existing = LocalChapterStorage.findExistingFileStrict(
+                            chapterDir,
+                            ERRORS_FILE,
+                            true,
+                            "Invalid translation error file",
+                        )?.let { f ->
+                            readBoundedText(chapterDir, f, MAX_SIDECAR_TEXT_BYTES)?.lineSequence()?.toList()
+                        }.orEmpty()
+                        val kept = existing.filterNot { it.isBlank() || it.startsWith(NIGHT_ERROR_PREFIX) }
+                        val formatted = nightErrors.mapNotNull(::formatNightErrorLine)
+                        val merged = kept + formatted
+                        if (merged.isEmpty()) {
+                            deleteFileOnly(chapterDir, chapterDir.findFile(ERRORS_FILE), ERRORS_FILE)
+                        } else {
+                            overwriteBytes(chapterDir, ERRORS_FILE, merged.joinToString("\n").toByteArray())
+                        }
                     }
                 }
             }
-        }.onFailure { logcat(LogPriority.WARN, it) { "寫夜讀錯誤檔失敗 ${chapterDir.name}" } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "寫夜讀錯誤檔失敗 ${chapterDir.name}" }
+        }
     }
 
     /**
@@ -2719,14 +3807,30 @@ class PageTranslator(private val context: Context) {
      * 多數情況，但 SAF 的 mtime 粒度／時鐘不保證，直接刪最穩。best-effort：[matDir] 為 null（無素材夾＝不可能有夜讀版）
      * 或刪失敗只記 log。
      */
-    private fun invalidateNightPage(matDir: UniFile?, pageFileName: String) {
+    private fun invalidateNightPage(
+        matDir: UniFile?,
+        pageFileName: String,
+        preloadedMaterialNames: Set<String>? = null,
+    ) {
         if (matDir == null) return
         // Source revision was already revoked BEFORE the actual source/material write. Keep
         // old derived images for inspection/migration; only their policy authority is retired.
-        runCatching {
-            val proofs = NightSourceRevision.inventory(matDir).keys.filter { NightPolicy.belongsTo(it, pageFileName) }
-            deleteNightFiles(matDir, proofs)
-        }.onFailure { logcat(LogPriority.WARN, it) { "Retiring Night proof failed $pageFileName" } }
+        try {
+            val proofs = if (preloadedMaterialNames != null) {
+                preloadedMaterialNames.filter { NightPolicy.belongsTo(it, pageFileName) }
+            } else {
+                NightSourceRevision.inventory(matDir) { NightPolicy.belongsTo(it, pageFileName) }.keys.toList()
+            }
+            if (proofs.isNotEmpty()) {
+                deleteNightFiles(matDir, proofs)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Retiring Night proof failed $pageFileName" }
+        }
     }
 
     /** Page lock owned. Also publishes an event when a later pause/failure prevents chapterDone. */
@@ -2772,10 +3876,12 @@ class PageTranslator(private val context: Context) {
         newMethod: String,
         inpainter: Inpainter?,
         renderCfg: RenderConfig?,
+        shouldStop: () -> Boolean = { false },
     ): Boolean {
         val name = img.name ?: return false
-        return pageLock(img).withLock {
+        return pageLock(img).withPreparationLock(shouldStop, onStop = { return false }) {
             recoverCapturedSourceLocked(chapterDir, img, name)
+            if (shouldStop()) return false
             reRenderOnePageLocked(chapterDir, matDir, img, name, newMethod, inpainter, renderCfg).also { changed ->
                 if (changed) processingSummaryStore(chapterDir, matDir).invalidateBestEffort(name)
             }
@@ -2795,6 +3901,8 @@ class PageTranslator(private val context: Context) {
         val base = name.substringBeforeLast('.')
         val ownedBitmaps = mutableListOf<Bitmap>()
         return try {
+            LocalChapterStorage.requireContainedFile(chapterDir, img, name)
+            LocalChapterStorage.requireContainedDirectory(chapterDir, matDir, MATERIALS_DIR)
             loadJournal(chapterDir, name)?.let { journal ->
                 return reRenderJournalPage(chapterDir, matDir, img, journal, newMethod, inpainter, renderCfg)
             }
@@ -2805,22 +3913,52 @@ class PageTranslator(private val context: Context) {
             if (materials == null) return false
             val (originalFile, byteCopy) = findOriginalMaterial(matDir, name) ?: return false
 
-            // 原圖：用素材的原圖還原該頁（不去字/不排版）。記 method=original、保留 manifest（即時翻譯視為已處理、
-            // 不會又翻回去）；檔案＝原圖。inpainter/renderCfg 此路徑用不到（呼叫端對原圖傳 null、不載 lama）。
-            // 有原檔 → 位元組原樣寫回、不解碼；寫不回去才退到下面「解碼後重新編碼」那條（舊版 WebP 素材本來就走那條）。
-            if (newMethod == ORIGINAL_METHOD && byteCopy && restoreOriginalBytes(chapterDir, originalFile, img)) {
-                invalidateNightPage(matDir, name) // 成品頁換回原圖 → 舊夜讀版（暗色譯圖）作廢
+            // A failed exact copy must restore the display, including when opening the provider
+            // stream already truncated it. Pixel re-encoding cannot recover the original file.
+            if (newMethod == ORIGINAL_METHOD && byteCopy) {
+                val bytes = readableOriginalBytes(matDir, originalFile) ?: return false
+                val previous = readPageBytes(chapterDir, img, allowDotFile = false)
+                val operationContext = kotlinx.coroutines.currentCoroutineContext()
+                operationContext.ensureActive()
+                writeBackOrRestore(chapterDir, img, SavedOriginal(originalFile, null), previous, bytes) {
+                    operationContext.ensureActive()
+                }
+                invalidateNightPage(matDir, name)
                 saveMaterialsMethod(chapterDir, matDir, name, materials, newMethod)
                 return true
             }
 
-            val original = context.contentResolver.openInputStream(originalFile.uri)
-                ?.use { BitmapFactory.decodeStream(it) }
-                ?: return false
+            val original = when (val decoded = decodePageCapped(matDir, originalFile, allowDotFile = true)) {
+                is PageDecode.Ok -> decoded.bitmap
+                is PageDecode.TooLarge, is PageDecode.Unreadable -> return false
+            }
             ownedBitmaps.add(original)
 
             if (newMethod == ORIGINAL_METHOD) {
-                writeBack(chapterDir, img, original)
+                val previousOutput = runCatchingNonFatal { readPageBytes(chapterDir, img, allowDotFile = false) }
+                try {
+                    writeBack(chapterDir, img, original)
+                } catch (e: Throwable) {
+                    if (e is VirtualMachineError) throw e
+                    if (e is PageWriteInterrupted || e is CancellationException || e is Error) {
+                        if (previousOutput != null) {
+                            try {
+                                writeBackBytes(chapterDir, img, previousOutput)
+                                TraceLog.log(
+                                    "page",
+                                    "$name original restore write interrupted, previous output restored",
+                                )
+                            } catch (rollback: Throwable) {
+                                if (rollback is VirtualMachineError) {
+                                    if (rollback !== e) rollback.addSuppressed(e)
+                                    throw rollback
+                                }
+                                if (rollback !== e) e.addSuppressed(rollback)
+                            }
+                        }
+                    }
+                    throw e
+                }
                 invalidateNightPage(matDir, name) // 成品頁換回原圖 → 舊夜讀版（暗色譯圖）作廢
                 saveMaterialsMethod(chapterDir, matDir, name, materials, newMethod)
                 original.recycle()
@@ -2840,14 +3978,48 @@ class PageTranslator(private val context: Context) {
             val finalPage = Renderer.render(cleaned, regions, renderCfg!!, null) // 引擎內部 copy cleaned
             ownedBitmaps.add(finalPage)
 
+            val previousOutput = if (!byteCopy) {
+                runCatchingNonFatal { readPageBytes(chapterDir, img, allowDotFile = false) }
+            } else {
+                null
+            }
             try {
                 writeBack(chapterDir, img, finalPage)
-            } catch (e: PageWriteInterrupted) {
-                // 頁檔寫到一半（可能已被截斷）：有原檔就把它寫回去——原圖不比半截檔差（§11）；舊夜讀版跟著作廢。
-                // 編碼失敗（頁檔沒被碰）不在這裡：舊的成品原封不動留著。
-                if (byteCopy && restoreOriginalBytes(chapterDir, originalFile, img)) {
-                    invalidateNightPage(matDir, name)
-                    TraceLog.log("page", "$name reRender write interrupted, original restored")
+            } catch (e: Throwable) {
+                if (e is VirtualMachineError) throw e
+                if (e is PageWriteInterrupted || e is CancellationException || e is Error) {
+                    // 頁檔寫到一半（可能已被截斷）：有原檔就把它寫回去——原圖不比半截檔差（§11）；舊夜讀版跟著作廢。
+                    // 編碼失敗（頁檔沒被碰）不在這裡：舊的成品原封不動留著。
+                    val restoredOriginal = try {
+                        if (byteCopy) {
+                            restoreOriginalBytes(chapterDir, originalFile, img)
+                        } else {
+                            writeBack(chapterDir, img, original)
+                            true
+                        }
+                    } catch (rollback: Throwable) {
+                        if (rollback is VirtualMachineError) {
+                            if (rollback !== e) rollback.addSuppressed(e)
+                            throw rollback
+                        }
+                        if (rollback !== e) e.addSuppressed(rollback)
+                        false
+                    }
+                    if (restoredOriginal) {
+                        invalidateNightPage(matDir, name)
+                        TraceLog.log("page", "$name reRender write interrupted, original restored")
+                    } else if (previousOutput != null) {
+                        try {
+                            writeBackBytes(chapterDir, img, previousOutput)
+                            TraceLog.log("page", "$name reRender write interrupted, previous output restored")
+                        } catch (rollback: Throwable) {
+                            if (rollback is VirtualMachineError) {
+                                if (rollback !== e) rollback.addSuppressed(e)
+                                throw rollback
+                            }
+                            if (rollback !== e) e.addSuppressed(rollback)
+                        }
+                    }
                 }
                 throw e
             }
@@ -2862,7 +4034,9 @@ class PageTranslator(private val context: Context) {
             true
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) {
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
             logcat(LogPriority.WARN, e) { "重繪頁失敗 $name（跳過、保留原圖）" }
             false
         } finally {
@@ -2883,30 +4057,29 @@ class PageTranslator(private val context: Context) {
         val owned = mutableListOf<Bitmap>()
         try {
             val store = PartialPageStore.forUniFile(context, chapterDir, matDir)
-            val originalFile = matDir.findFile(journal.original.name) ?: return false
-            val originalBytes = readPageBytes(originalFile)
+            val originalFile = findChild(matDir, journal.original.name) ?: return false
+            val originalBytes = readableOriginalBytes(matDir, originalFile) ?: return false
             val rawMaskBytes = store.readRawMask(journal)
             val progress = OcrProgressCodec.decode(journal.progressPayload, journal.width, journal.height)
-            val canCopyOriginal = journal.original.provenance != PartialPageStore.OriginalProvenance.LEGACY_REENCODED ||
-                OriginalMaterial.extension(journal.pageName).equals("webp", ignoreCase = true)
-            val output = if (method == ORIGINAL_METHOD && canCopyOriginal) {
+            val showOriginal = method == ORIGINAL_METHOD || !progress.hasTranslatedRegions()
+            val output = if (showOriginal && journal.original.canRestoreBytesTo(journal.pageName)) {
                 originalBytes
             } else {
-                val original = BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size) ?: return false
+                val original = decodeByteArrayCapped(originalBytes) ?: return false
                 owned += original
-                if (method == ORIGINAL_METHOD) {
+                if (showOriginal) {
                     // Legacy material may be WebP while the visible page is PNG/JPEG. Preserve
                     // the actual source and encode a compatible visible page without promotion.
-                    encodePage(image.name, original)
+                    encodeStoredPage(chapterDir, image, original)
                 } else {
-                    val mask = BitmapFactory.decodeByteArray(rawMaskBytes, 0, rawMaskBytes.size) ?: return false
+                    val mask = decodeByteArrayCapped(rawMaskBytes) ?: return false
                     owned += mask
                     val regions = progress.toTextRegions()
                     val cleaned = checkNotNull(inpainter).inpaint(original, regions, mask)
                     owned += cleaned
                     val rendered = Renderer.render(cleaned, regions, checkNotNull(renderConfig), null)
                     owned += rendered
-                    encodePage(image.name, rendered)
+                    encodeStoredPage(chapterDir, image, rendered)
                 }
             }
             val coroutineContext = kotlinx.coroutines.currentCoroutineContext()
@@ -2928,19 +4101,23 @@ class PageTranslator(private val context: Context) {
 
     /** 讀 `.yakuyomi/<base>.json` → [PageMaterials]；缺檔/解析失敗回 null。 */
     private fun decodeMaterials(matDir: UniFile, base: String): PageMaterials? =
-        matDir.findFile("$base.json")?.let(::decodeMaterialsFile)
+        findChild(matDir, "$base.json")?.let { decodeMaterialsFile(matDir, it) }
 
     /** 讀一份完整素材 json 檔 → [PageMaterials]；解析失敗回 null。 */
-    private fun decodeMaterialsFile(f: UniFile): PageMaterials? {
-        return runCatching {
-            context.contentResolver.openInputStream(f.uri)?.use { input ->
-                val text = input.bufferedReader().readText()
-                // 容錯：舊版截斷 bug 可能留下「合法 json + 殘尾」→ 嚴格解析失敗時，截到根物件平衡結束再解一次（救回舊素材、免重翻）。
-                runCatching { MATERIALS_JSON.decodeFromString<PageMaterials>(text) }
-                    .getOrElse { MATERIALS_JSON.decodeFromString<PageMaterials>(trimToRootObject(text)) }
-            }
-        }.getOrNull()
+    private fun decodeMaterialsFile(matDir: UniFile, f: UniFile): PageMaterials? = try {
+        readBoundedText(matDir, f, MAX_MATERIALS_JSON_BYTES)?.let(::decodeMaterialsText)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
+
+    // Older providers can leave trailing bytes after an otherwise complete JSON object.
+    private fun decodeMaterialsText(text: String): PageMaterials? =
+        runCatchingNonFatal { MATERIALS_JSON.decodeFromString<PageMaterials>(text) }
+            ?: runCatchingNonFatal { MATERIALS_JSON.decodeFromString<PageMaterials>(trimToRootObject(text)) }
 
     /** 從字串頭掃出根 json 物件的平衡結束位置（避開字串內的括號），截掉之後殘尾。找不到平衡點則原樣回傳（交給上層判失敗）。 */
     private fun trimToRootObject(s: String): String {
@@ -2983,26 +4160,47 @@ class PageTranslator(private val context: Context) {
         expectBytes: Long? = null,
     ): Bitmap? {
         val opts = if (sample > 1) BitmapFactory.Options().apply { inSampleSize = sample } else null
+        val maskName = "$base$MASK_SUFFIX"
         if (expectBytes != null) {
-            val f = matDir.findFile("$base$MASK_SUFFIX") ?: return null
+            val f = findChild(matDir, maskName) ?: return null
             val len = f.length()
-            if (len != expectBytes) {
+            if (len != expectBytes || len > MAX_PAGE_BYTES) {
                 val line = "去字遮罩檔 ${len}B 與夜讀文字框檔記的 ${expectBytes}B 不同（遮罩被換過），不帶遮罩"
                 TraceLog.log("night", "$base $line")
                 logcat(LogPriority.WARN) { "夜讀頁 $base $line" }
                 return null
             }
-            return context.contentResolver.openInputStream(f.uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            val bytes = readPageBytes(matDir, f, allowDotFile = true)
+            if (bytes.size.toLong() != expectBytes) return null
+            return decodeByteArrayCapped(bytes, opts)
         }
-        matDir.findFile("$base$MASK_SUFFIX")?.let { f ->
-            context.contentResolver.openInputStream(f.uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-                ?.let { return it }
+        findChild(matDir, maskName)?.let { f ->
+            val bytes = readPageBytes(matDir, f, allowDotFile = true)
+            decodeByteArrayCapped(bytes, opts)?.let { return it }
         }
-        if (materials != null && materials.mask.isNotEmpty()) {
+        if (materials != null && materials.mask.isNotEmpty() && materials.mask.length <= MAX_MATERIALS_JSON_BYTES) {
             val bytes = Base64.decode(materials.mask, Base64.NO_WRAP)
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            return decodeByteArrayCapped(bytes, opts)
         }
         return null
+    }
+
+    private fun decodeByteArrayCapped(bytes: ByteArray, opts: BitmapFactory.Options? = null): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (PageSizeCap.check(bounds.outWidth, bounds.outHeight) !is PageSizeCap.Verdict.Ok) return null
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun readBoundedText(parent: UniFile, file: UniFile, maxBytes: Int, allowDotFile: Boolean = true): String? {
+        val expected = file.length()
+        if (expected > maxBytes) {
+            throw java.io.IOException("Sidecar exceeds maximum size ($maxBytes bytes)")
+        }
+        val input = openInput(parent, file, dotFile = allowDotFile) ?: return null
+        return input.use {
+            tachiyomi.source.local.LocalSource.readBoundedMetadataBytes(it, maxBytes)
+        }.toString(Charsets.UTF_8)
     }
 
     /**
@@ -3038,7 +4236,7 @@ class PageTranslator(private val context: Context) {
         newMethod: String,
     ) {
         var write: NightMaterialWrite? = null
-        runCatching {
+        try {
             write = beginNightMaterialWrite(chapterDir, matDir, page)
             val updated = materials.copy(method = newMethod)
             check(
@@ -3049,58 +4247,266 @@ class PageTranslator(private val context: Context) {
                 ),
             )
             write!!.committed()
-        }.onFailure {
-            NightSourceRevision.settleFailure(it) { write?.rollback() }
-            logcat(LogPriority.WARN, it) { "重繪後更新 method 失敗 $page（不影響已覆蓋的頁圖）" }
+        } catch (e: CancellationException) {
+            NightSourceRevision.settleFailure(e) { write?.rollback() }
+            throw e
+        } catch (e: Error) {
+            if (e !is VirtualMachineError) {
+                NightSourceRevision.settleFailure(e) { write?.rollback() }
+            }
+            throw e
+        } catch (e: Exception) {
+            NightSourceRevision.settleFailure(e) { write?.rollback() }
+            logcat(LogPriority.WARN, e) { "重繪後更新 method 失敗 $page（不影響已覆蓋的頁圖）" }
         }
     }
 
     /** 該章是否已翻：manifest 涵蓋所有現有圖頁（chapterDir＝鬆散資料夾或 CBZ 解壓後暫存夾）。 */
-    fun isChapterTranslated(chapterDir: UniFile): Boolean = runCatching {
-        val images = chapterDir.listFiles()
-            ?.filter { f -> f.isFile && (f.name?.substringAfterLast('.', "")?.lowercase() ?: "") in IMAGE_EXT }
-            ?.mapNotNull { it.name } ?: return@runCatching false
-        if (images.isEmpty()) return@runCatching false
-        val done = readDonePages(chapterDir)
-        if (!images.all { it in done }) return@runCatching false
-        images.all { name ->
-            runCatching { loadJournal(chapterDir, name, recover = false)?.complete != false }.getOrDefault(false)
+    fun isChapterTranslated(chapterDir: UniFile): Boolean = completedChapterSize(chapterDir) > 0
+
+    private fun completedChapterSize(chapterDir: UniFile, shouldStop: () -> Boolean = { false }): Int {
+        return try {
+            val images = unsortedChapterImages(chapterDir) { if (shouldStop()) return 0 }.all.mapNotNull { it.name }
+            if (shouldStop() || images.isEmpty() || !readDonePages(chapterDir).containsAll(images)) return 0
+            if (images.any { shouldStop() || loadJournal(chapterDir, it, recover = false)?.complete == false }) return 0
+            images.size
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            0
         }
-    }.getOrDefault(false)
+    }
+
+    /** Read-only menu eligibility. Restoration still validates the source under the page lock. */
+    fun hasChapterOriginal(chapter: UniFile): Boolean {
+        if (chapter.isDirectory) {
+            return unsortedChapterImages(chapter, requireUniqueMaterials = false).writable.any { page ->
+                val name = page.name ?: return@any false
+                try {
+                    readableOriginal(chapter, name) != null
+                } catch (_: IOException) {
+                    false
+                } catch (_: SecurityException) {
+                    false
+                }
+            }
+        }
+        return inspectArchivePages(chapter) { images, files, open ->
+            images.writable.any { page ->
+                val source = OriginalMaterial.resolve(page) { "$MATERIALS_DIR/$it" in files }
+                source != null && isReadableOriginal { open("$MATERIALS_DIR/${source.name}") }
+            }
+        }
+    }
+
+    /** A journal can supply the text, original and mask even when the optional material JSON is missing. */
+    fun hasChapterReRenderMaterials(chapter: UniFile): Boolean {
+        if (!chapter.isDirectory) {
+            return inspectArchivePages(chapter) { pages, files, open ->
+                hasSavedReRenderPage(pages.writable, files, open)
+            }
+        }
+        return try {
+            val materialsDir = LocalChapterStorage.findContainedDirectory(chapter, MATERIALS_DIR, allowDotFile = true)
+                ?: return false
+            val entries = reRenderFiles(materialsDir, "$MATERIALS_DIR/", allowDotFile = true)
+            if (entries.isEmpty()) return false
+            val images = translationPages(
+                reRenderFiles(chapter).keys,
+                nameOf = { it },
+                requireUniqueMaterials = false,
+                hasOriginal = { "$MATERIALS_DIR/${OriginalMaterial.exactName(it)}" in entries },
+            ) { name ->
+                val page = findChild(chapter, name, dotFile = false) ?: throw IOException("Missing chapter page")
+                readPageImageType(chapter, page)
+            }
+            hasSavedReRenderPage(images.writable, entries.keys) { path ->
+                entries[path]?.let { uri ->
+                    LocalChapterStorage.openUri(context, materialsDir, uri, allowDotFile = true)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun reRenderFiles(
+        directory: UniFile,
+        prefix: String = "",
+        allowDotFile: Boolean = false,
+    ): Map<String, Uri> {
+        val uri = directory.uri
+        if (DocumentsContract.isTreeUri(uri)) {
+            val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
+            try {
+                val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                    uri,
+                    DocumentsContract.getDocumentId(uri),
+                )
+                context.contentResolver.query(children, columns, null, null, null)?.use { cursor ->
+                    val id = cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+                    val name = cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+                    val type = cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+                    val files = mutableMapOf<String, Uri>()
+                    while (cursor.moveToNext()) {
+                        val mime = cursor.getString(type)
+                        if (mime.isNullOrEmpty() || cursor.isNull(name) || cursor.isNull(id)) return@use
+                        if (mime == Document.MIME_TYPE_DIR) continue
+                        val entryName = cursor.getString(name)
+                        if (!LocalSourcePath.isValidSegment(entryName, allowDotFile)) continue
+                        files[prefix + entryName] =
+                            DocumentsContract.buildDocumentUriUsingTree(uri, cursor.getString(id))
+                    }
+                    return files
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (denied: SecurityException) {
+                throw denied
+            } catch (_: Exception) {
+                // Some providers only expose type on an individual document.
+            }
+        }
+        return LocalChapterStorage.listContainedFiles(directory, allowDotFile).orEmpty().mapNotNull { file ->
+            file.name?.let { prefix + it to file.uri }
+        }.toMap()
+    }
+
+    private fun hasSavedReRenderPage(
+        images: Collection<String>,
+        files: Set<String>,
+        open: (String) -> InputStream?,
+    ): Boolean {
+        val io = ArchiveTranslationState.ReadOnlyIo(files, open)
+        val materials = io.materialNames()
+        if (materials.isEmpty() || CapturedSourceStore(io).pendingPages().isNotEmpty()) return false
+        val stateForPage = PartialPageStore(io).indexedStateInfo()
+        return images.any { page ->
+            if (OriginalMaterial.resolve(page, materials) == null) return@any false
+            try {
+                val state = stateForPage(page)
+                if (state != null) {
+                    state.original.name in materials && state.rawMaskSnapshotName in materials &&
+                        state.outputSnapshotName in materials
+                } else {
+                    val json = io.readMaterial(NightTextBoxes.materialsJsonName(page), MAX_PAGE_BYTES)
+                        ?: return@any false
+                    val saved = decodeMaterialsText(json.toString(Charsets.UTF_8)) ?: return@any false
+                    saved.mask.isNotEmpty() || OriginalMaterial.base(page) + MASK_SUFFIX in materials
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
 
     /** ZIP/CBZ uses the same verified manifest and complete page coverage as loose chapters. */
-    fun isArchiveTranslated(archive: UniFile): Boolean = runCatching {
+    fun isArchiveTranslated(archive: UniFile): Boolean = inspectArchivePages(archive) { pages, files, open ->
+        ArchiveTranslationState.isComplete(pages.all.toSet(), files, open)
+    }
+
+    private fun inspectArchivePages(
+        archive: UniFile,
+        inspect: (ChapterPages<String>, Set<String>, (String) -> InputStream?) -> Boolean,
+    ): Boolean = try {
         archive.archiveReader(context).use { reader ->
-            val entries = reader.useEntries { sequence ->
-                sequence.take(SafeArchiveRewrite.MAX_ENTRIES + 1).map { it.name to it.isFile }.toList()
+            val entries = mutableListOf<Pair<String, Boolean>>()
+            val imagesByHeader = HashMap<String, ImageUtil.ImageType>()
+            var probes = 0
+            reader.forEachEntry(SafeArchiveRewrite.MAX_ENTRIES) { entry, open ->
+                val name = entry.name
+                entries += name to entry.isFile
+                if (entry.isFile && !isReaderPageImageName(name) &&
+                    LocalSourcePath.isValidSegment(name, allowDotFile = false)
+                ) {
+                    if (++probes >
+                        ArchiveReader.MAX_IMAGE_PROBES
+                    ) {
+                        throw IOException("Archive image probe limit exceeded")
+                    }
+                    open().use(ImageUtil::readImageType)?.let { imagesByHeader[name] = it }
+                }
             }
             SafeArchiveRewrite.validateEntries(entries)
-            val names = entries.filter { it.second }.map { it.first }
-            val images = names.filter { name ->
-                '/' !in name && name.substringAfterLast('.').lowercase() in IMAGE_EXT
-            }
-            if (images.isEmpty()) return@use false
-            ArchiveTranslationState.isComplete(images.toSet(), names.toSet(), reader::getInputStream)
+            val names = entries.filter { it.second }.mapTo(HashSet()) { it.first }
+            val images = translationPages(
+                names,
+                nameOf = { it },
+                hasOriginal = { "$MATERIALS_DIR/${OriginalMaterial.exactName(it)}" in names },
+                imageType = imagesByHeader::get,
+            )
+            inspect(images, names, reader::getInputStream)
         }
-    }.getOrDefault(false)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun listCaptureAndPartialMaterialNames(
+        chapterDir: UniFile,
+        matDir: UniFile,
+    ): Pair<Set<String>, Set<String>> {
+        LocalChapterStorage.requireContainedDirectory(
+            chapterDir,
+            matDir,
+            expectedName = matDir.name,
+            allowDotFile = true,
+            message = "Invalid translation materials directory",
+        )
+        val listed = LocalChapterStorage.listContainedFileNames(
+            matDir,
+            allowDotFile = true,
+            nameFilter = { it.startsWith("capture-") || it.startsWith("partial-") },
+            onUnnamed = { throw IOException("Capture material has no name") },
+        ) ?: throw IOException("Cannot list translation materials")
+        if (listed.isEmpty()) return emptySet<String>() to emptySet()
+        val captureNames = LinkedHashSet<String>()
+        val partialNames = LinkedHashSet<String>()
+        for (name in listed) {
+            if (name.startsWith("capture-")) captureNames += name
+            if (name.startsWith("partial-")) partialNames += name
+        }
+        return captureNames to partialNames
+    }
 
     /** Authoritative processing state: unreadable storage cannot authorize inference or replacement. */
-    private fun readDonePages(chapterDir: UniFile): Set<String> {
-        check(capturedStore(chapterDir)?.pendingPages().isNullOrEmpty()) {
+    @JvmOverloads
+    private fun readDonePages(
+        chapterDir: UniFile,
+        preloadedMaterials: Pair<UniFile, Pair<Set<String>, Set<String>>>? = null,
+    ): Set<String> {
+        val matDir = preloadedMaterials?.first ?: existingMaterialsDir(chapterDir)
+        val (captureNames, partialNames) = preloadedMaterials?.second
+            ?: matDir?.let { listCaptureAndPartialMaterialNames(chapterDir, it) }
+            ?: (null to null)
+        check(
+            matDir?.let {
+                CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, it))
+                    .pendingPages(captureNames)
+            }.isNullOrEmpty(),
+        ) {
             "Captured source recovery is required before reading completion"
         }
         val legacy = CompletionManifestCodec.resolve(readManifestFiles(chapterDir))
-        return partialStore(chapterDir)?.applyDoneOverlay(legacy) ?: legacy
+        return matDir?.let {
+            PartialPageStore.forUniFile(context, chapterDir, it).applyDoneOverlay(legacy, partialNames)
+        } ?: legacy
     }
 
     private fun readManifestFiles(chapterDir: UniFile): Map<String, ByteArray> = synchronized(manifestSnapshotLock) {
+        LocalChapterStorage.requireDirectory(chapterDir, "Invalid translation chapter directory")
         val files = (chapterDir.listFiles() ?: throw java.io.IOException("Cannot list translation manifests")).filter {
             it.name?.let { name ->
                 name == MARKER || name == CompletionManifestCodec.PREVIOUS || CompletionManifestCodec.isCheckpoint(name)
             } == true && it.isFile
         }
         val readable = files.mapNotNull { file ->
-            readManifestBytes(file)?.let { file.name!! to it }
+            readManifestBytes(chapterDir, file)?.let { file.name!! to it }
         }.toMap()
         if (files.isNotEmpty() && !CompletionManifestCodec.hasUsableSnapshot(readable)) {
             throw java.io.IOException("No usable translation completion snapshot")
@@ -3108,21 +4514,25 @@ class PageTranslator(private val context: Context) {
         readable
     }
 
-    private fun readManifestBytes(file: UniFile): ByteArray? {
+    private fun readManifestBytes(chapterDir: UniFile, file: UniFile): ByteArray? {
         if (!file.isFile) throw java.io.IOException("Translation manifest is no longer a file")
-        val input = context.contentResolver.openInputStream(file.uri)
-            ?: throw java.io.IOException("Cannot open translation manifest")
+        val input = openInput(chapterDir, file) ?: throw java.io.IOException("Cannot open translation manifest")
         // Oversized/corrupt bytes remain codec failures; an I/O failure must not look like absence.
         return input.use(CompletionManifestCodec::read)
     }
 
     /** 覆寫 manifest（每頁成功後叫一次；小檔、相對翻譯耗時可忽略，給中斷後 resume）。只給 [commitManifest] 用。 */
-    private fun writeManifest(chapterDir: UniFile, done: Set<String>) = synchronized(manifestSnapshotLock) {
+    @JvmOverloads
+    private fun writeManifest(
+        chapterDir: UniFile,
+        done: Set<String>,
+        preloadedInitialFiles: Map<String, ByteArray>? = null,
+    ) = synchronized(manifestSnapshotLock) {
         CompletionManifestStore(
             readFiles = { readManifestFiles(chapterDir) },
             write = { name, bytes -> writeExactNamed(chapterDir, name, bytes) },
-            delete = { name -> deleteFileOnly(chapterDir.findFile(name), name) },
-        ).commit(done)
+            delete = { name -> deleteFileOnly(chapterDir, chapterDir.findFile(name), name) },
+        ).commit(done, preloadedInitialFiles)
     }
 
     /**
@@ -3134,10 +4544,23 @@ class PageTranslator(private val context: Context) {
      */
     private suspend fun commitManifest(chapterDir: UniFile, known: Set<String>): Set<String> =
         manifestMutex.withLock {
-            val merged = (readDonePages(chapterDir) + known).let { pages ->
-                partialStore(chapterDir)?.applyDoneOverlay(pages) ?: pages
+            val matDir = existingMaterialsDir(chapterDir)
+            val (captureNames, partialNames) = matDir?.let { listCaptureAndPartialMaterialNames(chapterDir, it) }
+                ?: (null to null)
+            check(
+                matDir?.let {
+                    CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, it))
+                        .pendingPages(captureNames)
+                }.isNullOrEmpty(),
+            ) {
+                "Captured source recovery is required before reading completion"
             }
-            writeManifest(chapterDir, merged)
+            val initialManifestFiles = readManifestFiles(chapterDir)
+            val legacy = CompletionManifestCodec.resolve(initialManifestFiles)
+            val merged = matDir?.let {
+                PartialPageStore.forUniFile(context, chapterDir, it).applyDoneOverlay(legacy + known, partialNames)
+            } ?: (legacy + known)
+            writeManifest(chapterDir, merged, initialManifestFiles)
             merged
         }
 
@@ -3168,7 +4591,7 @@ class PageTranslator(private val context: Context) {
             }
             WriteBackFormat.JPEG -> Bitmap.CompressFormat.JPEG
         }
-        if (format == WriteBackFormat.PNG && bmp.hasAlpha() && runCatching { isOpaque(bmp) }.getOrDefault(false)) {
+        if (format == WriteBackFormat.PNG && bmp.hasAlpha() && (runCatchingNonFatal { isOpaque(bmp) } ?: false)) {
             bmp.setHasAlpha(false)
         }
         var jpegPaper: Bitmap? = null
@@ -3209,24 +4632,23 @@ class PageTranslator(private val context: Context) {
         name: String,
     ): Boolean {
         val (original, byteCopy) = findOriginalMaterial(matDir, name) ?: return false
-        val decoded = decodePageCapped(original) as? PageDecode.Ok ?: return false
+        val decoded = decodePageCapped(matDir, original, allowDotFile = true) as? PageDecode.Ok ?: return false
         try {
-            val sourceBytes = readPageBytes(original)
+            val sourceBytes = readPageBytes(matDir, original, allowDotFile = true)
             check(PartialPageStore.sha256(sourceBytes) == decoded.sha256) { "Original changed during recovery" }
-            val replacement = if (byteCopy) sourceBytes else encodePage(name, decoded.bitmap)
-            val previousOutput = readPageBytes(page)
+            val replacement = if (byteCopy) sourceBytes else encodeStoredPage(chapterDir, page, decoded.bitmap)
+            val previousOutput = readPageBytes(chapterDir, page, allowDotFile = false)
             val operationContext = kotlinx.coroutines.currentCoroutineContext()
             operationContext.ensureActive()
             writeBackOrRestore(
                 chapterDir,
                 page,
-                decoded.bitmap,
                 SavedOriginal(original, null),
                 previousOutput,
                 replacement,
             ) {
                 operationContext.ensureActive()
-                check(PartialPageStore.sha256(readPageBytes(original)) == decoded.sha256) {
+                check(PartialPageStore.sha256(readPageBytes(matDir, original, allowDotFile = true)) == decoded.sha256) {
                     "Original changed during recovery"
                 }
             }
@@ -3237,36 +4659,77 @@ class PageTranslator(private val context: Context) {
         }
     }
 
+    private fun encodeStoredPage(chapter: UniFile, page: UniFile, bitmap: Bitmap): ByteArray {
+        val name = checkNotNull(page.name)
+        if (isReaderPageImageName(name)) return encodePage(name, bitmap)
+        // The exact original remains authoritative after a render or interrupted display write.
+        val materials = existingMaterialsDir(chapter)
+        val original = materials?.let { findChild(it, OriginalMaterial.exactName(name)) }
+        val input = if (original == null) openInput(chapter, page, dotFile = false) else openInput(materials, original)
+        val type = input?.use(ImageUtil::readImageType)?.takeIf { it.extension in IMAGE_EXT }
+            ?: throw IOException("Cannot identify a supported page format")
+        return encodePage("$name.${type.extension}", bitmap)
+    }
+
     private fun writeBack(chapter: UniFile, file: UniFile, bmp: Bitmap) = writeBackBytes(
         chapter,
         file,
-        encodePage(file.name, bmp),
+        encodeStoredPage(chapter, file, bmp),
     )
 
-    private fun writeBackBytes(chapter: UniFile, file: UniFile, encoded: ByteArray) {
+    private fun writeBackBytes(
+        chapter: UniFile,
+        file: UniFile,
+        encoded: ByteArray,
+        preloadedCaptureFiles: Map<String, UniFile>? = null,
+    ) {
+        val pageName = checkNotNull(file.name)
+        LocalChapterStorage.requireContainedFile(chapter, file, pageName)
         val materials = materialsDir(chapter) ?: throw java.io.IOException("Cannot fence page replacement")
-        val mutation = NightSourceRevision.begin(context, chapter, materials, checkNotNull(file.name))
+        val mutation = NightSourceRevision.begin(
+            context,
+            chapter,
+            materials,
+            pageName,
+            preloadedCaptureFiles = preloadedCaptureFiles,
+        )
         try {
             // Never fall back to a non-truncating SAF stream; opening can itself truncate then fail.
-            val os = openTruncating(file) ?: throw java.io.IOException("Cannot open page for replacement")
+            val os = openTruncating(chapter, file, expectedName = pageName, allowDotFile = false)
+                ?: throw java.io.IOException("Cannot open page for replacement")
             os.use { it.write(encoded) }
             check(file.length() == encoded.size.toLong()) { "Page replacement length mismatch" }
-            check(readPageBytes(file).contentEquals(encoded)) { "Page replacement readback mismatch" }
+            check(readPageBytes(chapter, file, allowDotFile = false).contentEquals(encoded)) {
+                "Page replacement readback mismatch"
+            }
             mutation.committed()
         } catch (t: Throwable) {
-            throw PageWriteInterrupted("頁檔寫到一半失敗 ${file.name}", t)
+            if (t is CancellationException || t is Error) throw t
+            throw PageWriteInterrupted("頁檔寫到一半失敗 $pageName", t)
         }
     }
+
+    internal fun writePageBytesForTest(chapter: UniFile, file: UniFile, encoded: ByteArray) =
+        writeBackBytes(chapter, file, encoded)
 
     /** [writeBack] 開了頁檔之後才失敗（頁檔可能已被截斷或只寫了一半）。 */
     private class PageWriteInterrupted(message: String, cause: Throwable) : java.io.IOException(message, cause)
 
-    /** 每個像素的 alpha 都是 255（一列一列讀，不另配整張的陣列）。 */
+    /** 每個像素的 alpha 都是 255（分塊批次讀，不另配整張的陣列）。 */
     private fun isOpaque(bmp: Bitmap): Boolean {
-        val row = IntArray(bmp.width)
-        for (y in 0 until bmp.height) {
-            bmp.getPixels(row, 0, bmp.width, 0, y, bmp.width, 1)
-            for (p in row) if (p ushr 24 != 0xFF) return false
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return true
+        val rowsPerChunk = maxOf(1, minOf(64, 65_536 / w))
+        val buf = IntArray(w * minOf(rowsPerChunk, h))
+        var y = 0
+        while (y < h) {
+            val rows = minOf(rowsPerChunk, h - y)
+            bmp.getPixels(buf, 0, w, 0, y, w, rows)
+            for (i in 0 until w * rows) {
+                if (buf[i] ushr 24 != 0xFF) return false
+            }
+            y += rows
         }
         return true
     }
@@ -3280,31 +4743,36 @@ class PageTranslator(private val context: Context) {
     private fun writeBackOrRestore(
         chapter: UniFile,
         page: UniFile,
-        bmp: Bitmap,
         saved: SavedOriginal?,
         previousOutputBytes: ByteArray,
-        encodedOverride: ByteArray? = null,
+        encoded: ByteArray,
+        preloadedCaptureFiles: Map<String, UniFile>? = null,
         afterWrite: () -> Unit = {},
     ) {
         checkNotNull(saved) {
             "Cannot preserve the original page. Translation was not saved; check storage access and free space."
         }
         try {
-            if (encodedOverride ==
-                null
-            ) {
-                writeBack(chapter, page, bmp)
-            } else {
-                writeBackBytes(chapter, page, encodedOverride)
-            }
+            writeBackBytes(chapter, page, encoded, preloadedCaptureFiles)
             afterWrite()
         } catch (t: Throwable) {
-            val restored = runCatching {
-                writeBackBytes(chapter, page, previousOutputBytes)
-            }.isSuccess
+            if (t is VirtualMachineError) throw t
+            val restored = try {
+                writeBackBytes(chapter, page, previousOutputBytes, preloadedCaptureFiles)
+                true
+            } catch (rollback: Throwable) {
+                if (rollback is VirtualMachineError) {
+                    if (rollback !== t) rollback.addSuppressed(t)
+                    throw rollback
+                }
+                if (rollback !== t) t.addSuppressed(rollback)
+                false
+            }
             if (restored) {
                 TraceLog.log("page", "${page.name} writeBack failed, previous output restored")
-                deleteFileOnly(saved.marker, OriginalMaterial.inflightName(page.name.orEmpty()))
+                findMaterialsDir(chapter)?.let { matDir ->
+                    deleteFileOnly(matDir, saved.marker, OriginalMaterial.inflightName(page.name.orEmpty()))
+                }
             }
             throw t
         }
@@ -3316,7 +4784,10 @@ class PageTranslator(private val context: Context) {
 
         class TooLarge(val width: Int, val height: Int, val sha256: String, val length: Long) : PageDecode
 
-        class Unreadable(val reason: String) : PageDecode
+        class Unreadable(
+            val reason: String,
+            val failureCode: TranslationFailureCode = TranslationFailureCode.IMAGE_READ,
+        ) : PageDecode
     }
 
     /**
@@ -3325,18 +4796,32 @@ class PageTranslator(private val context: Context) {
      * （沒解碼）；讀不出尺寸、串流開不了、解不出來 → [PageDecode.Unreadable]（帶原因）。一般例外（IO／權限）收成 Unreadable；
      * Error（OOM 等）照拋，呼叫端自己隔離。
      */
-    private fun decodePageCapped(f: UniFile): PageDecode {
+    private fun decodePageCapped(
+        parent: UniFile,
+        f: UniFile,
+        allowDotFile: Boolean,
+        forTranslation: Boolean = false,
+    ): PageDecode {
         val bytes = try {
-            readPageBytes(f)
+            readPageBytes(parent, f, allowDotFile)
         } catch (failure: Exception) {
             return PageDecode.Unreadable(
                 "Cannot read bounded page: ${failure.javaClass.simpleName}: ${failure.message}",
+            )
+        }
+        if (forTranslation && isReaderOnlyImage(bytes)) {
+            return PageDecode.Unreadable(
+                "Unsupported translation image format",
+                TranslationFailureCode.UNSUPPORTED_PAGE_FORMAT,
             )
         }
         // The cap probe and fingerprint use the same encoded bytes. Oversized pages allocate no
         // pixels, but still need a bounded digest before a skip can truthfully complete this file.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (!OriginalImageIntegrity.isIntact(bounds.outMimeType, bytes.size) { bytes.inputStream() }) {
+            return PageDecode.Unreadable("Damaged ${bounds.outMimeType} page")
+        }
         return when (val dimensions = PageSizeCap.check(bounds.outWidth, bounds.outHeight)) {
             is PageSizeCap.Verdict.TooLarge -> PageDecode.TooLarge(
                 dimensions.width,
@@ -3351,12 +4836,13 @@ class PageTranslator(private val context: Context) {
         }
     }
 
-    private fun readPageBytes(file: UniFile): ByteArray {
-        check(file.isFile) { "Page material is not a file" }
-        check(file.length() <= MAX_PAGE_BYTES) { "Page material exceeds storage bound" }
-        val input =
-            context.contentResolver.openInputStream(file.uri) ?: throw java.io.IOException("Cannot read page material")
+    private fun isReaderOnlyImage(bytes: ByteArray): Boolean =
+        ImageUtil.findImageType(bytes.inputStream())?.let { it.extension !in IMAGE_EXT } == true
+
+    private fun readPageBytes(parent: UniFile, file: UniFile, allowDotFile: Boolean): ByteArray {
+        val input = openInput(parent, file, allowDotFile) ?: throw java.io.IOException("Cannot read page material")
         return input.use { stream ->
+            check(file.length() <= MAX_PAGE_BYTES) { "Page material exceeds storage bound" }
             val output = java.io.ByteArrayOutputStream()
             val buffer = ByteArray(8192)
             while (true) {
@@ -3369,96 +4855,164 @@ class PageTranslator(private val context: Context) {
         }
     }
 
-    private fun encodeRawMask(mask: Bitmap): ByteArray = binarizeMask(mask).let { binary ->
-        try {
-            java.io.ByteArrayOutputStream().use { output ->
-                check(binary.compress(Bitmap.CompressFormat.PNG, 100, output)) { "Cannot encode original OCR mask" }
-                output.toByteArray().also { check(it.size <= MAX_PAGE_BYTES) { "OCR mask exceeds storage bound" } }
-            }
-        } finally {
-            binary.recycle()
+    private fun encodeRawMask(mask: Bitmap): ByteArray =
+        BinaryMaskPngEncoder.encode(mask).also {
+            check(it.size <= MAX_PAGE_BYTES) { "OCR mask exceeds storage bound" }
         }
-    }
 
     /**
      * reader 單頁路徑把一頁的失敗原因寫進該話錯誤檔（[ERRORS_FILE]，行格式同佇列：`<頁名>\t<原因>`）：同頁舊的翻譯錯誤行換成
-     * 這行，別頁的行與夜讀行原樣保留。整章也逐頁更新，不在章末用舊結果取代較新的診斷。best-effort：失敗只記 log。
+     * 這行，別頁的行與夜讀行原樣保留。明確的 typed 原因加在第三欄，legacy 的原因與兩欄格式不變。
+     * 整章也逐頁更新，不在章末用舊結果取代較新的診斷。best-effort：失敗只記 log。
      */
-    private suspend fun recordSinglePageError(chapterDir: UniFile, pageName: String, reason: String) {
-        runCatching {
+    private suspend fun recordSinglePageError(
+        chapterDir: UniFile,
+        pageName: String,
+        reason: String,
+        diagnosticCode: TranslationFailureCode? = null,
+    ) {
+        // The page prefix and legacy reason stay unchanged; only explicit typed metadata is appended.
+        val safePage = sanitizeErrorField(pageName)
+        val safeReason = sanitizeErrorField(reason).ifEmpty { "Translation failed" }
+        val diagnostic = diagnosticCode?.let { "$safeReason\t[failure=${it.wireValue}]" } ?: safeReason
+        try {
             withContext(NonCancellable) {
                 manifestMutex.withLock {
-                    val kept = readErrorLinesForUpdate(chapterDir).filterNot { it.startsWith("$pageName\t") }
-                    check(
-                        overwriteBytes(
-                            chapterDir,
-                            ERRORS_FILE,
-                            (kept + "$pageName\t$reason").joinToString("\n").toByteArray(),
-                        ),
-                    ) { "Cannot record page diagnostic" }
+                    synchronized(errorsFileLock) {
+                        val kept = readErrorLinesForUpdate(chapterDir).filterNot { it.startsWith("$safePage\t") }
+                        check(
+                            overwriteBytes(
+                                chapterDir,
+                                ERRORS_FILE,
+                                (kept + "$safePage\t$diagnostic").joinToString("\n").toByteArray(),
+                            ),
+                        ) { "Cannot record page diagnostic" }
+                    }
                 }
             }
-        }.onFailure { logcat(LogPriority.WARN, it) { "寫翻譯錯誤檔失敗 ${chapterDir.name}" } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "寫翻譯錯誤檔失敗 ${chapterDir.name}" }
+        }
     }
+
+    internal suspend fun recordSinglePageErrorForTest(
+        chapterDir: UniFile,
+        pageName: String,
+        reason: String,
+        diagnosticCode: TranslationFailureCode? = null,
+    ) = recordSinglePageError(chapterDir, pageName, reason, diagnosticCode)
+
+    internal suspend fun writeNightErrorsForTest(chapterDir: UniFile, nightErrors: List<String>) =
+        writeNightErrors(chapterDir, nightErrors)
+
+    internal suspend fun recordMaterialsWarningForTest(chapterDir: UniFile, warning: String) =
+        recordMaterialsWarning(chapterDir, warning)
+
+    internal suspend fun clearCompletedPageErrorForTest(chapterDir: UniFile, pageName: String) =
+        clearCompletedPageErrorLocked(chapterDir, pageName)
+
+    internal fun decodeMaterialsFileForTest(matDir: UniFile, file: UniFile): PageMaterials? =
+        decodeMaterialsFile(matDir, file)
+
+    internal fun readNightBoxesForTest(matDir: UniFile, file: UniFile, pageFileName: String): NightTextBoxes.Boxes? =
+        readNightBoxes(matDir, file, pageFileName)
 
     /** Materials warnings have no page owner; a later chapter cannot prove an old warning resolved. */
     private suspend fun recordMaterialsWarning(chapterDir: UniFile, warning: String) {
-        runCatching {
+        val safeWarning = sanitizeErrorField(warning)
+        if (safeWarning.isEmpty()) return
+        try {
             withContext(NonCancellable) {
                 manifestMutex.withLock {
-                    val existing = readErrorLinesForUpdate(chapterDir)
-                    val line = "(materials)\t$warning"
-                    if (line !in existing) {
-                        check(
-                            overwriteBytes(chapterDir, ERRORS_FILE, (existing + line).joinToString("\n").toByteArray()),
-                        ) {
-                            "Cannot record materials diagnostic"
+                    synchronized(errorsFileLock) {
+                        val existing = readErrorLinesForUpdate(chapterDir)
+                        val line = "(materials)\t$safeWarning"
+                        if (line !in existing) {
+                            check(
+                                overwriteBytes(
+                                    chapterDir,
+                                    ERRORS_FILE,
+                                    (existing + line).joinToString("\n").toByteArray(),
+                                ),
+                            ) {
+                                "Cannot record materials diagnostic"
+                            }
                         }
                     }
                 }
             }
-        }.onFailure { logcat(LogPriority.WARN, it) { "Cannot record materials diagnostic ${chapterDir.name}" } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Cannot record materials diagnostic ${chapterDir.name}" }
+        }
     }
 
     /** Caller holds the page lock, before returning a newly committed success to the reader. */
     private suspend fun clearCompletedPageErrorLocked(chapterDir: UniFile, pageName: String) {
-        runCatching {
+        val safePage = sanitizeErrorField(pageName)
+        try {
             manifestMutex.withLock {
-                val file = chapterDir.findFile(ERRORS_FILE) ?: return@withLock
-                check(file.isFile && file.name == ERRORS_FILE) { "Invalid translation error file" }
-                // Unlike the display-only reader, a failed read cannot authorize deleting a file
-                // whose other-page/night/materials diagnostics are unknown.
-                val lines = context.contentResolver.openInputStream(file.uri)?.use {
-                    it.bufferedReader().readLines()
-                } ?: throw java.io.IOException("Cannot read translation error file")
-                val kept = lines.filterNot { it.startsWith("$pageName\t") }
-                if (kept.size == lines.size) return@withLock
+                val (file, kept) = synchronized(errorsFileLock) {
+                    val existingFile = LocalChapterStorage.findExistingFileStrict(
+                        chapterDir,
+                        ERRORS_FILE,
+                        true,
+                        "Invalid translation error file",
+                    ) ?: return@synchronized null
+                    // Unlike the display-only reader, a failed read cannot authorize deleting a file
+                    // whose other-page/night/materials diagnostics are unknown.
+                    val text = readBoundedText(chapterDir, existingFile, MAX_SIDECAR_TEXT_BYTES)
+                        ?: throw java.io.IOException("Cannot read translation error file")
+                    val lines = text.lineSequence().toList()
+                    val filtered = lines.filterNot { it.startsWith("$safePage\t") }
+                    if (filtered.size == lines.size) return@synchronized null
+                    existingFile to filtered
+                } ?: return@withLock
                 // Only re-read large image/mask snapshots when this page has a diagnostic to clear.
                 // Pending or damaged journals must never inherit a legacy completed checkpoint.
                 val journal = loadJournal(chapterDir, pageName, recover = false)
                 if (journal?.complete == false || (journal == null && pageName !in readDonePages(chapterDir))) {
                     return@withLock
                 }
-                if (kept.all { it.isBlank() }) {
-                    check(deleteFileOnly(file, ERRORS_FILE)) { "Cannot remove resolved translation error file" }
-                } else {
-                    check(overwriteBytes(chapterDir, ERRORS_FILE, kept.joinToString("\n").toByteArray())) {
-                        "Cannot remove resolved page diagnostic"
+                synchronized(errorsFileLock) {
+                    if (kept.all { it.isBlank() }) {
+                        check(deleteFileOnly(chapterDir, file, ERRORS_FILE)) {
+                            "Cannot remove resolved translation error file"
+                        }
+                    } else {
+                        check(overwriteBytes(chapterDir, ERRORS_FILE, kept.joinToString("\n").toByteArray())) {
+                            "Cannot remove resolved page diagnostic"
+                        }
                     }
                 }
             }
-        }.onFailure { logcat(LogPriority.WARN, it) { "Cannot clear resolved translation error ${chapterDir.name}" } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Error) {
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Cannot clear resolved translation error ${chapterDir.name}" }
+        }
     }
 
     /** Missing diagnostics are empty; unreadable diagnostics cannot authorize overwriting other owners. */
     private fun readErrorLinesForUpdate(chapterDir: UniFile): List<String> {
-        val file = chapterDir.findFile(ERRORS_FILE) ?: return emptyList()
-        check(file.isFile && file.name == ERRORS_FILE) { "Invalid translation error file" }
-        return (
-            context.contentResolver.openInputStream(file.uri)?.use { it.bufferedReader().readLines() }
-                ?: throw java.io.IOException("Cannot read translation error file")
-            )
-            .filter { it.isNotBlank() }
+        val file = LocalChapterStorage.findExistingFileStrict(
+            chapterDir,
+            ERRORS_FILE,
+            true,
+            "Invalid translation error file",
+        ) ?: return emptyList()
+        val text = readBoundedText(chapterDir, file, MAX_SIDECAR_TEXT_BYTES)
+            ?: throw java.io.IOException("Cannot read translation error file")
+        return text.lineSequence().filter { it.isNotBlank() }.toList()
     }
 
     /**
@@ -3472,18 +5026,23 @@ class PageTranslator(private val context: Context) {
      * @return false＝記號與原檔都在但寫不回頁檔（呼叫端這輪不要碰這頁；記號留著下次再試）。其餘 true。
      */
     private fun recoverInterrupted(chapterDir: UniFile, pageFile: UniFile, name: String): Boolean {
-        val matDir = chapterDir.findFile(MATERIALS_DIR) ?: return true
-        val marker = matDir.findFile(OriginalMaterial.inflightName(name)) ?: return true
-        // UniFile.delete may recursively delete directories. A directory at this reserved name
-        // is not our recovery marker and must neither be removed nor treated as a usable journal.
-        if (!marker.isFile) {
+        if (!LocalChapterStorage.isContainedFile(chapterDir, pageFile, name)) return false
+        val matDir = try {
+            existingMaterialsDir(chapterDir)
+        } catch (_: IOException) {
+            return false
+        } ?: return true
+        val markerName = OriginalMaterial.inflightName(name)
+        val marker = try {
+            LocalChapterStorage.findExistingFileStrict(matDir, markerName, true, "Invalid recovery marker")
+        } catch (_: IOException) {
             logcat(LogPriority.WARN) { "Invalid recovery marker for $name; page will not be replaced" }
             return false
-        }
-        val original = matDir.findFile(OriginalMaterial.exactName(name))?.takeIf { it.isFile }
+        } ?: return true
+        val original = findChild(matDir, OriginalMaterial.exactName(name))
         val hasOriginal = original != null
         if (!OriginalMaterial.shouldRecover(inManifest = false, hasMarker = true, hasExactOriginal = hasOriginal)) {
-            deleteFileOnly(marker, OriginalMaterial.inflightName(name)) // 記號在、原檔不在：沒東西可寫回
+            deleteFileOnly(matDir, marker, markerName) // 記號在、原檔不在：沒東西可寫回
             return true
         }
         if (!restoreOriginalBytes(chapterDir, original!!, pageFile)) {
@@ -3492,7 +5051,7 @@ class PageTranslator(private val context: Context) {
             return false
         }
         TraceLog.log("page", "$name interrupted overwrite: original restored")
-        deleteFileOnly(marker, OriginalMaterial.inflightName(name))
+        deleteFileOnly(matDir, marker, markerName)
         return true
     }
 
@@ -3503,11 +5062,11 @@ class PageTranslator(private val context: Context) {
      * replacement look identical. Reject before inference instead of replacing a preserved original.
      */
     private fun ownOutputOriginal(chapterDir: UniFile, pageFile: UniFile, name: String): UniFile? {
-        val matDir = chapterDir.findFile(MATERIALS_DIR) ?: return null
+        val matDir = existingMaterialsDir(chapterDir) ?: return null
         val (original, _) = findOriginalMaterial(matDir, name) ?: return null
         // Exact originals are mandatory; optional OCR materials may be disabled or fail to save.
         // Missing optional JSON must never cause a translated page to replace its own original.
-        val json = matDir.findFile(NightTextBoxes.materialsJsonName(name))?.takeIf { it.isFile } ?: return original
+        val json = findChild(matDir, NightTextBoxes.materialsJsonName(name)) ?: return original
         val own = OriginalMaterial.pageIsOwnOutput(
             inManifest = true,
             hasOriginal = true,
@@ -3515,9 +5074,7 @@ class PageTranslator(private val context: Context) {
             jsonMtime = json.lastModified(),
         )
         if (!own) {
-            throw java.io.IOException(
-                "Cannot establish original ownership from stale materials; existing page, original and completion were preserved",
-            )
+            throw StaleMaterialsOwnershipException()
         }
         return original
     }
@@ -3532,30 +5089,51 @@ class PageTranslator(private val context: Context) {
      *    重壓的 zip 沒 marker → isChapterTranslated=false → 整章誤判失敗（翻好卻變紅）。
      * best-effort：開不了回 null。
      */
-    private fun openTruncating(f: UniFile): java.io.OutputStream? {
-        if (!f.isFile) return null
-        return if (f.uri.scheme ==
-            "file"
-        ) {
-            f.openOutputStream()
-        } else {
-            context.contentResolver.openOutputStream(f.uri, "wt")
-        }
-    }
+    private fun openInput(dir: UniFile, file: UniFile, dotFile: Boolean = true): InputStream? =
+        LocalChapterStorage.openInputStream(context, dir, file, file.name, dotFile)
+
+    private fun findChild(dir: UniFile, name: String, dotFile: Boolean = true): UniFile? =
+        LocalChapterStorage.findContainedFile(dir, name, dotFile)
+
+    private fun findMaterialsDir(chapterDir: UniFile): UniFile? =
+        LocalChapterStorage.findContainedDirectory(chapterDir, MATERIALS_DIR, allowDotFile = true)
+
+    private fun existingMaterialsDir(chapterDir: UniFile): UniFile? =
+        LocalChapterStorage.findExistingDirectoryStrict(chapterDir, MATERIALS_DIR, true, "Invalid materials directory")
+
+    private fun openTruncating(
+        dir: UniFile,
+        f: UniFile,
+        expectedName: String? = f.name,
+        allowDotFile: Boolean = true,
+    ): java.io.OutputStream? =
+        LocalChapterStorage.openTruncatingOutputStream(context, dir, f, expectedName, allowDotFile)
 
     /** UniFile.delete is recursive for directories; all callers here own individual files only. */
-    private fun deleteFileOnly(file: UniFile?, expectedName: String?): Boolean = runCatching {
-        file != null && expectedName != null && file.isFile && file.name == expectedName && file.delete()
-    }.getOrDefault(false)
+    private fun deleteFileOnly(
+        dir: UniFile,
+        file: UniFile?,
+        expectedName: String?,
+        allowDotFile: Boolean = true,
+    ): Boolean = LocalChapterStorage.deleteContainedFile(dir, file, expectedName, allowDotFile = allowDotFile)
 
-    private fun overwriteBytes(dir: UniFile, name: String, bytes: ByteArray): Boolean = runCatching {
-        val f = dir.findFile(name) ?: dir.createFile(name) ?: return@runCatching false
-        if (!f.isFile || f.name != name) return@runCatching false
-        val os = openTruncating(f) ?: return@runCatching false
-        os.use { it.write(bytes) }
-        f.length() == bytes.size.toLong() &&
-            f.openInputStream()?.use { NightPolicy.readBounded(it, bytes.size) }?.contentEquals(bytes) == true
-    }.getOrDefault(false)
+    private fun overwriteBytes(dir: UniFile, name: String, bytes: ByteArray): Boolean = try {
+        val f = LocalChapterStorage.findOrCreateContainedFile(dir, name)
+        val os = f?.let { openTruncating(dir, it, name) }
+        if (f == null || os == null) {
+            false
+        } else {
+            os.use { it.write(bytes) }
+            f.length() == bytes.size.toLong() &&
+                openInput(dir, f)?.use { NightPolicy.readBounded(it, bytes.size) }?.contentEquals(bytes) == true
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
 
     /** 把 [bmp] 以 [format]/[quality] 壓進 [dir]/[name]，同樣走 "wt" 截斷（避免短輸出留舊尾）。best-effort：回傳是否成功。 */
     private fun compressToFile(
@@ -3564,29 +5142,44 @@ class PageTranslator(private val context: Context) {
         bmp: Bitmap,
         format: Bitmap.CompressFormat,
         quality: Int,
-    ): Boolean = runCatching {
-        val f = dir.findFile(name) ?: dir.createFile(name) ?: return@runCatching false
-        if (!f.isFile || f.name != name) return@runCatching false
-        val os = openTruncating(f) ?: return@runCatching false
-        // 回傳 compress 本身的結果：編碼失敗（記憶體不足、串流中途錯）會留半截檔，呼叫端要知道（夜讀原子寫入靠這判）
-        os.use { bmp.compress(format, quality, it) }
-    }.getOrDefault(false)
+    ): Boolean = try {
+        val f = LocalChapterStorage.findOrCreateContainedFile(dir, name)
+        val os = f?.let { openTruncating(dir, it, name) }
+        if (os == null) {
+            false
+        } else {
+            // 回傳 compress 本身的結果：編碼失敗（記憶體不足、串流中途錯）會留半截檔，呼叫端要知道（夜讀原子寫入靠這判）
+            os.use { bmp.compress(format, quality, it) }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
 
     /**
      * 章內素材子夾 `.yakuyomi/` 的 get-or-create。併發翻多頁 → 用 [materialsDirLock] 序列化，避免同時 createDirectory
      * 建出重複子夾或回 null。建不出來回 null。
      */
     private fun materialsDir(chapterDir: UniFile): UniFile? = synchronized(materialsDirLock) {
-        (chapterDir.findFile(MATERIALS_DIR) ?: chapterDir.createDirectory(MATERIALS_DIR))
-            ?.takeIf { it.isDirectory && it.name == MATERIALS_DIR }
+        LocalChapterStorage.findOrCreateContainedDirectory(chapterDir, MATERIALS_DIR, allowDotFile = true)
     }
 
     /**
      * 章內素材子夾 `.yakuyomi/` 有沒有、沒有就建（[materialsDir]，同一把鎖）：自動排夜讀前先確定這個儲存位置放得下夜讀檔
      * （[TranslationManager] 的 canStoreNightFiles）。建不出來回 false。IO。
      */
-    fun ensureMaterialsDir(chapterDir: UniFile): Boolean =
-        runCatching { materialsDir(chapterDir) != null }.getOrDefault(false)
+    fun ensureMaterialsDir(chapterDir: UniFile): Boolean = try {
+        materialsDir(chapterDir) != null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
 
     /** [saveOriginalBytes] 存好的原檔 [file] 與它的進行中記號 [marker]（新原檔必須有記號；既有已完成頁可省略）。 */
     private class SavedOriginal(val file: UniFile, val marker: UniFile?)
@@ -3606,90 +5199,159 @@ class PageTranslator(private val context: Context) {
      * （讀取端不認），不會留下半截的「原圖」讓之後的還原把壞檔寫回頁檔（§11）。
      * Any failed step returns null; callers must not replace the page without a verified original and recovery marker.
      */
-    private fun saveOriginalBytes(chapterDir: UniFile, pageFile: UniFile): SavedOriginal? {
+    private fun saveOriginalBytes(
+        chapterDir: UniFile,
+        pageFile: UniFile,
+        knownSourceBytes: ByteArray? = null,
+        existingMaterialsSnapshot: PageLockMaterialsSnapshot? = null,
+    ): SavedOriginal? {
         val pageName = pageFile.name ?: return null
         val finalName = OriginalMaterial.exactName(pageName)
         val tmpName = OriginalMaterial.tmpName(pageName)
         var pendingTmp: UniFile? = null // 還沒變成最終檔的暫存（失敗時要刪）
-        return runCatching {
-            val d = materialsDir(chapterDir) ?: return@runCatching null
+        var pendingDir: UniFile? = null
+        val result: SavedOriginal? = try {
+            LocalChapterStorage.requireContainedFile(chapterDir, pageFile, pageName)
+            val d = existingMaterialsSnapshot?.dir ?: materialsDir(chapterDir) ?: return null
+            pendingDir = d
+            if (!LocalSourcePath.isSafeWriteTarget(d, finalName, allowDotFile = true)) return null
             // A source that appeared after inference began is not ours to replace either.
-            if (d.findFile(finalName) != null || findOriginalMaterial(d, pageName) != null) return@runCatching null
-            val tmp = d.findFile(tmpName) ?: d.createFile(tmpName) ?: return@runCatching null
-            if (!tmp.isFile || tmp.name != tmpName) return@runCatching null
+            val knownFiles = existingMaterialsSnapshot?.allFiles
+            if (knownFiles != null) {
+                if (finalName in knownFiles || findOriginalMaterial(d, pageName, knownFiles) != null) return null
+            } else {
+                if (d.findFile(finalName) != null || findOriginalMaterial(d, pageName) != null) return null
+            }
+            val tmp = LocalChapterStorage.findOrCreateContainedFile(d, tmpName) ?: return null
             pendingTmp = tmp
-            val copied = context.contentResolver.openInputStream(pageFile.uri)?.use { input ->
-                openTruncating(tmp)?.use { output -> input.copyTo(output) }
-            } ?: return@runCatching null
+            val copied = if (knownSourceBytes != null) {
+                openTruncating(d, tmp, tmpName)?.use { output ->
+                    output.write(knownSourceBytes)
+                    knownSourceBytes.size.toLong()
+                }
+            } else {
+                openInput(chapterDir, pageFile, dotFile = false)?.use { input ->
+                    openTruncating(d, tmp, tmpName)?.use { output -> input.copyTo(output) }
+                }
+            } ?: return null
             // 空檔、或寫進去的長度跟來源／落地後的長度對不上（串流中途斷掉）→ 不要
-            val srcLen = pageFile.length()
+            val srcLen = knownSourceBytes?.size?.toLong() ?: pageFile.length()
             val tmpLen = tmp.length()
             if (copied <= 0L || (srcLen > 0L && srcLen != copied) || tmpLen != copied) {
                 TraceLog.log("page", "$pageName orig copy length mismatch src=$srcLen copied=$copied landed=$tmpLen")
                 logcat(LogPriority.WARN) {
                     "複製原檔長度不符 $pageName：來源 $srcLen、寫入 $copied、落地 $tmpLen（原圖不覆寫）"
                 }
-                return@runCatching null
+                return null
             }
-            if (d.findFile(finalName) != null || findOriginalMaterial(d, pageName) != null) return@runCatching null
+            if (knownFiles != null) {
+                if (finalName in knownFiles || findOriginalMaterial(d, pageName, knownFiles) != null) return null
+            } else {
+                if (d.findFile(finalName) != null || findOriginalMaterial(d, pageName) != null) return null
+            }
             // 改名後再看一次：檔名要真的是最終名、長度要是這次複製的長度（舊檔沒刪掉時 SAF 可能改成別的檔名還回成功）。
-            if (!tmp.renameTo(finalName) || tmp.name != finalName || tmp.length() != copied) {
+            if (!LocalChapterStorage.renameContainedFile(d, tmp, tmpName, finalName) || tmp.length() != copied) {
                 TraceLog.log("page", "$pageName orig rename failed -> ${tmp.name} len=${tmp.length()} want=$copied")
                 logcat(LogPriority.WARN) { "原檔暫存改名失敗 $pageName → ${tmp.name}（原圖不覆寫）" }
-                return@runCatching null
+                return null
             }
             pendingTmp = null // 已是最終檔
             // Existing exact/legacy originals are immutable; a new capture needs an explicit
             // source-generation transition, never implicit deletion during translation.
             // 進行中記號：從這裡到這頁進清單之間被打斷，下次靠它把原檔寫回頁檔（[recoverInterrupted]）。
             val markerName = OriginalMaterial.inflightName(pageName)
-            val marker = runCatching { d.findFile(markerName) ?: d.createFile(markerName) }.getOrNull()
-            if (marker == null || !marker.isFile || marker.name != markerName) {
+            val marker = try {
+                LocalChapterStorage.findOrCreateContainedFile(d, markerName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Error) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (marker == null) {
                 logcat(LogPriority.WARN) { "Cannot create recovery marker for $pageName; page will not be replaced" }
-                return@runCatching null
+                return null
             }
             SavedOriginal(tmp, marker)
-        }.onFailure { logcat(LogPriority.WARN, it) { "複製原檔到素材失敗 $pageName（原圖不覆寫）" } }
-            .getOrNull()
-            .also { r -> if (r == null) deleteFileOnly(pendingTmp, tmpName) }
+        } catch (e: CancellationException) {
+            if (pendingDir != null) deleteFileOnly(pendingDir!!, pendingTmp, tmpName)
+            throw e
+        } catch (e: Error) {
+            if (e !is VirtualMachineError && pendingDir != null) deleteFileOnly(pendingDir!!, pendingTmp, tmpName)
+            throw e
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "複製原檔到素材失敗 $pageName（原圖不覆寫）" }
+            null
+        }
+        if (result == null && pendingDir != null) deleteFileOnly(pendingDir!!, pendingTmp, tmpName)
+        return result
     }
 
     /** Read-only original lookup for reader comparison, independent of optional OCR materials. */
-    fun originalForPreview(chapterDir: UniFile, pageName: String): UniFile? {
-        if (pageName.isBlank() || pageName.any { it == '/' || it == '\\' || it == '\u0000' }) return null
-        if (runCatching { capturedStore(chapterDir)?.sourceEpoch(pageName) }.isFailure) return null
-        val matDir = chapterDir.findFile(MATERIALS_DIR)?.takeIf { it.isDirectory } ?: return null
-        val original = findOriginalMaterial(matDir, pageName)?.first ?: return null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(original.uri)?.use {
-            BitmapFactory.decodeStream(it, null, bounds)
+    fun originalForPreview(chapterDir: UniFile, pageName: String): UniFile? =
+        readableOriginal(chapterDir, pageName)?.takeIf {
+            runCatchingNonFatal { selectedChapterImage(chapterDir, pageName) != null } == true
         }
-        return original.takeIf { bounds.outWidth > 0 && bounds.outHeight > 0 }
+
+    private fun readableOriginal(chapterDir: UniFile, pageName: String): UniFile? {
+        if (!LocalSourcePath.isValidSegment(pageName, allowDotFile = false)) return null
+        if (!LocalChapterStorage.isValidDirectory(chapterDir)) return null
+        try {
+            capturedStore(chapterDir)?.sourceEpoch(pageName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        val matDir = findMaterialsDir(chapterDir) ?: return null
+        val original = findOriginalMaterial(matDir, pageName)?.first ?: return null
+        return original.takeIf {
+            runCatchingNonFatal { isReadableOriginal { openInput(matDir, it) } } ?: false
+        }
     }
 
     /** Resolve exact originals before legacy WebP copies, retaining the already-resolved file. */
-    private fun findOriginalMaterial(matDir: UniFile, pageName: String): Pair<UniFile, Boolean>? {
+    private fun findOriginalMaterial(
+        matDir: UniFile,
+        pageName: String,
+        preloadedFiles: Map<String, UniFile>? = null,
+    ): Pair<UniFile, Boolean>? {
         val hits = HashMap<String, UniFile>(2)
         val found = OriginalMaterial.resolve(pageName) { n ->
-            matDir.findFile(n)?.takeIf { it.isFile }?.also { hits[n] = it } != null
+            val resolved = if (preloadedFiles != null) preloadedFiles[n] else findChild(matDir, n)
+            resolved?.also { hits[n] = it } != null
         } ?: return null
         return hits.getValue(found.name) to found.byteCopy
     }
 
-    /**
-     * 「原圖（還原未翻）」：把素材裡的原檔 [material] **位元組原樣**寫回頁檔 [page]（截斷寫，不留舊尾），頁檔就回到下載
-     * 下來時的樣子。動手前先確認 [material] 解得開（只解尺寸、不佔記憶體），解不開就不碰頁檔（§11：別用壞檔蓋掉現有的頁）。
-     * 寫完比長度。回傳是否成功；false 時呼叫端退到「解碼後重新編碼」那條。
-     */
-    private fun restoreOriginalBytes(chapter: UniFile, material: UniFile, page: UniFile): Boolean = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(material.uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching false
-        val bytes = readPageBytes(material)
-        check(bytes.isNotEmpty()) { "Empty preserved original" }
-        writeBackBytes(chapter, page, bytes)
-        true
-    }.onFailure { logcat(LogPriority.WARN, it) { "原檔寫回頁檔失敗 ${page.name}" } }.getOrDefault(false)
+    /** Restore a preserved source for interrupted writes. The caller handles failed recovery. */
+    private fun restoreOriginalBytes(chapter: UniFile, material: UniFile, page: UniFile): Boolean = try {
+        val matDir = findMaterialsDir(chapter)
+        if (matDir == null) {
+            false
+        } else {
+            val bytes = readableOriginalBytes(matDir, material)
+            if (bytes == null) {
+                false
+            } else {
+                writeBackBytes(chapter, page, bytes)
+                true
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (e: Exception) {
+        logcat(LogPriority.WARN, e) { "原檔寫回頁檔失敗 ${page.name}" }
+        false
+    }
+
+    private fun readableOriginalBytes(materials: UniFile, original: UniFile): ByteArray? =
+        readPageBytes(materials, original, allowDotFile = true).takeIf { bytes ->
+            isReadableOriginal { bytes.inputStream() }
+        }
 
     /**
      * 保留重繪素材（§ 換去字法重繪用）：把這頁的原圖 + seg 遮罩 + 文字區存進章內 `.yakuyomi/` 子夾，
@@ -3711,13 +5373,16 @@ class PageTranslator(private val context: Context) {
         analysis: PageAnalysis,
         method: String,
         originalSaved: Boolean,
+        preEncodedMask: ByteArray? = null,
+        preloadedSnapshot: PageLockMaterialsSnapshot? = null,
     ): String? {
         var write: NightMaterialWrite? = null
-        return runCatching {
+        return try {
             val base = OriginalMaterial.base(pageName)
-            val dir = materialsDir(chapterDir)
+            val dir = preloadedSnapshot?.dir
+                ?: materialsDir(chapterDir)
                 ?: return "素材存失敗：無法建立 .yakuyomi 子夾（此儲存位置可能不支援，建議改用內部儲存）"
-            write = beginNightMaterialWrite(chapterDir, dir, pageName)
+            write = beginNightMaterialWriteWithSnapshot(chapterDir, dir, pageName, preloadedSnapshot)
             if (!originalSaved) {
                 // 後備：原檔位元組沒複製成 → 照舊把解碼後的原圖存成有損 WEBP（API≥30 用 WEBP_LOSSY，否則舊 WEBP）。
                 val webpFmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -3729,21 +5394,13 @@ class PageTranslator(private val context: Context) {
                 val legacy = OriginalMaterial.legacyName(pageName)
                 val exact = OriginalMaterial.exactName(pageName)
                 // 上一次翻譯留下的原檔若還在，查找會先拿到它（那是上一次的圖）→ 先刪。頁檔是 .webp 時兩個檔名相同、直接蓋。
-                if (exact != legacy) deleteFileOnly(dir.findFile(exact), exact)
+                if (exact != legacy) deleteFileOnly(dir, dir.findFile(exact), exact)
                 compressToFile(dir, legacy, original, webpFmt, 90)
             }
             // 遮罩 → 獨立無損 PNG 檔（不再 base64 內嵌 json）：換去字法重繪只重寫小 json、遮罩檔不動；省 ~33% 膨脹、讀取走 native stream 不灌 heap。
-            val bin = binarizeMask(analysis.mask)
-            try {
-                val encodedMask = java.io.ByteArrayOutputStream().use { out ->
-                    check(bin.compress(Bitmap.CompressFormat.PNG, 100, out)) { "Cannot encode translation mask" }
-                    out.toByteArray()
-                }
-                check(overwriteBytes(dir, "$base$MASK_SUFFIX", encodedMask)) {
-                    "Cannot save translation mask"
-                }
-            } finally {
-                bin.recycle()
+            val encodedMask = preEncodedMask ?: BinaryMaskPngEncoder.encode(analysis.mask)
+            check(overwriteBytes(dir, "$base$MASK_SUFFIX", encodedMask)) {
+                "Cannot save translation mask"
             }
             // 文字區 → RegionMaterial（四邊形逐行、角度、onArt、原文、譯文、bbox）。
             val regions = analysis.regions.map { region ->
@@ -3769,21 +5426,38 @@ class PageTranslator(private val context: Context) {
             // 完整素材接手：之前只存夜讀素材時留下的文字框檔用不到了（夜讀先看完整 json），刪掉免得留著過期的一份。
             // json 沒寫成就留著（夜讀還能退回它）。
             if (jsonOk) {
-                runCatching {
-                    deleteFileOnly(dir.findFile(NightTextBoxes.fileName(pageName)), NightTextBoxes.fileName(pageName))
+                try {
+                    val boxesName = NightTextBoxes.fileName(pageName)
+                    if (preloadedSnapshot == null || boxesName in preloadedSnapshot.allNames) {
+                        deleteFileOnly(
+                            dir,
+                            preloadedSnapshot?.allFiles?.get(boxesName) ?: dir.findFile(boxesName),
+                            boxesName,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Error) {
+                    throw e
+                } catch (e: Exception) {
+                    logcat(LogPriority.WARN, e) { "刪舊夜讀文字框檔失敗 $pageName（夜讀先看完整素材，無害）" }
                 }
-                    .onFailure { logcat(LogPriority.WARN, it) { "刪舊夜讀文字框檔失敗 $pageName（夜讀先看完整素材，無害）" } }
             }
             write!!.committed()
-        }.fold(
-            onSuccess = { null },
-            onFailure = { e ->
+            null
+        } catch (e: CancellationException) {
+            NightSourceRevision.settleFailure(e) { write?.rollback() }
+            throw e
+        } catch (e: Error) {
+            if (e !is VirtualMachineError) {
                 NightSourceRevision.settleFailure(e) { write?.rollback() }
-                logcat(LogPriority.WARN, e) { "保留重繪素材失敗 $pageName（不影響翻譯）" }
-                "素材存失敗（此儲存位置可能不支援保留素材／重繪，建議改用內部儲存）：" +
-                    "${e.javaClass.simpleName}${e.message?.let { ": $it" } ?: ""}"
-            },
-        )
+            }
+            throw e
+        } catch (e: Exception) {
+            NightSourceRevision.settleFailure(e) { write?.rollback() }
+            logcat(LogPriority.WARN, e) { "保留重繪素材失敗 $pageName（不影響翻譯）" }
+            "素材存失敗（此儲存位置可能不支援保留素材／重繪，建議改用內部儲存）：${safeExceptionSummary(e)}"
+        }
     }
 
     /**
@@ -3809,31 +5483,31 @@ class PageTranslator(private val context: Context) {
         analysis: PageAnalysis,
         pageWidth: Int,
         pageHeight: Int,
+        preloadedSnapshot: PageLockMaterialsSnapshot? = null,
     ): String? {
         var write: NightMaterialWrite? = null
-        return runCatching {
-            val dir = materialsDir(chapterDir)
+        return try {
+            val dir = preloadedSnapshot?.dir
+                ?: materialsDir(chapterDir)
                 ?: return "夜讀素材存失敗：無法建立 .yakuyomi 子夾（此儲存位置可能不支援，建議改用內部儲存）"
-            if (dir.findFile(NightTextBoxes.materialsJsonName(pageName))?.isFile == true) {
+            val fullJsonName = NightTextBoxes.materialsJsonName(pageName)
+            val hasFullJson = if (preloadedSnapshot != null) {
+                fullJsonName in preloadedSnapshot.allNames
+            } else {
+                findChild(dir, fullJsonName) != null
+            }
+            if (hasFullJson) {
                 TraceLog.log("page", "$pageName night materials skipped: full materials json present")
                 return null
             }
             // 遮罩先壓成位元組（二值遮罩的 PNG 只有幾十 KB）再寫：文字框檔要記它的確切大小
-            val png = binarizeMask(analysis.mask).let { bin ->
-                try {
-                    java.io.ByteArrayOutputStream().use { out ->
-                        if (bin.compress(Bitmap.CompressFormat.PNG, 100, out)) out.toByteArray() else null
-                    }
-                } finally {
-                    bin.recycle()
-                }
-            }
-            write = beginNightMaterialWrite(chapterDir, dir, pageName)
+            val png = runCatchingNonFatal { BinaryMaskPngEncoder.encode(analysis.mask) }
+            write = beginNightMaterialWriteWithSnapshot(chapterDir, dir, pageName, preloadedSnapshot)
             val maskOk = png != null && overwriteBytes(dir, "${OriginalMaterial.base(pageName)}$MASK_SUFFIX", png)
             val boxesName = NightTextBoxes.fileName(pageName)
             val pageBytes = pageLength(pageFile)
             if (pageBytes <= 0L) {
-                deleteFileOnly(dir.findFile(boxesName), boxesName)
+                deleteFileOnly(dir, dir.findFile(boxesName), boxesName)
                 logcat(LogPriority.WARN) { "夜讀文字框沒寫 $pageName：讀不到頁檔大小" }
                 write!!.rollback()
                 return if (maskOk) "夜讀文字框沒寫：讀不到頁檔大小（不影響翻譯）" else "夜讀遮罩與文字框都沒寫成（不影響翻譯）"
@@ -3856,10 +5530,18 @@ class PageTranslator(private val context: Context) {
                 !maskOk -> "夜讀遮罩寫檔失敗（文字框照寫、夜讀不帶遮罩；不影響翻譯）"
                 else -> null
             }
-        }.getOrElse { e ->
+        } catch (e: CancellationException) {
+            NightSourceRevision.settleFailure(e) { write?.rollback() }
+            throw e
+        } catch (e: Error) {
+            if (e !is VirtualMachineError) {
+                NightSourceRevision.settleFailure(e) { write?.rollback() }
+            }
+            throw e
+        } catch (e: Exception) {
             NightSourceRevision.settleFailure(e) { write?.rollback() }
             logcat(LogPriority.WARN, e) { "夜讀素材存失敗 $pageName（不影響翻譯）" }
-            "夜讀素材存失敗：${e.javaClass.simpleName}${e.message?.let { ": $it" } ?: ""}"
+            "夜讀素材存失敗：${safeExceptionSummary(e)}"
         }
     }
 
@@ -3888,7 +5570,7 @@ class PageTranslator(private val context: Context) {
                 if (bytes == null) {
                     val current = directory.findFile(name)
                     if (current != null) {
-                        check(deleteFileOnly(current, name) && directory.findFile(name) == null) {
+                        check(deleteFileOnly(directory, current, name) && directory.findFile(name) == null) {
                             "Cannot roll back optional Night material"
                         }
                     }
@@ -3901,7 +5583,19 @@ class PageTranslator(private val context: Context) {
         }
     }
 
-    private fun beginNightMaterialWrite(chapter: UniFile, directory: UniFile, page: String): NightMaterialWrite {
+    private fun beginNightMaterialWrite(
+        chapter: UniFile,
+        directory: UniFile,
+        page: String,
+    ): NightMaterialWrite = beginNightMaterialWriteWithSnapshot(chapter, directory, page, null)
+
+    private fun beginNightMaterialWriteWithSnapshot(
+        chapter: UniFile,
+        directory: UniFile,
+        page: String,
+        preloadedSnapshot: PageLockMaterialsSnapshot?,
+    ): NightMaterialWrite {
+        LocalChapterStorage.requireContainedDirectory(chapter, directory, MATERIALS_DIR)
         val names =
             listOf(
                 NightTextBoxes.materialsJsonName(page),
@@ -3910,20 +5604,38 @@ class PageTranslator(private val context: Context) {
             )
         var remainingBytes = 16 * 1024 * 1024
         val before = names.associateWith { name ->
-            directory.findFile(name)?.let { file ->
-                check(file.isFile && file.name == name) { "Invalid optional Night material" }
-                check(remainingBytes > 0) { "Optional Night rollback exceeds budget" }
-                NightSourceRevision.readExact(file, remainingBytes).also { remainingBytes -= it.size }
+            if (preloadedSnapshot != null && name !in preloadedSnapshot.allNames) {
+                null
+            } else {
+                LocalChapterStorage.findExistingFileStrict(directory, name, true, "Invalid optional Night material")
+                    ?.let { file ->
+                        check(remainingBytes > 0) { "Optional Night rollback exceeds budget" }
+                        NightSourceRevision.readExact(file, remainingBytes).also { remainingBytes -= it.size }
+                    }
             }
         }
-        val mutation = NightSourceRevision.begin(context, chapter, directory, page)
+        val mutation = NightSourceRevision.begin(
+            context,
+            chapter,
+            directory,
+            page,
+            preloadedCaptureFiles = preloadedSnapshot?.captureFiles,
+        )
         return NightMaterialWrite(chapter, directory, page, mutation, before)
     }
 
     /** 頁檔位元組數；讀不到（例外或 ≤ 0）就再讀一次，還是讀不到回 0。 */
     private fun pageLength(f: UniFile): Long {
         repeat(2) {
-            val len = runCatching { f.length() }.getOrDefault(0L)
+            val len = try {
+                f.length()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Error) {
+                throw e
+            } catch (_: Exception) {
+                0L
+            }
             if (len > 0L) return len
         }
         return 0L
@@ -3933,14 +5645,23 @@ class PageTranslator(private val context: Context) {
      * 同 [overwriteBytes]，但建出來的檔名要**一字不差**（儲存位置同名衝突時可能建成 `name (1)`、或替副檔名補一段）：
      * 名字不對就刪掉、回 false，不留一個誰都不認、清理也清不到的檔。
      */
-    private fun writeExactNamed(dir: UniFile, name: String, bytes: ByteArray): Boolean = runCatching {
-        val f = dir.findFile(name) ?: dir.createFile(name) ?: return@runCatching false
-        if (!f.isFile || f.name != name) return@runCatching false
-        val os = openTruncating(f) ?: return@runCatching false
-        os.use { it.write(bytes) }
-        f.length() == bytes.size.toLong() &&
-            f.openInputStream()?.use { NightPolicy.readBounded(it, bytes.size) }?.contentEquals(bytes) == true
-    }.getOrDefault(false)
+    private fun writeExactNamed(dir: UniFile, name: String, bytes: ByteArray): Boolean = try {
+        val f = LocalChapterStorage.findOrCreateContainedFile(dir, name)
+        val os = f?.let { openTruncating(dir, it, name) }
+        if (f == null || os == null) {
+            false
+        } else {
+            os.use { it.write(bytes) }
+            f.length() == bytes.size.toLong() &&
+                openInput(dir, f)?.use { NightPolicy.readBounded(it, bytes.size) }?.contentEquals(bytes) == true
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Error) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
 
     /** 二值化 seg 遮罩（>127 白 / 否則黑）→ 新 ARGB Bitmap（呼叫端負責 recycle）。getPixels/setPixels 批次，不逐像素。 */
     private fun binarizeMask(mask: Bitmap): Bitmap {
@@ -3954,7 +5675,261 @@ class PageTranslator(private val context: Context) {
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(px, 0, w, 0, 0, w, h) }
     }
 
+    /** Reader-supported image extensions (case-insensitive, excluding dotfiles) used for deletion guards. */
+    internal fun isReaderPageImageName(name: String?): Boolean {
+        if (name.isNullOrBlank() || name.startsWith('.')) return false
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot == name.lastIndex) return false
+        return name.substring(dot + 1).lowercase() in readerPageImageExtensions
+    }
+
+    /**
+     * Removes one eligible captured page image under the page lock and manifest lock. Active
+     * page-owned materials (including [NightPolicy] proofs and [PartialPageStore] journals) and
+     * completion entries are cleaned only after the page file itself is confirmed gone; signed
+     * recapture archives (`capture-*`), [NightSourceRevision] records, and basename-shared
+     * materials owned with any surviving reader-supported sibling image are preserved.
+     */
+    suspend fun deleteCapturedPage(chapterDir: UniFile, pageName: String): Boolean = withContext(Dispatchers.IO) {
+        require(pageName.isNotBlank() && pageName != "." && pageName != "..")
+        require(pageName.toByteArray(Charsets.UTF_8).size <= 1024)
+        require(pageName.none { it == '/' || it == '\\' || it.code < 32 || it.code == 127 })
+        require(isReaderPageImageName(pageName)) { "Target is not an eligible page image: $pageName" }
+        LocalChapterStorage.requireDirectory(chapterDir, "Invalid capture chapter directory")
+        val initialListing = chapterDir.listFiles()
+            ?: throw java.io.IOException("Cannot list chapter directory before delete")
+        val initial = initialListing.firstOrNull { it.name == pageName } ?: return@withContext false
+        LocalChapterStorage.requireContainedFile(chapterDir, initial, pageName, message = "Target page is not exact")
+        pageLock(initial).withLock {
+            captureFences[PageIdentity.fromUri(initial.uri)] = captureFenceSequence.incrementAndGet()
+            recoverCapturedSourceLocked(chapterDir, initial, pageName)
+            manifestMutex.withLock {
+                val listed = chapterDir.listFiles()
+                    ?: throw java.io.IOException("Cannot list chapter directory under lock")
+                val page = listed.firstOrNull { it.name == pageName } ?: return@withLock false
+                LocalChapterStorage.requireContainedFile(chapterDir, page, pageName)
+                // Settle and verify local OCR authorities before touching the visible page.
+                loadJournal(chapterDir, pageName)
+                readDonePages(chapterDir)
+                val base = OriginalMaterial.base(pageName)
+                val directory = existingMaterialsDir(chapterDir)
+                val sharedBasenameSibling = listed.any { sibling ->
+                    val name = sibling.name ?: return@any false
+                    if (name == pageName || !OriginalMaterial.base(name).equals(base, ignoreCase = true) ||
+                        !LocalChapterStorage.isContainedFile(chapterDir, sibling, name)
+                    ) {
+                        return@any false
+                    }
+                    isReaderPageImageName(name) || readPageImageType(chapterDir, sibling) != null ||
+                        directory?.let { findChild(it, OriginalMaterial.exactName(name)) } != null
+                }
+                val existingMaterials = directory?.let { dir ->
+                    dir.listFiles()?.mapNotNullTo(linkedSetOf()) { file ->
+                        val entryName = file.name ?: throw java.io.IOException("Capture material has no name")
+                        entryName.takeIf { LocalChapterStorage.isContainedFile(dir, file, entryName, true) }
+                    } ?: throw java.io.IOException("Cannot list capture materials")
+                }.orEmpty()
+
+                // Delete the visible page first and verify absence via a fresh directory listing
+                // before retiring any active material or completion mark.
+                val removed = try {
+                    LocalChapterStorage.deleteContainedFile(chapterDir, page, pageName, allowDotFile = false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    throw java.io.IOException("Cannot delete captured page: $pageName", error)
+                }
+                val afterDelete = chapterDir.listFiles()
+                    ?: throw java.io.IOException("Cannot verify captured page removal: $pageName")
+                if (!removed || afterDelete.any { it.name == pageName }) {
+                    throw java.io.IOException("Captured page remained after delete: $pageName")
+                }
+
+                // Page is confirmed removed. Finish cleanup under NonCancellable so caller
+                // cancellation cannot leave stale completion or active materials behind.
+                withContext(NonCancellable) {
+                    var cleanupFailure: java.io.IOException? = null
+                    fun recordCleanupFailure(failure: java.io.IOException) {
+                        val existing = cleanupFailure
+                        if (existing == null) cleanupFailure = failure else existing.addSuppressed(failure)
+                    }
+                    if (directory != null) {
+                        // Retire PartialPageStore journals in strict marker -> record -> payload
+                        // stages, verifying each stage removed before deleting the next.
+                        val partialAll = PartialPageStore.artifactNames(pageName, existingMaterials)
+                        if (partialAll.isNotEmpty()) {
+                            val markers = partialAll.filter { it.endsWith(".commit") || it.endsWith(".wip") }.sorted()
+                            val records = partialAll.filter { it.endsWith(".record") }.sorted()
+                            val payloads = (partialAll - markers.toSet() - records.toSet()).sorted()
+                            deleteMaterialsVerified(directory, markers, "partial journal marker")
+                            deleteMaterialsVerified(directory, records, "partial journal record")
+                            deleteMaterialsVerified(directory, payloads, "partial journal payload")
+                        }
+                    }
+                    try {
+                        val rawManifest = CompletionManifestCodec.resolve(readManifestFiles(chapterDir))
+                        if (pageName in rawManifest) {
+                            setCapturedPageCompletionLocked(chapterDir, pageName, complete = false)
+                        }
+                    } catch (error: Exception) {
+                        val ioError = error as? java.io.IOException
+                            ?: java.io.IOException(
+                                "Cannot update completion manifest for deleted page: $pageName",
+                                error,
+                            )
+                        recordCleanupFailure(ioError)
+                    }
+                    if (directory != null) {
+                        val activeMaterials = ownedActiveMaterialsForDelete(
+                            pageName = pageName,
+                            names = existingMaterials,
+                            preserveSharedBasename = sharedBasenameSibling,
+                        )
+                        for (materialName in activeMaterials) {
+                            val entry = directory.findFile(materialName) ?: continue
+                            if (!deleteFileOnly(directory, entry, materialName) ||
+                                directory.findFile(materialName) != null
+                            ) {
+                                recordCleanupFailure(
+                                    java.io.IOException("Cannot delete active page material: $materialName"),
+                                )
+                            }
+                        }
+                    }
+                    try {
+                        clearDeletedPageErrorsLocked(chapterDir, pageName)
+                    } catch (error: Exception) {
+                        val ioError = error as? java.io.IOException
+                            ?: java.io.IOException("Cannot clear deleted page errors: $pageName", error)
+                        recordCleanupFailure(ioError)
+                    }
+                    NightSourceRevision.changed(chapterDir, pageName)
+                    cleanupFailure?.let { throw it }
+                }
+                true
+            }
+        }
+    }
+
+    private fun deleteMaterialsVerified(directory: UniFile, targets: List<String>, kind: String) {
+        if (targets.isEmpty()) return
+        for (name in targets) {
+            val entry = directory.findFile(name) ?: continue
+            if (!deleteFileOnly(directory, entry, name)) {
+                throw java.io.IOException("Cannot delete $kind: $name")
+            }
+        }
+        val remaining = directory.listFiles()?.mapNotNullTo(hashSetOf()) { it.name }
+            ?: throw java.io.IOException("Cannot verify $kind removal")
+        val leftover = targets.firstOrNull { it in remaining }
+        if (leftover != null) {
+            throw java.io.IOException("Active $kind remained after delete: $leftover")
+        }
+    }
+
+    /**
+     * Reuses [capturedMaterialNames] plus [NightPolicy] proofs owned by [pageName], excluding
+     * [PartialPageStore] journals (handled in verified stages before manifest update), signed
+     * recapture history (`capture-*`), [NightSourceRevision], and (when [preserveSharedBasename]
+     * is true) legacy basename-keyed artifacts shared with another reader-supported image.
+     */
+    private fun ownedActiveMaterialsForDelete(
+        pageName: String,
+        names: Set<String>,
+        preserveSharedBasename: Boolean,
+    ): List<String> {
+        val partialNames = PartialPageStore.artifactNames(pageName, names)
+        val base = OriginalMaterial.base(pageName)
+        val legacyOriginal = OriginalMaterial.legacyName(pageName)
+        val sharedBasenameNames = if (preserveSharedBasename) {
+            setOf(
+                "$base.json",
+                "$base$MASK_SUFFIX",
+                legacyOriginal,
+                legacyOriginal + OriginalMaterial.TMP_SUFFIX,
+                legacyOriginal + OriginalMaterial.INFLIGHT_SUFFIX,
+            )
+        } else {
+            emptySet()
+        }
+        val owned = (capturedMaterialNames(pageName, names) - partialNames) +
+            names.filter { NightPolicy.belongsTo(it, pageName) }
+        val filtered = owned.filter { candidate ->
+            sharedBasenameNames.none { it.equals(candidate, ignoreCase = true) }
+        }
+        val nightOrdered = NightPages.artifactNames(pageName).filter { it in filtered }
+        val rest = (filtered - nightOrdered.toSet()).sorted()
+        return (nightOrdered + rest).distinct()
+    }
+
+    /** Caller holds page lock and manifest lock after confirmed page deletion. */
+    private fun clearDeletedPageErrorsLocked(chapterDir: UniFile, pageName: String) {
+        synchronized(errorsFileLock) {
+            val file = LocalChapterStorage.findExistingFileStrict(
+                chapterDir,
+                ERRORS_FILE,
+                allowDotFile = true,
+                message = "Invalid translation error file",
+            ) ?: return
+            val lines = readErrorLinesForUpdate(chapterDir)
+            val kept = lines.filterNot {
+                it.startsWith("$pageName\t") || it.startsWith("$NIGHT_ERROR_PREFIX\t$pageName\t")
+            }
+            if (kept.size == lines.size) return
+            if (kept.all { it.isBlank() }) {
+                if (!deleteFileOnly(chapterDir, file, ERRORS_FILE) || chapterDir.findFile(ERRORS_FILE) != null) {
+                    throw java.io.IOException("Cannot remove resolved page error file for $pageName")
+                }
+            } else {
+                if (!overwriteBytes(chapterDir, ERRORS_FILE, kept.joinToString("\n").toByteArray())) {
+                    throw java.io.IOException("Cannot rewrite page error file for $pageName")
+                }
+            }
+        }
+    }
+
+    private inline fun <T> runCatchingNonFatal(block: () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private val readerPageImageExtensions = setOf("jpg", "jpeg", "png", "webp", "avif", "gif", "heif", "heic", "jxl")
+
     companion object {
+        internal fun isReadableOriginal(open: () -> InputStream?): Boolean {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            val input = open() ?: return false
+            input.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+            return OriginalImageIntegrity.isIntact(bounds.outMimeType, MAX_PAGE_BYTES, open)
+        }
+
+        /** UI hint on IO only; never recovery, image reads, engine construction or skip authority. */
+        suspend fun hasPendingOcr(context: Context, chapterDir: UniFile, pageFile: UniFile): Boolean {
+            val name = pageFile.name ?: return false
+            return pageLock(pageFile).withLock {
+                try {
+                    if (!LocalChapterStorage.isContainedFile(chapterDir, pageFile, name)) return@withLock false
+                    val directory = LocalChapterStorage.findExistingDirectoryStrict(
+                        chapterDir,
+                        MATERIALS_DIR,
+                        true,
+                        "Invalid page materials directory",
+                    ) ?: return@withLock false
+                    CapturedSourceStore(CapturedSourceUniFileIo(context, chapterDir, directory))
+                        .sourceEpoch(name)
+                    PartialPageStore.forUniFile(context, chapterDir, directory)
+                        .currentStateInfo(name)?.complete == false
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    false
+                }
+            }
+        }
+
         // 章內 manifest：已處理頁名（每行一個）＝page-level resume + 「已翻」標記。
         // 放章節內（隨 CBZ/資料夾走）：reader 依副檔名濾掉、也不會灌爆 mihon 的下載計數。
         private const val MARKER = ".yakuyomi_translated"
@@ -3963,6 +5938,47 @@ class PageTranslator(private val context: Context) {
         // 重繪素材子夾（章內）：放原圖 + 遮罩/文字區 json。reader 列頁只看頂層圖檔 → 忽略此子夾。
         private const val MATERIALS_DIR = ".yakuyomi"
         private const val MAX_PAGE_BYTES = 192 * 1024 * 1024
+        internal const val MAX_MATERIALS_JSON_BYTES = 16 * 1024 * 1024
+        internal const val MAX_SIDECAR_TEXT_BYTES = 2 * 1024 * 1024
+        private val ERROR_LINE_CONTROL = Regex("[\\r\\n\\t]+")
+        private const val MAX_ERROR_MESSAGE_CHARS = 240
+        private const val STALE_MATERIALS_OWNERSHIP_ERROR =
+            "Cannot establish original ownership from stale materials; " +
+                "existing page, original and completion were preserved"
+
+        private class StaleMaterialsOwnershipException : java.io.IOException(STALE_MATERIALS_OWNERSHIP_ERROR)
+
+        internal fun sanitizeErrorField(raw: String): String =
+            raw.replace(ERROR_LINE_CONTROL, " ")
+                .replace('\u0000', ' ')
+                .trim()
+                .take(MAX_ERROR_MESSAGE_CHARS)
+
+        internal fun safeExceptionSummary(failure: Throwable): String =
+            sanitizeErrorField(failure.javaClass.simpleName.ifBlank { "Exception" })
+
+        private fun safePageFailureSummary(failure: Throwable): String =
+            if (failure is StaleMaterialsOwnershipException) {
+                STALE_MATERIALS_OWNERSHIP_ERROR
+            } else {
+                safeExceptionSummary(failure)
+            }
+
+        private fun formatNightErrorLine(rawEntry: String): String? {
+            val tab = rawEntry.indexOf('\t')
+            return if (tab < 0) {
+                val safe = sanitizeErrorField(rawEntry)
+                safe.takeIf { it.isNotEmpty() }?.let { "$NIGHT_ERROR_PREFIX\t$it" }
+            } else {
+                val pagePart = sanitizeErrorField(rawEntry.substring(0, tab))
+                val reasonPart = sanitizeErrorField(rawEntry.substring(tab + 1))
+                if (pagePart.isEmpty() && reasonPart.isEmpty()) {
+                    null
+                } else {
+                    "$NIGHT_ERROR_PREFIX\t$pagePart\t$reasonPart"
+                }
+            }
+        }
 
         /** 素材夾裡這頁去字遮罩的檔名尾綴（`<base>.mask.png`，[saveMaterials] 寫、[loadMask] 讀）。 */
         private const val MASK_SUFFIX = ".mask.png"
@@ -3985,6 +6001,9 @@ class PageTranslator(private val context: Context) {
          */
         private val manifestMutex = Mutex()
 
+        internal suspend fun <T> withManifestMutexForTest(block: suspend () -> T): T =
+            manifestMutex.withLock { block() }
+
         /**
          * Synchronous completion readers also share the whole manifest snapshot transaction.
          * A writer may retire checkpoints only after every active reader has consumed its listed
@@ -3992,6 +6011,12 @@ class PageTranslator(private val context: Context) {
          * Writers acquire manifestMutex before this monitor; no coroutine suspension is allowed here.
          */
         private val manifestSnapshotLock = Any()
+
+        /**
+         * Serializes synchronous readers (such as [capturePageSlots]) against [ERRORS_FILE] writers.
+         * Writers acquire [manifestMutex] before this monitor; no coroutine suspension is allowed here.
+         */
+        private val errorsFileLock = Any()
 
         /**
          * 頁鎖（分條，行程內共用）：同一頁的「進場檢查」與「落地」（存原檔 → 覆蓋頁檔 → 存素材 → 記清單）不交錯。
@@ -4019,6 +6044,25 @@ class PageTranslator(private val context: Context) {
 
         /** [ERRORS_FILE] 內夜讀失敗行的前綴（`(night)\t頁名\t原因`）：[writeNightErrors] 靠它只替換自己的行、不動翻譯錯誤行。 */
         private const val NIGHT_ERROR_PREFIX = "(night)"
+
+        private val SAFE_HTTP_REASON_REGEX = Regex("^(?:translate: )?HTTP ([1-5][0-9]{2})$")
+
+        internal fun extractSafeTranslateHttpCode(failure: ProcessingFailure?, reason: String?): Int? {
+            if (failure?.stage != ProcessingStage.TRANSLATE) return null
+            if (
+                failure.kind !in setOf(
+                    FailureKind.AUTH,
+                    FailureKind.RATE_LIMIT,
+                    FailureKind.HTTP_SERVER,
+                    FailureKind.HTTP_REQUEST,
+                )
+            ) {
+                return null
+            }
+            val raw = reason?.trim() ?: return null
+            val match = SAFE_HTTP_REASON_REGEX.matchEntire(raw) ?: return null
+            return match.groupValues[1].toIntOrNull()?.takeIf { it in 100..599 }
+        }
     }
 }
 

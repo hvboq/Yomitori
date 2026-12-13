@@ -16,7 +16,7 @@ class CategoriesRestorer(
     suspend operator fun invoke(backupCategories: List<BackupCategory>) {
         if (backupCategories.isNotEmpty()) {
             val dbCategories = getCategories.await()
-            val dbCategoriesByName = dbCategories.associateBy { it.name }
+            val dbCategoriesByName = dbCategories.associateByTo(LinkedHashMap()) { it.name }
             var nextOrder = dbCategories.maxOfOrNull { it.order }?.plus(1) ?: 0
 
             val categories = database.transactionWithResult {
@@ -29,6 +29,7 @@ class CategoriesRestorer(
                         database.categoriesQueries
                             .insert(it.name, order, it.flags)
                             .let { id -> it.toCategory(id).copy(order = order) }
+                            .also { inserted -> dbCategoriesByName[inserted.name] = inserted }
                     }
             }
 

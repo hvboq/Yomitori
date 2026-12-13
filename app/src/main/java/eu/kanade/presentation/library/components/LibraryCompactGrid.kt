@@ -32,14 +32,15 @@ internal fun LibraryCompactGrid(
 ) {
     // Yakuyomi：拖曳期間的本地順序（依 id 序穩定 key，避免每次 recompose 重置）；移動時就地調動 + 回報持久化。
     val itemIds = items.map { it.id }
-    val localItems = remember(itemIds) { items.toMutableStateList() }
+    val itemsById = items.associateBy { it.id }
+    val localIds = remember(itemIds) { itemIds.toMutableStateList() }
     val gridState = rememberLazyGridState()
     val reorderableState = rememberReorderableLazyGridState(gridState) { from, to ->
-        val fromIdx = localItems.indexOfFirst { it.id == from.key }
-        val toIdx = localItems.indexOfFirst { it.id == to.key }
-        if (fromIdx in localItems.indices && toIdx in localItems.indices) {
-            localItems.add(toIdx, localItems.removeAt(fromIdx))
-            onMoveOrder(localItems.map { it.id })
+        val fromIdx = localIds.indexOfFirst { it == from.key }
+        val toIdx = localIds.indexOfFirst { it == to.key }
+        if (fromIdx in localIds.indices && toIdx in localIds.indices) {
+            localIds.add(toIdx, localIds.removeAt(fromIdx))
+            onMoveOrder(localIds.toList())
         }
     }
 
@@ -52,10 +53,11 @@ internal fun LibraryCompactGrid(
         globalSearchItem(searchQuery, onGlobalSearchClicked)
 
         items(
-            items = localItems,
-            key = { it.id },
+            items = localIds,
+            key = { it },
             contentType = { "library_compact_grid_item" },
-        ) { libraryItem ->
+        ) { id ->
+            val libraryItem = itemsById.getValue(id)
             val manga = libraryItem.libraryManga.manga
             val gridItem: @Composable (Modifier) -> Unit = { itemModifier ->
                 MangaCompactGridItem(

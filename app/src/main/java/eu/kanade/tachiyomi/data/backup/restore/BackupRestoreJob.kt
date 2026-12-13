@@ -12,6 +12,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
+import eu.kanade.tachiyomi.data.backup.ExternalBackupUriPolicy
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.isRunning
@@ -33,6 +34,9 @@ class BackupRestoreJob(private val context: Context, workerParams: WorkerParamet
         val options = inputData.getBooleanArray(OPTIONS_KEY)?.let { RestoreOptions.fromBooleanArray(it) }
 
         if (uri == null || options == null) {
+            return Result.failure()
+        }
+        if (!ExternalBackupUriPolicy.isAllowedRestoreSourceUri(applicationContext, uri)) {
             return Result.failure()
         }
 
@@ -80,6 +84,9 @@ class BackupRestoreJob(private val context: Context, workerParams: WorkerParamet
             options: RestoreOptions,
             sync: Boolean = false,
         ) {
+            if (!ExternalBackupUriPolicy.isAllowedRestoreSourceUri(context, uri)) {
+                return
+            }
             val inputData = workDataOf(
                 LOCATION_URI_KEY to uri.toString(),
                 SYNC_KEY to sync,

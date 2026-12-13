@@ -21,7 +21,7 @@ import eu.kanade.tachiyomi.data.translation.TranslationManager
 import eu.kanade.tachiyomi.data.translation.model.TranslationItem
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
-import eu.kanade.tachiyomi.ui.reader.loader.TranslatingPageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
@@ -239,7 +239,7 @@ class YakuyomiReaderTest {
     }
 
     @Test
-    fun nativeModelsThroughLiveReaderQueuePreserveOriginalAndRenderKorean() = runBlocking<Unit> {
+    fun nativeModelsThroughExplicitReaderQueuePreserveOriginalAndRenderKorean() = runBlocking<Unit> {
         val prefs = Injekt.get<TranslationPreferences>()
         val storage = Injekt.get<StoragePreferences>()
         val reader = Injekt.get<ReaderPreferences>()
@@ -304,13 +304,17 @@ class YakuyomiReaderTest {
                     chapterDir.uri,
                     provider.findChapterDir(chapter.name, chapter.scanlator, chapter.url, manga.title, source)?.uri,
                 )
-                prefs.liveTranslate.set(true)
+                prefs.liveTranslate.set(false)
                 for (mode in listOf(ReadingMode.LEFT_TO_RIGHT, ReadingMode.WEBTOON, ReadingMode.DOUBLE_PAGE_LTR)) {
                     mangaRepository.update(MangaUpdate(mangaId, viewerFlags = mode.flagValue.toLong()))
                     val intent = ReaderActivity.newIntent(context, mangaId, chapterId)
                     ActivityScenario.launch<ReaderActivity>(intent).use { scenario ->
                         lateinit var activity: ReaderActivity
                         scenario.onActivity { activity = it }
+                        waitFor(10000) {
+                            activity.viewModel.state.value.viewerChapters?.currChapter?.pageLoader is DownloadPageLoader
+                        }
+                        scenario.onActivity { it.viewModel.startChapterTranslate() }
                         waitFor(300000) {
                             server.failure?.let { throw AssertionError("Fixture HTTP failure", it) }
                             PageTranslator(context).isPageTranslated(chapterDir, "001.png") &&
@@ -469,7 +473,7 @@ class YakuyomiReaderTest {
                     provider.findChapterDir(chapter.name, chapter.scanlator, chapter.url, manga.title, source)?.uri,
                 )
                 val translator = PageTranslator(context)
-                prefs.liveTranslate.set(true)
+                prefs.liveTranslate.set(false)
                 ActivityScenario.launch<ReaderActivity>(
                     ReaderActivity.newIntent(context, manga.id, chapter.id),
                 ).use { scenario ->
@@ -486,14 +490,18 @@ class YakuyomiReaderTest {
                         // All taps must finish enqueueing before releasing the blocked old request.
                         withTimeout(10000) { started.forEach { it.join() } }
                     }
+                    waitFor(10000) {
+                        activity.viewModel.state.value.viewerChapters?.currChapter?.pageLoader is DownloadPageLoader
+                    }
+                    startRepeatedly()
                     waitFor(300000) {
                         server.failure?.let { throw AssertionError("Restart fixture HTTP failure", it) }
                         firstRequest.count == 0L
                     }
                     val loader = activity.viewModel.state.value.viewerChapters!!.currChapter.pageLoader
                     assertTrue(
-                        "Must exercise the live wrapper, not direct PageTranslator calls",
-                        loader is TranslatingPageLoader,
+                        "Must exercise the downloaded reader, not direct PageTranslator calls",
+                        loader is DownloadPageLoader,
                     )
                     fun entries() = manager.queueState.value.filter {
                         it.chapter.id == chapter.id &&
@@ -536,9 +544,10 @@ class YakuyomiReaderTest {
                     )
                     assertFalse(translator.isPageTranslated(chapterDir, "001.png"))
                     assertArrayEquals(original, file.openInputStream().use { it.readBytes() })
-                    (loader as TranslatingPageLoader).onActivated()
+                    val firstPage = activity.viewModel.state.value.viewerChapters!!.currChapter.pages!!.first()
+                    scenario.onActivity { it.viewModel.onPageSelected(firstPage) }
                     assertEquals(
-                        "Automatic reactivation must not retry an error",
+                        "An ordinary selected-page callback must not retry a chapter queue error",
                         TranslationItem.Status.ERROR,
                         entries().single().status,
                     )
@@ -568,8 +577,8 @@ class YakuyomiReaderTest {
                         chapterDir.findFile(".yakuyomi")!!.findFile("001.orig.png")!!
                             .openInputStream().use { it.readBytes() },
                     )
-                    repeat(3) { loader.onActivated() }
-                    assertTrue("Completed activation must not enqueue again", entries().isEmpty())
+                    repeat(3) { scenario.onActivity { it.viewModel.onPageSelected(firstPage) } }
+                    assertTrue("Completed selection must not enqueue a chapter", entries().isEmpty())
                     assertEquals(3, server.requests.size)
                     assertTrue(
                         "Same loader must survive every retry",

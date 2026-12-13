@@ -9,9 +9,9 @@ internal object TallImageSplitCalculator {
         return (imageHeight - 1) / optimalImageHeight + 1
     }
 
-    fun shouldSplit(imageWidth: Int, imageHeight: Int, optimalImageHeight: Int): Boolean {
+    fun tallPartCount(imageWidth: Int, imageHeight: Int, optimalImageHeight: Int): Int {
         require(imageWidth > 0) { "imageWidth must be positive" }
-        return imageHeight > imageWidth * 3 &&
-            calculatePartCount(imageHeight, optimalImageHeight) > 1
+        if (imageHeight <= imageWidth.toLong() * 3) return 1
+        return calculatePartCount(imageHeight, optimalImageHeight)
     }
 }

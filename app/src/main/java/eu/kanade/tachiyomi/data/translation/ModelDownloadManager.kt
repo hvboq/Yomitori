@@ -6,25 +6,31 @@ import androidx.core.app.NotificationManagerCompat
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.data.translation.TranslationEngineConfig.ModelGroup
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import li.joye.yakuyomi.engine.ModelDownloader
+import li.joye.yakuyomi.engine.ModelFileAccess
 import li.joye.yakuyomi.engine.ModelProgress
+import li.joye.yakuyomi.engine.RemoteModel
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.File
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
+import kotlin.coroutines.CoroutineContext
 
 /**
  * 模型自動下載的 reader 端管理者（BYOM 手動放檔的「自動版」）。
@@ -42,19 +48,33 @@ import javax.net.ssl.SSLException
  * 偵測器兩組共用：誰先下誰帶進來；[delete] 只在另一組也不用它時才刪。只裝其中一組的人另一組就是「未就緒」，
  * 事後從那一頁補齊。prune（清 manifest 外的殘留檔）仍用**整份** manifest 當 keep-set，下這組不會清掉那組。
  */
-class ModelDownloadManager(private val context: Context) {
+class ModelDownloadManager internal constructor(
+    private val context: Context,
+    private val fetchManifest: suspend () -> List<RemoteModel>,
+    private val ensureModels: suspend (
+        List<RemoteModel>,
+        File,
+        (RemoteModel) -> Unit,
+        (ModelProgress) -> Unit,
+    ) -> Unit,
+    private val releaseEngine: () -> Unit,
+    coroutineContext: CoroutineContext = Dispatchers.IO,
+) {
+    constructor(context: Context) : this(
+        context,
+        { ModelDownloader.fetchManifest(MANIFEST_URL) },
+        { models, dir, published, progress -> ModelDownloader.ensure(models, dir, published, progress) },
+        Injekt.get<TranslationEngineService>()::shutdownAsync,
+    )
 
-    /**
-     * 常駐引擎服務：模型檔換新後要主動叫它釋放（見 [download] 末尾的說明）。
-     * 取法對齊本層既有風格（[PageTranslator]/[TranslationManager] 也是欄位 `Injekt.get()`）。
-     */
-    private val engineService: TranslationEngineService = Injekt.get()
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + coroutineContext)
 
     private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
 
+    // A failed batch may have published files. Keep the current engine until a translation batch succeeds.
+    private var releaseOnTranslationSuccess = false
+    private var downloadGeneration = 0L
     private val _filesRevision = MutableStateFlow(0)
 
     /**
@@ -80,29 +100,38 @@ class ModelDownloadManager(private val context: Context) {
     }
 
     /** 觸發某組下載（任一組已在下載中則忽略——同一個資料夾、同一條通知，不並行）。 */
+    @Synchronized
     fun download(group: ModelGroup) {
         if (_state.value is State.Running) return
+        val generation = ++downloadGeneration
         update(State.Running(group, context.stringResource(MR.strings.model_dl_preparing), 0))
         scope.launch {
-            try {
-                val manifest = ModelDownloader.fetchManifest(
-                    "https://raw.githubusercontent.com/joyeli/yakuyomi-engine/883737078aecb92ed796efac571bf066e217b1ab/models.json",
-                )
+            var filesChanged = false
+            fun recordChange(affectsTranslation: Boolean) {
+                filesChanged = true
+                if (affectsTranslation) {
+                    synchronized(this@ModelDownloadManager) {
+                        if (generation == downloadGeneration) {
+                            releaseOnTranslationSuccess = true
+                        }
+                    }
+                }
+            }
+            val terminal = try {
+                val manifest = fetchManifest()
                 // 只下這組的檔（偵測器兩組都含；ensure 對已存在且 sha256 相符的檔直接跳過 → 另一組已帶進來就不重抓）。
                 val models = manifest.filter { group in TranslationEngineConfig.groupsOfRole(it.role) }
                 val dir = TranslationEngineConfig.downloadedDir(context)
                 val total = models.sumOf { it.size }.coerceAtLeast(1)
                 var completed = 0L
-                // 本次是否真的有新檔落地（決定要不要叫 warm 引擎釋放，見本函式末尾）。
-                // 判準用 [ModelProgress.Verifying]：它只在「真的下載完一顆」之後才發（引擎 ModelDownloader.ensure
-                // 對已存在且 size+sha256 相符的檔是直接發 Done 跳過、不發 Verifying），且不受檔案大小影響
-                // （Downloading 每 ~1MB 才回報一次，小檔如 .param 可能一次都沒報）。
-                var modelsChanged = false
-                ModelDownloader.ensure(models, dir) { p ->
+                ensureModels(models, dir, { published ->
+                    recordChange(ModelGroup.TRANSLATION in TranslationEngineConfig.groupsOfRole(published.role))
+                }) { p ->
                     when (p) {
                         is ModelProgress.Downloading -> {
                             val pct = ((completed + p.bytes) * 100 / total).toInt().coerceIn(0, 100)
-                            update(
+                            updateIfCurrent(
+                                generation,
                                 State.Running(
                                     group,
                                     context.stringResource(MR.strings.model_dl_downloading, p.name),
@@ -111,8 +140,8 @@ class ModelDownloadManager(private val context: Context) {
                             )
                         }
                         is ModelProgress.Verifying -> {
-                            modelsChanged = true // 走到驗證＝這顆是剛下載下來的新檔（非跳過）
-                            update(
+                            updateIfCurrent(
+                                generation,
                                 State.Running(
                                     group,
                                     context.stringResource(MR.strings.model_dl_verifying, p.name),
@@ -125,7 +154,8 @@ class ModelDownloadManager(private val context: Context) {
                             // 共用一份 .bin 共三檔、v5 的 charseg 一個 role 兩顆各 .param+.bin 共四檔，
                             // 用 role 找會重覆算 .param、漏掉 .bin）。
                             completed += models.firstOrNull { it.name == p.name }?.size ?: 0
-                            update(
+                            updateIfCurrent(
+                                generation,
                                 State.Running(
                                     group,
                                     context.stringResource(MR.strings.model_dl_done_one, p.name),
@@ -145,27 +175,61 @@ class ModelDownloadManager(private val context: Context) {
                 // keep 空（理論上的退化 manifest）就不 prune——絕不因空清單掃掉已下載好的模型。
                 val keep = manifest.map { it.name }.toSet()
                 if (keep.isNotEmpty()) {
-                    dir.listFiles()?.forEach { f ->
-                        if (!f.isFile || f.name in keep) return@forEach
-                        val fileGroups = TranslationEngineConfig.groupsOfFile(f.name)
-                        // 刪掉殘留＝模型資料夾內容變了（下次解析可能挑到不同檔）→ 也算 modelsChanged。
-                        if ((group in fileGroups || fileGroups.isEmpty()) && f.delete()) modelsChanged = true
+                    fun retired(name: String): Boolean {
+                        val groups = TranslationEngineConfig.groupsOfFile(name)
+                        return name !in keep && (group in groups || groups.isEmpty())
+                    }
+                    ModelDownloader.discardStagedUpdates(dir, ::retired)
+                    ModelFileAccess.withStableNames {
+                        dir.listFiles()?.forEach { f ->
+                            if (!f.isFile || !retired(f.name)) return@forEach
+                            val fileGroups = TranslationEngineConfig.groupsOfFile(f.name)
+                            if (f.delete()) {
+                                recordChange(group == ModelGroup.TRANSLATION || ModelGroup.TRANSLATION in fileGroups)
+                            }
+                        }
                     }
                 }
-                if (modelsChanged) _filesRevision.value++
-                update(State.Done(group))
-                // ★ 模型換新後主動釋放 warm 引擎（下次翻譯會 lazy 重建、載到新權重）。
-                // 原因：[TranslationEngineService.ensureEngine] 只比對 [configSignature]（一堆 pref 值），
-                // **模型檔路徑/內容不在簽章裡**（要 stat SAF/檔案系統，每頁翻譯都做太貴）→ 引擎 warm 時按「下載/更新
-                // 翻譯模型」，新權重落地後引擎不會自己重建，會沿用舊模型 session。這裡在下載**全部成功**後補一次釋放。
-                // 只在真有新檔落地（或清掉殘留）且是翻譯組時做——夜讀組的 CharSegmenter 不由此服務持有，
-                // 換新檔後由夜讀端下次建構時自然載到（偵測器若在夜讀組被更新，翻譯引擎沿用舊檔到下次釋放；可接受）。
-                if (modelsChanged && group == ModelGroup.TRANSLATION) engineService.shutdownAsync()
-            } catch (t: Throwable) {
+                TranslationEngineConfig.pruneSafCacheForDownloadedGroup(context, group)
+                val shouldRelease = synchronized(this@ModelDownloadManager) {
+                    if (generation == downloadGeneration && releaseOnTranslationSuccess) {
+                        releaseOnTranslationSuccess = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRelease) releaseEngine()
+                State.Done(group)
+            } catch (cancelled: CancellationException) {
+                synchronized(this@ModelDownloadManager) {
+                    if (filesChanged) _filesRevision.update { it + 1 }
+                    if (generation == downloadGeneration) {
+                        _state.value = State.Idle
+                        cancelNotification()
+                    }
+                }
+                throw cancelled
+            } catch (error: Error) {
+                synchronized(this@ModelDownloadManager) {
+                    if (filesChanged) _filesRevision.update { it + 1 }
+                    if (generation == downloadGeneration) {
+                        _state.value = State.Idle
+                        cancelNotification()
+                    }
+                }
+                throw error
+            } catch (t: Exception) {
                 // 原始例外訊息只進 logcat：引擎的 sha256 訊息是中文、OkHttp／JSON 的是英文，直接上畫面（設定頁副標＋
                 // 失敗通知）會跟介面語言對不上。畫面用 [localizedError] 的分類文字，判斷不中就退回通用的「下載失敗」。
                 logcat(LogPriority.ERROR, t) { "模型下載失敗（${group.name}）：${t.message}" }
-                update(State.Error(group, localizedError(t)))
+                State.Error(group, localizedError(t))
+            }
+            synchronized(this@ModelDownloadManager) {
+                if (filesChanged) _filesRevision.update { it + 1 }
+                if (generation == downloadGeneration) {
+                    update(terminal)
+                }
             }
         }
     }
@@ -178,8 +242,10 @@ class ModelDownloadManager(private val context: Context) {
      * 刪翻譯組後主動釋放 warm 引擎（它可能還握著剛刪的檔的 session；下次 isReady 會判未就緒）。
      * 下載中不刪（同一個資料夾在寫）。回傳刪了幾個檔。
      */
+    @Synchronized
     fun delete(group: ModelGroup): Int {
         if (_state.value is State.Running) return 0
+        downloadGeneration++
         val dir = TranslationEngineConfig.downloadedDir(context)
         val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
         fun localOnly(g: ModelGroup) = files.any { TranslationEngineConfig.groupsOfFile(it.name) == setOf(g) }
@@ -188,25 +254,34 @@ class ModelDownloadManager(private val context: Context) {
             ModelGroup.TRANSLATION -> localOnly(ModelGroup.NIGHT) || TranslationEngineConfig.charSegResolvable(context)
             ModelGroup.NIGHT -> localOnly(ModelGroup.TRANSLATION) || TranslationEngineConfig.hasAllModels(context)
         }
-        var removed = 0
-        files.forEach { f ->
-            val groups = TranslationEngineConfig.groupsOfFile(f.name)
-            val shared = groups.size > 1 // 偵測器：兩組共用，另一組還裝著就留
-            val hit = when {
-                group !in groups -> false
-                !shared -> true
-                else -> !otherInstalled
-            }
-            if (hit && f.delete()) removed++
+        fun belongsToDeletedGroup(name: String): Boolean {
+            val groups = TranslationEngineConfig.groupsOfFile(name)
+            return group in groups && (groups.size == 1 || !otherInstalled)
         }
+        ModelDownloader.discardStagedUpdates(dir, ::belongsToDeletedGroup)
+        val removed = ModelFileAccess.withStableNames {
+            files.count { belongsToDeletedGroup(it.name) && it.delete() }
+        } + TranslationEngineConfig.pruneSafCache(context, ::belongsToDeletedGroup)
         if (removed > 0) {
-            _state.value = State.Idle // 清掉上一輪 Done/Error 副標（Idle→Idle 不發射，重掃靠 filesRevision）
-            _filesRevision.value++
-            if (group == ModelGroup.TRANSLATION) engineService.shutdownAsync()
+            _filesRevision.update { it + 1 }
+            _state.value = State.Idle
+            cancelNotification()
+            if (group == ModelGroup.TRANSLATION) {
+                releaseEngine()
+                releaseOnTranslationSuccess = false
+            }
         }
         return removed
     }
 
+    @Synchronized
+    private fun updateIfCurrent(generation: Long, s: State) {
+        if (generation == downloadGeneration) {
+            update(s)
+        }
+    }
+
+    @Synchronized
     private fun update(s: State) {
         _state.value = s
         when (s) {
@@ -227,6 +302,10 @@ class ModelDownloadManager(private val context: Context) {
                 notify(context.stringResource(MR.strings.model_dl_notif_failed), s.message, ongoing = false)
             State.Idle -> Unit
         }
+    }
+
+    private fun cancelNotification() {
+        runCatching { NotificationManagerCompat.from(context).cancel(Notifications.ID_MODEL_DOWNLOAD) }
     }
 
     /**
@@ -259,6 +338,7 @@ class ModelDownloadManager(private val context: Context) {
                 .setContentTitle(title)
                 .setContentText(text)
                 .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
             if (ongoing) builder.setProgress(100, percent, false)
             NotificationManagerCompat.from(context).notify(Notifications.ID_MODEL_DOWNLOAD, builder.build())
@@ -268,6 +348,9 @@ class ModelDownloadManager(private val context: Context) {
     }
 
     private companion object {
+        const val MANIFEST_URL =
+            "https://raw.githubusercontent.com/hvboq/yomitori-engine/models-v6/models.json"
+
         /** 引擎 [ModelDownloader] 的 HTTP 失敗訊息格式：`HTTP <狀態碼>`。 */
         val HTTP_STATUS = Regex("""HTTP (\d+)""")
     }

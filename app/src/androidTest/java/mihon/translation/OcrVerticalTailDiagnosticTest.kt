@@ -323,7 +323,7 @@ class OcrVerticalTailDiagnosticTest {
         val pe = peMethod.invoke(Ocr.Companion, steps) as FloatArray
         val handle = Ocr::class.java.getDeclaredField("ncnnHandle").apply { isAccessible = true }.getLong(ocr)
         val start = SystemClock.elapsedRealtimeNanos()
-        check(NcnnBackend.ocrCtc(handle, tensor, width, height, pe, steps, idx, logp, true) == steps)
+        check(NcnnBackend.ocrCtc(handle, tensor, width, height, pe, steps, dictionary.size, idx, logp, true) == steps)
         val elapsed = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0
         val tokens = JSONArray()
         val trace = JSONArray()

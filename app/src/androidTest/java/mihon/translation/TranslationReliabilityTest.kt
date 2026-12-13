@@ -16,16 +16,22 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import li.joye.yakuyomi.engine.Detector
 import li.joye.yakuyomi.engine.EngineConfig
+import li.joye.yakuyomi.engine.FailureKind
 import li.joye.yakuyomi.engine.Inpainter
 import li.joye.yakuyomi.engine.InpainterConfig
 import li.joye.yakuyomi.engine.LlmModels
+import li.joye.yakuyomi.engine.LlmProviders
 import li.joye.yakuyomi.engine.LlmTranslator
 import li.joye.yakuyomi.engine.ModelSource
 import li.joye.yakuyomi.engine.Ocr
 import li.joye.yakuyomi.engine.PageResult
 import li.joye.yakuyomi.engine.Pipeline
+import li.joye.yakuyomi.engine.Pt
 import li.joye.yakuyomi.engine.RenderConfig
+import li.joye.yakuyomi.engine.Renderer
+import li.joye.yakuyomi.engine.TextLine
 import li.joye.yakuyomi.engine.TextOrientation
+import li.joye.yakuyomi.engine.TextRegion
 import li.joye.yakuyomi.engine.Translator
 import li.joye.yakuyomi.engine.TranslatorConfig
 import org.json.JSONArray
@@ -60,11 +66,11 @@ class TranslationReliabilityTest {
         ),
     ).toString()
 
-    private fun translator(server: OneResponseServer) = LlmTranslator(
+    private fun translator(server: OneResponseServer, endpoint: String = server.url) = LlmTranslator(
         "",
         TranslatorConfig(
             provider = "custom",
-            apiBase = server.url,
+            apiBase = endpoint,
             model = "fixture",
             sampleSource = "",
             sampleTarget = "",
@@ -105,6 +111,42 @@ class TranslationReliabilityTest {
                 val result = translator(server).translateDetailed(listOf("一"))
                 assertTrue(result.error.orEmpty(), result.error.orEmpty().contains("exceeds 1 MiB"))
             }
+        }
+    }
+
+    @Test
+    fun oversizedRateLimitBodyKeepsItsStatusAndTheSourcePage() = runBlocking<Unit> {
+        val queries = listOf("一", "二")
+        for (declared in listOf(true, false)) {
+            OneResponseServer { it.reply("x".repeat(1024 * 1024 + 1), declared, status = 429) }.use { server ->
+                val result = translator(server).use { it.translateDetailed(queries) }
+                assertEquals("HTTP 429", result.error)
+                assertEquals(FailureKind.RATE_LIMIT, result.failure?.kind)
+                assertEquals(queries, result.translations)
+            }
+        }
+    }
+
+    @Test
+    fun discoveryKeepsAuthStatusForAnOversizedErrorWithoutAContentLength() = runBlocking<Unit> {
+        OneResponseServer("GET") { socket ->
+            socket.reply("x".repeat(1024 * 1024 + 1), declared = false, status = 401)
+        }.use { server ->
+            assertTrue(LlmModels.list(server.url, ModelSource.OPENAI, "").isEmpty())
+            assertEquals("HTTP 401", LlmModels.lastError)
+        }
+    }
+
+    @Test
+    fun interruptedErrorDetailStillReportsBadRequest() = runBlocking<Unit> {
+        OneResponseServer { socket ->
+            // Terminate the connection after the headers, before the promised detail arrives.
+            val headers = "HTTP/1.1 400 Bad Request\r\nContent-Length: 20\r\nConnection: close\r\n\r\n"
+            socket.getOutputStream().write(headers.toByteArray())
+        }.use { server ->
+            val result = translator(server).use { it.translateDetailed(listOf("一")) }
+            assertEquals("HTTP 400", result.error)
+            assertEquals(FailureKind.HTTP_REQUEST, result.failure?.kind)
         }
     }
 
@@ -150,6 +192,166 @@ class TranslationReliabilityTest {
     }
 
     @Test
+    fun baseOptionsReachTheModelListWithoutChangingItsPath() = runBlocking<Unit> {
+        OneResponseServer("GET") { it.reply("""{"data":[{"id":"fixture"}]}""") }.use { server ->
+            val base =
+                server.url.substringBefore("/v1/") + "/team/chat/completions-gateway/v1/?view=a%2Fb&view=c#mobile"
+            val endpoint = LlmProviders.modelsUrlOf(LlmProviders.byId("custom"), base)
+            assertEquals(listOf("fixture"), LlmModels.list(endpoint, ModelSource.OPENAI, "").map { it.id })
+            assertEquals("GET /team/chat/completions-gateway/v1/models?view=a%2Fb&view=c HTTP/1.1", server.requestLine)
+        }
+    }
+
+    @Test
+    fun baseOptionsReachTheChatRouteWithoutChangingItsPath() = runBlocking<Unit> {
+        OneResponseServer { it.reply(response("<|1|>하나")) }.use { server ->
+            val base =
+                server.url.substringBefore("/v1/") + "/team/chat/completions-gateway/v1/?view=a%2Fb&view=c#mobile"
+            val endpoint = LlmProviders.chatUrlOf(LlmProviders.byId("custom"), base)
+            val result = translator(server, endpoint).translateDetailed(listOf("一"))
+            assertEquals(
+                "POST /team/chat/completions-gateway/v1/chat/completions?view=a%2Fb&view=c HTTP/1.1",
+                server.requestLine,
+            )
+            assertEquals(listOf("하나"), result.translations)
+            assertEquals(null, result.error)
+        }
+    }
+
+    @Test
+    fun aModelListAddressPostsTranslationsToItsSiblingChatRoute() = runBlocking<Unit> {
+        OneResponseServer { it.reply(response("<|1|>하나")) }.use { server ->
+            val address = server.url.substringBefore("/v1/") + "/team/v1/models?view=short"
+            val endpoint = LlmProviders.chatUrlOf(LlmProviders.byId("custom"), address)
+            val result = translator(server, endpoint).translateDetailed(listOf("一"))
+            assertEquals("POST /team/v1/chat/completions HTTP/1.1", server.requestLine)
+            assertEquals(listOf("하나"), result.translations)
+            assertEquals(null, result.error)
+        }
+    }
+
+    @Test
+    fun anExplicitModelListAddressKeepsItsDiscoveryQuery() = runBlocking<Unit> {
+        OneResponseServer("GET") { it.reply("""{"data":[{"id":"fixture"}]}""") }.use { server ->
+            val address = server.url.substringBefore("/v1/") + "/team/v1/models?view=short"
+            val endpoint = LlmProviders.modelsUrlOf(LlmProviders.byId("custom"), address)
+            assertEquals(listOf("fixture"), LlmModels.list(endpoint, ModelSource.OPENAI, "").map { it.id })
+            assertEquals("GET /team/v1/models?view=short HTTP/1.1", server.requestLine)
+        }
+    }
+
+    @Test
+    fun invalidUtf8InATranslationKeepsTheSource() = runBlocking<Unit> {
+        val body = response("<|1|>안~녕").encodeToByteArray()
+        body[body.indexOf('~'.code.toByte())] = 0xff.toByte()
+        OneResponseServer { it.reply(body) }.use { server ->
+            translator(server).use { client ->
+                val result = client.translateDetailed(listOf("こんにちは"))
+                assertEquals(FailureKind.INVALID_RESPONSE, result.failure?.kind)
+                assertEquals(listOf("こんにちは"), result.translations)
+            }
+        }
+    }
+
+    @Test
+    fun invalidUtf8InAModelIdIsAnInvalidResponse() = runBlocking<Unit> {
+        val body = """{"data":[{"id":"model-~"}]}""".encodeToByteArray()
+        body[body.indexOf('~'.code.toByte())] = 0xff.toByte()
+        OneResponseServer("GET") { it.reply(body) }.use { server ->
+            val result = LlmModels.listDetailed(server.url, ModelSource.OPENAI, "")
+            assertEquals(FailureKind.INVALID_RESPONSE, result.failure)
+            assertTrue(result.models.isEmpty())
+        }
+    }
+
+    @Test
+    fun validReplacementCharactersAndDeclaredCharsetsSurviveDecoding() = runBlocking<Unit> {
+        val target = "안�녕"
+        for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE)) {
+            val body = response("<|1|>$target").toByteArray(charset)
+            OneResponseServer {
+                it.reply(body, contentType = "application/json; charset=${charset.name()}")
+            }.use { server ->
+                translator(server).use { client ->
+                    val result = client.translateDetailed(listOf("こんにちは"))
+                    assertNull(result.error)
+                    assertEquals(listOf(target), result.translations)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun openAiDiscoveryKeepsUsableIdsFromAMixedList() = runBlocking<Unit> {
+        val body = """{"data":[{},null,{"id":7},{"id":null},{"id":" "},{"id":"z"},{"id":"a"},{"id":"a"}]}"""
+        OneResponseServer("GET") { it.reply(body) }.use { server ->
+            val result = LlmModels.listDetailed(server.url, ModelSource.OPENAI, "")
+            assertEquals(null, result.failure)
+            assertEquals(listOf("a", "z"), result.models.map { it.id })
+        }
+    }
+
+    @Test
+    fun geminiDiscoveryKeepsOnlyUsableChatModelIds() = runBlocking<Unit> {
+        val body = """{"models":[null,{"supportedGenerationMethods":["generateContent"]},
+            {"name":"models/","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/embed","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/chat","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/chat","supportedGenerationMethods":["generateContent"]}]}"""
+        OneResponseServer("GET") { it.reply(body) }.use { server ->
+            val result = LlmModels.listDetailed(server.url, ModelSource.GEMINI, "")
+            assertEquals(null, result.failure)
+            assertEquals(listOf("chat"), result.models.map { it.id })
+        }
+    }
+
+    @Test
+    fun discoveryDistinguishesMalformedRowsFromAnEmptyCompatibleList() = runBlocking<Unit> {
+        for ((source, body) in listOf(
+            ModelSource.OPENAI to """{"data":[{"id":null}]}""",
+            ModelSource.GEMINI to """{"models":[{"name":7,"supportedGenerationMethods":["generateContent"]}]}""",
+        )) {
+            OneResponseServer("GET") { it.reply(body) }.use { server ->
+                val result = LlmModels.listDetailed(server.url, source, "")
+                assertEquals(FailureKind.INVALID_RESPONSE, result.failure)
+                assertTrue(result.models.isEmpty())
+            }
+        }
+        val embeddings = """{"models":[{"name":"models/embed","supportedGenerationMethods":["embedContent"]}]}"""
+        OneResponseServer("GET") { it.reply(embeddings) }.use { server ->
+            val result = LlmModels.listDetailed(server.url, ModelSource.GEMINI, "")
+            assertEquals(null, result.failure)
+            assertTrue(result.models.isEmpty())
+        }
+    }
+
+    @Test
+    fun modelDiscoveryKeepsFailuresWithTheirOwnRequest() = runBlocking<Unit> {
+        val release = CountDownLatch(1)
+        OneResponseServer("GET") {
+            check(release.await(10, TimeUnit.SECONDS))
+            it.reply("{}", status = 401)
+        }.use { denied ->
+            val pending = async { LlmModels.listDetailed(denied.url, ModelSource.OPENAI, "") }
+            try {
+                withTimeout(5_000) { while (denied.received.count != 0L) delay(10) }
+                val empty = OneResponseServer("GET") { it.reply("{\"data\":[]}") }.use { server ->
+                    LlmModels.listDetailed(server.url, ModelSource.OPENAI, "")
+                }
+                release.countDown()
+                val failed = pending.await()
+                assertEquals(FailureKind.AUTH, failed.failure)
+                assertTrue(failed.models.isEmpty())
+                assertEquals(null, empty.failure)
+                assertTrue(empty.models.isEmpty())
+                assertEquals("HTTP 401", LlmModels.lastError)
+            } finally {
+                release.countDown()
+            }
+        }
+    }
+
+    @Test
     fun modelDiscoveryDoesNotFollowRedirectsOrExposeReflectedCredentials() = runBlocking<Unit> {
         OneResponseServer("GET") { it.reply("{\"data\":[]}") }.use { destination ->
             OneResponseServer("GET") { socket ->
@@ -177,6 +379,200 @@ class TranslationReliabilityTest {
         }.use { server ->
             assertTrue(LlmModels.list(server.url, ModelSource.OPENAI, "test-only-secret").isEmpty())
             assertEquals("HTTP 401", LlmModels.lastError)
+        }
+    }
+
+    @Test
+    fun openAiNullFinishReasonSucceedsAndNullContentIsInvalid() = runBlocking<Unit> {
+        val nullFinish = JSONObject().put(
+            "choices",
+            JSONArray().put(
+                JSONObject()
+                    .put("finish_reason", JSONObject.NULL)
+                    .put("message", JSONObject().put("content", "<|1|>안녕하세요").put("refusal", JSONObject.NULL)),
+            ),
+        ).toString()
+        OneResponseServer("POST") { it.reply(nullFinish) }.use { server ->
+            val translator = LlmTranslator(
+                apiKey = "",
+                cfg = TranslatorConfig(
+                    provider = "custom",
+                    apiBase = server.url,
+                    model = "neutral-model",
+                ),
+            )
+            try {
+                val result = translator.translateDetailed(listOf("こんにちは"))
+                assertNull(result.error)
+                assertNull(result.failure)
+                assertEquals(listOf("안녕하세요"), result.translations)
+            } finally {
+                translator.close()
+            }
+        }
+        val nullContent = JSONObject().put(
+            "choices",
+            JSONArray().put(
+                JSONObject()
+                    .put("finish_reason", "stop")
+                    .put("message", JSONObject().put("content", JSONObject.NULL).put("refusal", JSONObject.NULL)),
+            ),
+        ).toString()
+        OneResponseServer("POST") { it.reply(nullContent) }.use { server ->
+            val translator = LlmTranslator(
+                apiKey = "",
+                cfg = TranslatorConfig(
+                    provider = "custom",
+                    apiBase = server.url,
+                    model = "neutral-model",
+                ),
+            )
+            try {
+                val result = translator.translateDetailed(listOf("こんにちは"))
+                assertNotNull(result.error)
+                assertEquals(FailureKind.INVALID_RESPONSE, result.failure?.kind)
+            } finally {
+                translator.close()
+            }
+        }
+    }
+
+    @Test
+    fun structuredContentArrayAndLeadingBomSucceedWhileRefusalAndMalformedPartsFail(): Unit = runBlocking {
+        fun arrayResponse(parts: JSONArray): String = JSONObject().put(
+            "choices",
+            JSONArray().put(
+                JSONObject()
+                    .put("finish_reason", "stop")
+                    .put("message", JSONObject().put("content", parts).put("refusal", JSONObject.NULL)),
+            ),
+        ).toString()
+
+        // 1. Plain text content part array succeeds.
+        val textArray = arrayResponse(
+            JSONArray().put(JSONObject().put("type", "text").put("text", "<|1|>하나")),
+        )
+        OneResponseServer("POST") { it.reply(textArray) }.use { server ->
+            val result = translator(server).use { it.translateDetailed(listOf("一")) }
+            assertNull(result.error)
+            assertEquals(listOf("하나"), result.translations)
+        }
+
+        // 2. Leading thinking/reasoning parts followed by text/output_text parts succeed.
+        val reasoningThenText = arrayResponse(
+            JSONArray()
+                .put(JSONObject().put("type", "thinking").put("thinking", "draft"))
+                .put(JSONObject().put("type", "reasoning").put("reasoning", "step"))
+                .put(JSONObject().put("type", "text").put("text", "<|1|>하"))
+                .put(JSONObject().put("type", "output_text").put("text", "나")),
+        )
+        OneResponseServer("POST") { it.reply(reasoningThenText) }.use { server ->
+            val result = translator(server).use { it.translateDetailed(listOf("一")) }
+            assertNull(result.error)
+            assertEquals(listOf("하나"), result.translations)
+        }
+
+        // 3. Single leading UTF-8 BOM before JSON body succeeds for both LlmTranslator and LlmModels.
+        OneResponseServer("POST") { it.reply("\uFEFF" + response("<|1|>하나")) }.use { server ->
+            val result = translator(server).use { it.translateDetailed(listOf("一")) }
+            assertNull(result.error)
+            assertEquals(listOf("하나"), result.translations)
+        }
+        OneResponseServer("GET") { it.reply("\uFEFF{\"data\":[{\"id\":\"bom-openai\"}]}") }.use { server ->
+            val result = LlmModels.listDetailed(server.url, ModelSource.OPENAI, "")
+            assertNull(result.failure)
+            assertEquals(listOf("bom-openai"), result.models.map { it.id })
+        }
+        val geminiBom = "\uFEFF{\"models\":[{\"name\":\"models/bom-gemini\"," +
+            "\"supportedGenerationMethods\":[\"generateContent\"]}]}"
+        OneResponseServer("GET") { it.reply(geminiBom) }.use { server ->
+            val result = LlmModels.listDetailed(server.url, ModelSource.GEMINI, "")
+            assertNull(result.failure)
+            assertEquals(listOf("bom-gemini"), result.models.map { it.id })
+        }
+
+        // 4. Refusal parts, trailing reasoning, missing/non-string fields, and non-string/non-array content fail.
+        val invalidBodies = listOf(
+            arrayResponse(JSONArray()),
+            arrayResponse(JSONArray().put(JSONObject().put("type", "thinking").put("thinking", "only"))),
+            arrayResponse(
+                JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", "<|1|>하나"))
+                    .put(JSONObject().put("type", "reasoning").put("reasoning", "after")),
+            ),
+            arrayResponse(JSONArray().put(JSONObject().put("type", "refusal").put("refusal", "no"))),
+            arrayResponse(JSONArray().put(JSONObject().put("type", "image_url").put("url", "x"))),
+            arrayResponse(JSONArray().put(JSONObject().put("type", "text").put("text", 123))),
+            arrayResponse(JSONArray().put(JSONObject().put("type", "text"))),
+            arrayResponse(JSONArray().put("raw-string")),
+            JSONObject().put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put("finish_reason", "stop")
+                        .put("message", JSONObject().put("content", 42)),
+                ),
+            ).toString(),
+            JSONObject().put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put("finish_reason", "stop")
+                        .put("message", JSONObject().put("content", JSONObject())),
+                ),
+            ).toString(),
+        )
+        for (body in invalidBodies) {
+            OneResponseServer("POST") { it.reply(body) }.use { server ->
+                val result = translator(server).use { it.translateDetailed(listOf("一")) }
+                assertNotNull(body, result.error)
+                assertEquals(body, FailureKind.INVALID_RESPONSE, result.failure?.kind)
+                assertEquals(listOf("一"), result.translations)
+            }
+        }
+    }
+
+    @Test
+    fun narrowReflowBubbleWithLargeFontMaxFitsSmallerFontWithoutThrowing() {
+        val page = Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888).apply {
+            Canvas(this).apply {
+                drawColor(Color.BLACK)
+                drawRect(60f, 30f, 100f, 170f, Paint().apply { color = Color.WHITE })
+            }
+        }
+        try {
+            val line = TextLine(
+                listOf(Pt(74f, 40f), Pt(86f, 40f), Pt(86f, 160f), Pt(74f, 160f)),
+                0.95f,
+            ).apply {
+                text = "あ"
+                direction = "v"
+            }
+            val region = TextRegion(
+                lines = listOf(line),
+                direction = "v",
+                angle = 0f,
+                cx = 80f,
+                cy = 100f,
+                boxW = 12f,
+                boxH = 120f,
+            ).apply { translatedText = "가" }
+            val rendered = Renderer.render(
+                page,
+                listOf(region),
+                RenderConfig(
+                    fontSizeMin = 9,
+                    fontSizeMax = 120,
+                    fontBorder = true,
+                    orientation = TextOrientation.HORIZONTAL,
+                ),
+            )
+            try {
+                assertEquals(200, rendered.width)
+                assertEquals(200, rendered.height)
+            } finally {
+                rendered.recycle()
+            }
+        } finally {
+            page.recycle()
         }
     }
 
@@ -340,11 +736,19 @@ private class OneResponseServer(expectedMethod: String = "POST", respond: (Socke
     }
 }
 
-private fun Socket.reply(body: String, declared: Boolean = true) {
-    val bytes = body.toByteArray(Charsets.UTF_8)
+private fun Socket.reply(body: String, declared: Boolean = true, status: Int = 200) =
+    reply(body.encodeToByteArray(), declared, status)
+
+private fun Socket.reply(
+    bytes: ByteArray,
+    declared: Boolean = true,
+    status: Int = 200,
+    contentType: String = "application/json",
+) {
     val length = if (declared) "Content-Length: ${bytes.size}\r\n" else ""
     getOutputStream().apply {
-        write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n${length}Connection: close\r\n\r\n".toByteArray())
+        val headers = "HTTP/1.1 $status Fixture\r\nContent-Type: $contentType\r\n${length}Connection: close\r\n\r\n"
+        write(headers.toByteArray())
         write(bytes)
         flush()
     }

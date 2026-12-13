@@ -36,6 +36,8 @@ class WebViewScreen(
             initialTitle = initialTitle,
             url = url,
             headers = viewModel.headers,
+            trustedOrigin = viewModel.trustedOrigin,
+            userAgent = viewModel.userAgent,
             defaultUserAgentProvider = viewModel::defaultUserAgentProvider,
             onUrlChange = { assistUrl = it },
             onShare = { viewModel.shareWebpage(context, it) },

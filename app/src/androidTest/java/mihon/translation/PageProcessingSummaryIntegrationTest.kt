@@ -117,6 +117,11 @@ class PageProcessingSummaryIntegrationTest {
             PageProgress(SIZE, SIZE, emptyList(), noTextDetected = true) to PageProcessingReason.NO_TEXT,
             progress(RegionState.INTENTIONALLY_KEPT, policyIds = setOf(0)) to PageProcessingReason.OCR_POLICY_KEPT,
             progress(RegionState.INTENTIONALLY_KEPT) to PageProcessingReason.RESPONSE_FILTERED,
+            progress(
+                RegionState.INTENTIONALLY_KEPT,
+                RegionState.INTENTIONALLY_KEPT,
+                policyIds = setOf(0),
+            ) to PageProcessingReason.MIXED_KEPT,
         )
         for ((finalProgress, reason) in cases) {
             withFixture(ScriptedEngine(Kind.SKIPPED, finalProgress)) { fixture ->
@@ -124,6 +129,7 @@ class PageProcessingSummaryIntegrationTest {
                 // Its result must remain distinct from translated completion and actual failure.
                 val outcome = fixture.translateDetailed()
                 assertEquals("SKIPPED", outcome.result.name)
+                assertEquals(reason, outcome.skipReason)
                 assertNull(outcome.failureCode)
                 assertFalse(
                     "Fresh unchanged classification must not invalidate the display or Night image",
@@ -154,7 +160,9 @@ class PageProcessingSummaryIntegrationTest {
             check(fixture.summary.mkdir())
             val sentinel = File(fixture.summary, "owned-sentinel").apply { writeText("neutral summary obstruction") }
             val sentinelBytes = sentinel.readBytes()
-            assertEquals("SKIPPED", fixture.translate().name)
+            val kept = fixture.translateDetailed()
+            assertEquals(PageTranslator.SinglePageResult.SKIPPED, kept.result)
+            assertEquals(PageProcessingReason.NO_TEXT, kept.skipReason)
             assertNull(fixture.readWithoutMutation())
             assertArrayEquals(sentinelBytes, sentinel.readBytes())
             assertTrue(sentinel.delete() && fixture.summary.delete())
@@ -164,6 +172,7 @@ class PageProcessingSummaryIntegrationTest {
             fixture.engine.selectFresh(Kind.FAILED, null, "Korean")
             val failedOutcome = fixture.translateDetailed()
             assertEquals(PageTranslator.SinglePageResult.NOT_TRANSLATED, failedOutcome.result)
+            assertNull(failedOutcome.skipReason)
             assertFalse("A failed attempt must not claim a display write", failedOutcome.displayChanged)
             assertArrayEquals(fixture.initialBytes, fixture.page.readBytes())
             if (fixture.original.exists()) assertArrayEquals(fixture.initialBytes, fixture.original.readBytes())
@@ -256,6 +265,7 @@ class PageProcessingSummaryIntegrationTest {
 
                 val restoredOutcome = fixture.translateDetailed()
                 assertEquals("SKIPPED", restoredOutcome.result.name)
+                assertEquals(reason, restoredOutcome.skipReason)
                 assertNull(restoredOutcome.failureCode)
                 assertTrue(
                     "Restoring the preserved source must invalidate its former display and Night image",
@@ -508,7 +518,8 @@ class PageProcessingSummaryIntegrationTest {
 
     private suspend fun withFixture(engine: ScriptedEngine, block: suspend (Fixture) -> Unit) {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
-        check(target.packageName == "app.yomitori.yakuyomi.audit") {
+        val auditPackage = "app.yomitori.yakuyomi.audit"
+        check(target.packageName == auditPackage || target.packageName.startsWith("$auditPackage.")) {
             "Processing summary integration requires the isolated audit installation"
         }
         val directory = File(target.cacheDir, "processing-summary-${UUID.randomUUID()}").apply { check(mkdir()) }
@@ -517,10 +528,7 @@ class PageProcessingSummaryIntegrationTest {
         val isolatedContext = object : ContextWrapper(target) {
             override fun getFilesDir(): File = isolatedFiles
         }
-        val storageField = TranslationEngineConfig::class.java.getDeclaredField("storagePreferences").apply {
-            isAccessible = true
-        }
-        val originalStorage = storageField.get(TranslationEngineConfig)
+        val originalStorage = TranslationEngineConfig.storagePreferencesOverride
         val memoryStorage = StoragePreferences(
             object : FolderProvider {
                 override fun directory(): File = directory
@@ -530,8 +538,8 @@ class PageProcessingSummaryIntegrationTest {
         )
         var fixture: Fixture? = null
         try {
-            storageField.set(TranslationEngineConfig, memoryStorage)
-            assertSame(memoryStorage, storageField.get(TranslationEngineConfig))
+            TranslationEngineConfig.storagePreferencesOverride = memoryStorage
+            assertSame(memoryStorage, TranslationEngineConfig.storagePreferences)
             // Satisfy only the presence gate. A warmed scripted engine never parses these bytes.
             val models = File(isolatedFiles, "models").apply { check(mkdir()) }
             for (base in listOf("dbnet_detect.ncnn", "ocr_48px_ctc.ncnn", "aot")) {
@@ -546,8 +554,8 @@ class PageProcessingSummaryIntegrationTest {
                 withContext(NonCancellable) { fixture?.close() }
             } finally {
                 try {
-                    storageField.set(TranslationEngineConfig, originalStorage)
-                    assertSame(originalStorage, storageField.get(TranslationEngineConfig))
+                    TranslationEngineConfig.storagePreferencesOverride = originalStorage
+                    assertSame(originalStorage, TranslationEngineConfig.storagePreferencesOverride)
                 } finally {
                     check(directory.canonicalFile.parentFile == target.cacheDir.canonicalFile)
                     assertTrue("Cannot remove owned summary fixture", directory.deleteRecursively())
@@ -565,7 +573,7 @@ class PageProcessingSummaryIntegrationTest {
         val original = File(materials, OriginalMaterial.exactName(PAGE))
         val summary = File(materials, PageProcessingSummaryCodec.exactName(PAGE))
         val store get() = PartialPageStore.forUniFile(context, chapter, requireNotNull(UniFile.fromFile(materials)))
-        private val preferences = TranslationPreferences(InMemoryPreferenceStore())
+        private val preferences = TranslationPreferences(fixtureProviderStore("page-processing-summary"))
         private val service = TranslationEngineService(context).also {
             field("translationPreferences").set(it, preferences)
             val signature = TranslationEngineService::class.java.getDeclaredMethod(

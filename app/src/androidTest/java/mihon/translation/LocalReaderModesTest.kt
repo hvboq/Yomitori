@@ -4,11 +4,15 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.SystemClock
+import android.view.ViewGroup
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
+import com.davemorrissey.labs.subscaleview.decoder.ImageRegionDecoder
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
@@ -16,13 +20,18 @@ import eu.kanade.tachiyomi.ui.reader.loader.DirectoryPageLoader
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.L2RDoublePagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.L2RPagerViewer
+import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerDoublePageHolder
+import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerPageHolder
+import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.R2LDoublePagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.R2LPagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.pager.VerticalPagerViewer
 import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonViewer
+import eu.kanade.tachiyomi.util.view.isVisibleOnScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -47,6 +56,7 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Viewer/navigation smoke only: six distinct local pages, no OCR, translation server, or manga network. */
 @RunWith(AndroidJUnit4::class)
@@ -105,6 +115,9 @@ class LocalReaderModesTest {
                         assertViewer(mode, checkNotNull(activity.viewModel.state.value.viewer))
                         waitFor("$mode first page") { activity.viewModel.state.value.currentPage == 1 }
                         assertPage(activity, directory, images, 0)
+                        if (mode == ReadingMode.LEFT_TO_RIGHT) {
+                            recycleWhileLandscapeZoomIsPending(scenario, activity)
+                        }
                         // In double-page mode, cover=1 and the next spread=2+3; page 3 is the
                         // representative page in both directions and is unfinished in every mode.
                         move(scenario, activity, 2)
@@ -119,15 +132,20 @@ class LocalReaderModesTest {
                             }
                         }
                     }
+                    var closedImage: RetiredImage? = null
                     ActivityScenario.launch<ReaderActivity>(intent).use { scenario ->
                         val activity = ready(scenario, mode)
                         assertViewer(mode, checkNotNull(activity.viewModel.state.value.viewer))
                         waitFor("$mode restored third page") { activity.viewModel.state.value.currentPage == 3 }
                         assertPage(activity, directory, images, 2)
+                        val retired = selectedPagerImage(scenario, activity, 2)
                         move(scenario, activity, PAGE_COUNT - 1)
                         waitFor("$mode last page") { activity.viewModel.state.value.currentPage == PAGE_COUNT }
                         assertPage(activity, directory, images, PAGE_COUNT - 1)
+                        retired?.let(::awaitRetiredImage)
+                        closedImage = selectedPagerImage(scenario, activity, PAGE_COUNT - 1)
                     }
+                    closedImage?.let(::awaitRetiredImage)
                     // Completed chapters intentionally reopen at the beginning; only unfinished
                     // position persistence is asserted above. None of these operations may edit pages.
                     images.forEachIndexed { index, bytes ->
@@ -138,6 +156,103 @@ class LocalReaderModesTest {
         } finally {
             if (createdChapters.isNotEmpty()) chapters.removeChaptersWithIds(createdChapters)
             root.deleteRecursively() // This invocation's private synthetic root only.
+        }
+    }
+
+    private data class RetiredImage(
+        val holder: ReaderPageImageView,
+        val image: SubsamplingScaleImageView,
+        val bitmap: Bitmap?,
+        val decoder: ImageRegionDecoder?,
+    )
+
+    private fun recycleWhileLandscapeZoomIsPending(
+        scenario: ActivityScenario<ReaderActivity>,
+        activity: ReaderActivity,
+    ) {
+        val selected = checkNotNull(selectedPagerImage(scenario, activity, 0))
+        val wide = Bitmap.createBitmap(1800, 600, Bitmap.Config.ARGB_8888)
+        val eligible = AtomicBoolean()
+        val drained = AtomicBoolean()
+        val previousObserver = selected.holder.onImageLoaded
+        try {
+            scenario.onActivity {
+                selected.holder.onImageLoaded = {
+                    val image = selected.image
+                    val handler = checkNotNull(image.handler)
+                    eligible.set(
+                        image.isAttachedToWindow && image.isVisibleOnScreen() && image.isReady &&
+                            image.sWidth > image.sHeight && image.scale == image.minScale,
+                    )
+                    // onReady schedules landscape zoom before notifying this observer.
+                    handler.post {
+                        selected.holder.recycle()
+                        handler.postDelayed({ drained.set(true) }, 650)
+                    }
+                }
+                selected.holder.setImage(
+                    BitmapDrawable(context.resources, wide),
+                    ReaderPageImageView.Config(zoomDuration = 0, landscapeZoom = true),
+                )
+            }
+            waitFor("recycled landscape zoom callback") { drained.get() }
+            assertTrue("Attached wide image must schedule landscape zoom", eligible.get())
+            scenario.onActivity {
+                assertTrue(wide.isRecycled)
+                assertTrue(!selected.image.isReady && selected.image.sWidth == 0)
+            }
+        } finally {
+            scenario.onActivity {
+                selected.holder.onImageLoaded = previousObserver
+                selected.holder.recycle()
+            }
+            if (!wide.isRecycled) wide.recycle()
+        }
+    }
+
+    private fun selectedPagerImage(
+        scenario: ActivityScenario<ReaderActivity>,
+        activity: ReaderActivity,
+        index: Int,
+    ): RetiredImage? {
+        if (activity.viewModel.state.value.viewer !is PagerViewer) return null
+        var captured: RetiredImage? = null
+        waitFor("selected pager image before retirement") {
+            scenario.onActivity { current ->
+                val pager = current.findViewById<ViewGroup>(eu.kanade.tachiyomi.R.id.reader_pager)
+                val holder = (0 until pager.childCount).map { pager.getChildAt(it) }.firstOrNull {
+                    when (it) {
+                        is PagerPageHolder -> it.page.index == index
+                        is PagerDoublePageHolder -> it.pair.first.index == index || it.pair.second?.index == index
+                        else -> false
+                    }
+                } as? ReaderPageImageView
+                val image = holder?.let { view ->
+                    (0 until view.childCount).firstNotNullOfOrNull {
+                        view.getChildAt(it) as? SubsamplingScaleImageView
+                    }
+                }
+                if (holder != null && image?.isReady == true && image.isImageLoaded) {
+                    val bitmap = SubsamplingScaleImageView::class.java.getDeclaredField("bitmap")
+                        .apply { isAccessible = true }.get(image) as? Bitmap
+                    val decoder = SubsamplingScaleImageView::class.java.getDeclaredField("decoder")
+                        .apply { isAccessible = true }.get(image) as? ImageRegionDecoder
+                    if (bitmap != null || decoder != null) captured = RetiredImage(holder, image, bitmap, decoder)
+                }
+            }
+            captured != null
+        }
+        return checkNotNull(captured)
+    }
+
+    private fun awaitRetiredImage(retired: RetiredImage) {
+        waitFor("destroyed pager image resources") {
+            var released = false
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                released = retired.holder.parent == null && !retired.image.isReady && retired.image.sWidth == 0 &&
+                    retired.bitmap?.isRecycled != false && retired.decoder?.isReady() != true
+            }
+            released
         }
     }
 

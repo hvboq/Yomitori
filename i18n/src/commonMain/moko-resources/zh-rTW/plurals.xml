@@ -135,4 +135,7 @@
     <plurals name="rerender_skipped_no_materials">
         <item quantity="other">略過 %d 話：翻譯時沒開「保留重繪素材」，沒有重繪素材</item>
     </plurals>
+    <plurals name="rerender_skipped_no_original">
+        <item quantity="other">略過 %d 話：找不到可讀取的原圖</item>
+    </plurals>
 </resources>
