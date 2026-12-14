@@ -977,7 +977,7 @@
     <string name="engine_status_cold">번역 엔진을 아직 불러오지 않았습니다</string>
     <string name="engine_preload_action">엔진 미리 불러오기</string>
     <string name="engine_unload">엔진 해제 (약 250MB 확보)</string>
-    <string name="pref_translation_download_models_idle">약 247 MB · 다운로드 후 파일 무결성을 확인합니다.</string>
+    <string name="pref_translation_download_models_idle">약 99 MB · 다운로드 후 파일 무결성을 확인합니다.</string>
     <string name="pref_translation_download_models_done">모델 다운로드 완료</string>
     <string name="pref_translation_target_lang">번역 언어</string>
     <string name="pref_translation_source_lang">원문 언어</string>
@@ -1431,7 +1431,7 @@
     <string name="pref_translation_privacy_full">번역 시 처리 방식:\n• 설정한 번역 서버로 OCR 텍스트와 적용되는 용어·메모·말투 지침을 전송합니다. 이미지는 기기에 보관합니다. 본인 키와 서버 주소를 사용합니다.\n• 이미지, 글자 검출, OCR, 원문 제거는 모두 기기 내에서 처리되며 외부로 전송되지 않습니다.\n• API 키는 Android Keystore를 통해 기기에 암호화되어 저장됩니다.\n• 이 앱은 별도의 분석이나 텔레메트리를 추가하지 않습니다.\n• 전송 내용과 사용량은 선택한 서비스의 약관을 따르며, 클라우드 번역은 비용이 발생할 수 있습니다.</string>
     <string name="pref_translation_model_status_checking">확인 중…</string>
     <string name="pref_translation_model_status_missing">%1$s (없음 = 저장공간의 models/ 폴더에 모델 파일을 넣거나 “OCR·원문 제거 모델 다운로드”를 탭하세요)</string>
-    <string name="pref_translation_model_status_outdated">⚠️ 구버전 형식의 모델이 감지되었습니다 — 업데이트할 때까지 번역이 꺼집니다. v2 엔진에는 NCNN 모델 세트가 필요합니다. 아래의 “모델 업데이트”를 탭해 다시 다운로드하세요.</string>
+    <string name="pref_translation_model_status_outdated">⚠️ 구버전 형식의 모델이 감지되었습니다 — 업데이트할 때까지 번역이 꺼집니다. v6 엔진에는 Aidoku V2 NCNN 모델 세트가 필요합니다. 아래의 “모델 업데이트”를 탭해 다시 다운로드하세요.</string>
     <string name="pref_translation_download_models_error">실패: %s (탭하여 다시 시도)</string>
     <string name="pref_translation_render_update_title">번역된 회차 업데이트</string>
     <string name="pref_translation_render_update_upgrade">원문 제거 방식이 변경되었습니다. 번역된 모든 회차를 현재 설정으로 다시 그릴까요? 제거 품질을 높이는 방향으로만 업그레이드하며 낮추지는 않습니다 (더 좋은 결과 유지). 재식자 자료가 저장된 폴더 형식 다운로드 회차만 대상입니다.</string>
@@ -1705,4 +1705,23 @@
     <string name="translation_glossary_storage_help">용어집은 기기 내 비공개 공간에 별도 암호화 없이 저장되며 서재 백업에서 제외됩니다. 용어를 옮기려면 용어 내보내기를 사용하세요.</string>
     <string name="translation_glossary_applies_next">변경 사항은 다음 번역 시도부터 적용됩니다. 완료된 페이지의 표현을 바꾸려면 해당 페이지를 다시 번역하세요.</string>
     <string name="translation_failure_glossary_context_unavailable">용어집을 적용할 수 없어 기존 페이지를 보존했습니다.</string>
+    <string name="aix_sources_title">Aidoku (.aix) 소스</string>
+    <string name="action_manage_aix_sources">.aix 소스 관리</string>
+    <string name="aix_sources_add">.aix 파일 추가</string>
+    <string name="aix_sources_empty">추가된 Aidoku (.aix) 소스가 없습니다</string>
+    <string name="aix_sources_import_success">%1$s (v%2$d) 소스를 추가했습니다</string>
+    <string name="aix_sources_import_failed">.aix 소스를 추가할 수 없습니다: %1$s</string>
+    <string name="aix_sources_uninstall_title">.aix 소스 제거</string>
+    <string name="aix_sources_uninstall_confirm">%1$s (%2$s) 소스를 제거할까요? 서재에 저장된 작품은 유지됩니다.</string>
+    <string name="aix_sources_uninstalled">%1$s 소스를 제거했습니다</string>
+    <string name="aix_sources_nsfw_badge">18+</string>
+    <string name="aix_sources_nsfw_hidden_hint">성인(18+) 소스로 표시되어 설정에서 성인 소스 표시를 켜야 목록에 나타납니다.</string>
+    <string name="aix_sources_meta">%1$s · v%2$d · %3$s</string>
+    <string name="aix_sources_open_filter">.aix 소스 열기</string>
+    <string name="aix_sources_unsafe_uri">안전하지 않거나 지원되지 않는 .aix 파일 URI입니다</string>
+    <string name="aix_sources_install_confirm_title">.aix 소스를 설치할까요?</string>
+    <string name="aix_sources_replace_confirm_title">설치된 .aix 소스를 교체할까요?</string>
+    <string name="aix_sources_install_confirm_body">%1$s (%2$s, v%3$d) 소스를 설치할까요?\nSHA-256: %4$s\n\n신뢰할 수 없는 .aix WebAssembly 소스는 네트워크 요청과 설정 저장을 수행할 수 있습니다.</string>
+    <string name="aix_sources_replace_confirm_body">설치된 %1$s (%2$s, v%3$d -> v%4$d) 소스를 교체할까요?\n새 SHA-256: %5$s\n\n교체 전 패키지의 신뢰 여부를 확인하세요.</string>
+    <string name="aix_sources_replace_clear_prefs">저장된 소스 인증 정보 및 설정 초기화</string>
 </resources>

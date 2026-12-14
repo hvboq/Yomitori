@@ -3,8 +3,11 @@ package eu.kanade.tachiyomi.extension.util
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
+import androidx.core.app.ServiceCompat
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.notification.Notifications
@@ -32,7 +35,28 @@ class ExtensionInstallService : Service() {
             setContentTitle(stringResource(MR.strings.ext_install_service_notif))
             setProgress(100, 100, true)
         }.build()
-        startForeground(Notifications.ID_EXTENSION_INSTALLER, notification)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, Notifications.ID_EXTENSION_INSTALLER, notification, fgsType)
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onTimeout(startId: Int) {
+        handleShortServiceTimeout(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleShortServiceTimeout(startId)
+    }
+
+    private fun handleShortServiceTimeout(startId: Int) {
+        logcat(LogPriority.WARN) { "ExtensionInstallService reached shortService timeout; stopping service ($startId)" }
+        installer?.onDestroy()
+        installer = null
+        stopSelf(startId)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

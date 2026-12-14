@@ -1406,7 +1406,6 @@
     <string name="migrationListScreen.skipActionLabel">Don\'t migrate</string>
     <string name="migrationListScreen.migrateNowActionLabel">Migrate now</string>
     <string name="migrationListScreen.copyNowActionLabel">Copy now</string>
-    <string name="migrationListScreen.copyNowActionLabel">Copy now</string>
     <string name="migrationListScreen.exitDialogTitle">Stop migrating?</string>
     <string name="migrationListScreen.exitDialog.stopLabel">Stop</string>
     <string name="migrationListScreen.exitDialog.cancelLabel">Cancel</string>
@@ -1481,10 +1480,10 @@
     <string name="pref_translation_model_status_missing">%1$s (missing = put the models in the storage models/ folder, or tap Download models)</string>
     <string name="translation_models_outdated_action">Model files are missing or incompatible. Check models/ or update in Settings → Translation.</string>
     <string name="translation_models_missing_action">Select the storage folder containing models/ or download models in Settings → Translation.</string>
-    <string name="pref_translation_model_status_outdated">⚠️ Old-format models detected — translation is off until you update. The v2 engine needs the NCNN model set: tap “Update models” below to re-download.</string>
+    <string name="pref_translation_model_status_outdated">⚠️ Old-format models detected — translation is off until you update. The v6 engine needs the Aidoku V2 NCNN model set: tap “Update models” below to re-download.</string>
     <string name="pref_translation_download_models">Download models</string>
     <string name="pref_translation_update_models">Update models</string>
-    <string name="pref_translation_download_models_idle">Auto-download the models (~250 MB) from the release + sha256 verify</string>
+    <string name="pref_translation_download_models_idle">Auto-download the models (~99 MB) from the release + sha256 verify</string>
     <string name="pref_translation_download_models_done">Download complete</string>
     <string name="pref_translation_download_models_error">Failed: %s (tap to retry)</string>
     <string name="pref_translation_target_lang">Target language</string>
@@ -1881,4 +1880,23 @@
     <string name="translation_glossary_storage_help">Glossaries use private device storage without extra encryption. Library backups exclude glossaries. To move terms, use Export terms.</string>
     <string name="translation_glossary_applies_next">Changes apply to new translation attempts. Translate a completed page again to update its wording.</string>
     <string name="translation_failure_glossary_context_unavailable">The glossary could not be applied. The previous page was preserved.</string>
+    <string name="aix_sources_title">Aidoku (.aix) sources</string>
+    <string name="action_manage_aix_sources">Manage .aix sources</string>
+    <string name="aix_sources_add">Add .aix file</string>
+    <string name="aix_sources_empty">No Aidoku (.aix) sources added yet</string>
+    <string name="aix_sources_import_success">Imported %1$s (v%2$d)</string>
+    <string name="aix_sources_import_failed">Failed to import .aix source: %1$s</string>
+    <string name="aix_sources_uninstall_title">Remove .aix source</string>
+    <string name="aix_sources_uninstall_confirm">Remove %1$s (%2$s)? Library manga will remain under a stub source.</string>
+    <string name="aix_sources_uninstalled">Removed %1$s</string>
+    <string name="aix_sources_nsfw_badge">18+</string>
+    <string name="aix_sources_nsfw_hidden_hint">This source is marked 18+ and hidden while NSFW sources are disabled in Settings.</string>
+    <string name="aix_sources_meta">%1$s · v%2$d · %3$s</string>
+    <string name="aix_sources_open_filter">Open .aix source</string>
+    <string name="aix_sources_unsafe_uri">Unsafe or unsupported .aix file URI</string>
+    <string name="aix_sources_install_confirm_title">Install .aix source?</string>
+    <string name="aix_sources_replace_confirm_title">Replace installed .aix source?</string>
+    <string name="aix_sources_install_confirm_body">Install %1$s (%2$s, v%3$d)?\nSHA-256: %4$s\n\nUntrusted .aix WebAssembly sources can make network requests and store preferences.</string>
+    <string name="aix_sources_replace_confirm_body">Replace installed %1$s (%2$s, v%3$d -> v%4$d)?\nNew SHA-256: %5$s\n\nCheck package trustworthiness before replacing.</string>
+    <string name="aix_sources_replace_clear_prefs">Clear saved source credentials and settings</string>
 </resources>

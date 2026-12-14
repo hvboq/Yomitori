@@ -195,10 +195,17 @@ object TranslationEngineConfig {
     private fun rolePresent(context: Context, saf: Lazy<UniFile?>, vararg keywords: String): Boolean =
         presentExt(context, saf, ".param", *keywords) || presentExt(context, saf, ".onnx", *keywords)
 
-    private fun matchesRoleCacheFile(name: String, keywords: Array<out String>, includeMixed: Boolean): Boolean {
+    private fun matchesRoleCacheFile(
+        name: String,
+        keywords: Array<out String>,
+        includeMixed: Boolean,
+        legacyKeywords: Array<out String> = emptyArray(),
+    ): Boolean {
         val lower = name.lowercase(Locale.ROOT)
-        if (!lower.endsWith(".param") && !lower.endsWith(".bin")) return false
+        val isModelArtifact = lower.endsWith(".param") || lower.endsWith(".bin") || lower.endsWith(".onnx")
+        if (!isModelArtifact) return false
         return keywords.any { lower.contains(it) } ||
+            legacyKeywords.any { lower.contains(it) } ||
             (includeMixed && (lower.contains("manga_rec") || lower.contains("ocr")))
     }
 
@@ -262,8 +269,11 @@ object TranslationEngineConfig {
         saf: Lazy<UniFile?>,
         vararg keywords: String,
         includeMixed: Boolean = false,
+        legacyKeywords: Array<String> = emptyArray(),
     ): String? {
-        val roleMatcher: (String) -> Boolean = { name -> matchesRoleCacheFile(name, keywords, includeMixed) }
+        val roleMatcher: (String) -> Boolean = { name ->
+            matchesRoleCacheFile(name, keywords, includeMixed, legacyKeywords)
+        }
         downloadedNcnnModel(context, *keywords)?.let { downloaded ->
             bestEffortPruneSafCache(context, roleMatcher)
             return downloaded.absolutePath
@@ -504,10 +514,20 @@ object TranslationEngineConfig {
         // Aidoku V2 五顆全 NCNN：RF-DETR 版面分析 + PP-OCRv6 偵測 + PP-OCRv6 OCR（含選配 mixed 與 3-gram LM）
         // + S6 字形去字遮罩 U-Net + AOT-1024 整頁去字。
         val layoutNcnn = resolveNcnnRole(context, saf, LAYOUT_KEYWORD) ?: return null
-        val detNcnn = resolveNcnnRole(context, saf, DETECTOR_KEYWORD) ?: return null
+        val detNcnn = resolveNcnnRole(
+            context,
+            saf,
+            DETECTOR_KEYWORD,
+            legacyKeywords = arrayOf("dbnet", "comictextdetector"),
+        ) ?: return null
         val ocr = resolveOcrRole(context, saf) ?: return null
         val maskUnetNcnn = resolveNcnnRole(context, saf, MASK_UNET_KEYWORD) ?: return null
-        val aotNcnn = resolveNcnnRole(context, saf, AOT_KEYWORD) ?: return null
+        val aotNcnn = resolveNcnnRole(
+            context,
+            saf,
+            AOT_KEYWORD,
+            legacyKeywords = arrayOf("aot", "lama"),
+        ) ?: return null
         val ngramBin = resolveOptionalNgram(context, saf, ocr)
         val alphabet = context.assets.open(ALPHABET).bufferedReader().use { it.readLines() }
         // 夜讀人物分割（ModelSet.charSegYoloNcnn/charSegCsegNcnn）刻意留 null：翻譯引擎用不到，

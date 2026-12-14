@@ -140,12 +140,14 @@ class ModelDownloadManager internal constructor(
                             )
                         }
                         is ModelProgress.Verifying -> {
+                            val verifyingBytes = models.firstOrNull { it.name == p.name }?.size ?: 0L
+                            val pct = ((completed + verifyingBytes) * 100 / total).toInt().coerceIn(0, 100)
                             updateIfCurrent(
                                 generation,
                                 State.Running(
                                     group,
                                     context.stringResource(MR.strings.model_dl_verifying, p.name),
-                                    (completed * 100 / total).toInt().coerceIn(0, 100),
+                                    pct,
                                 ),
                             )
                         }

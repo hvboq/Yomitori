@@ -20,11 +20,14 @@ import eu.kanade.presentation.browse.SourceOptionsDialog
 import eu.kanade.presentation.browse.SourcesScreen
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.TabContent
+import eu.kanade.tachiyomi.ui.browse.aix.AixSourcesScreen
+import eu.kanade.tachiyomi.ui.browse.extension.details.SourcePreferencesScreen
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceScreen
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceViewModel
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.GlobalSearchScreen
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import mihon.source.aidoku.AixSourceManager
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import uy.kohesive.injekt.Injekt
@@ -49,6 +52,10 @@ fun Screen.sourcesTab(): TabContent {
                 title = stringResource(MR.strings.action_filter),
                 icon = Icons.Outlined.FilterList,
                 onClick = { navigator.push(SourcesFilterScreen()) },
+            ),
+            AppBar.OverflowAction(
+                title = stringResource(MR.strings.action_manage_aix_sources),
+                onClick = { navigator.push(AixSourcesScreen()) },
             ),
         ),
         content = { contentPadding, snackbarHostState ->
@@ -99,6 +106,10 @@ fun Screen.sourcesTab(): TabContent {
 
             state.dialog?.let { dialog ->
                 val source = dialog.source
+                val aixManager = remember { Injekt.get<AixSourceManager>() }
+                val aixSource = remember(source.id) { aixManager.getSource(source.id) }
+                val isAixSource = aixSource != null
+                val hasAixSettings = aixSource?.pkg?.hasConfigurableSettings == true
                 SourceOptionsDialog(
                     source = source,
                     onClickPin = {
@@ -108,6 +119,22 @@ fun Screen.sourcesTab(): TabContent {
                     onClickDisable = {
                         viewModel.toggleSource(source)
                         viewModel.closeDialog()
+                    },
+                    onClickSettings = if (hasAixSettings) {
+                        {
+                            viewModel.closeDialog()
+                            navigator.push(SourcePreferencesScreen(source.id))
+                        }
+                    } else {
+                        null
+                    },
+                    onClickManageAix = if (isAixSource) {
+                        {
+                            viewModel.closeDialog()
+                            navigator.push(AixSourcesScreen())
+                        }
+                    } else {
+                        null
                     },
                     onDismiss = viewModel::closeDialog,
                 )

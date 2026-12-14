@@ -109,8 +109,8 @@ android {
     defaultConfig {
         applicationId = "app.yomitori.yakuyomi"
 
-        versionCode = 126
-        versionName = "0.23.0-yomitori.60"
+        versionCode = 127
+        versionName = "0.23.0-yomitori.61"
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getLatestCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getLatestCommitSha()}\"")
@@ -364,6 +364,9 @@ dependencies {
     // HTML parser
     implementation(libs.jsoup)
 
+    // WebAssembly runtime (.aix sources)
+    implementation(libs.chicory.runtime)
+
     // Disk
     implementation(libs.diskLruCache)
     implementation(libs.unifile)
@@ -450,4 +453,8 @@ androidComponents {
         // Layout Inspector's Compose tree
         it.packaging.resources.excludes.add("META-INF/*.version")
     }
+}
+
+tasks.withType<Test>().configureEach {
+    System.getProperty("aixLiveSmoke")?.let { systemProperty("aixLiveSmoke", it) }
 }

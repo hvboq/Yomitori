@@ -89,6 +89,7 @@ import eu.kanade.tachiyomi.data.translation.StartupEnginePrewarm
 import eu.kanade.tachiyomi.data.updater.AppUpdateChecker
 import eu.kanade.tachiyomi.extension.api.ExtensionApi
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
+import eu.kanade.tachiyomi.ui.browse.aix.AixSourcesScreen
 import eu.kanade.tachiyomi.ui.browse.source.browse.BrowseSourceScreen
 import eu.kanade.tachiyomi.ui.browse.source.globalsearch.GlobalSearchScreen
 import eu.kanade.tachiyomi.ui.deeplink.DeepLinkScreen
@@ -113,6 +114,7 @@ import kotlinx.coroutines.launch
 import logcat.LogPriority
 import mihon.core.migration.Migrator
 import mihon.feature.support.SupportUsScreen
+import mihon.source.aidoku.AixUriPolicy
 import tachiyomi.core.common.Constants
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.system.logcat
@@ -592,6 +594,11 @@ class MainActivity : BaseActivity() {
                 if (ExternalBackupUriPolicy.isSafeExternalBackupUri(this, intent.data)) {
                     navigator.popUntilRoot()
                     navigator.push(RestoreBackupScreen(intent.data.toString()))
+                }
+                // Handling opening of Aidoku .aix packages
+                else if (AixUriPolicy.isSafeExternalAixUri(this, intent.data)) {
+                    navigator.popUntilRoot()
+                    navigator.push(AixSourcesScreen(intent.data.toString()))
                 }
                 // Deep link to add extension store
                 else if (intent.isAddExtensionStoreIntent()) {

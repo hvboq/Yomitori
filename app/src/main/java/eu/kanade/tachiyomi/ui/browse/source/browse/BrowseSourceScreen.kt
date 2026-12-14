@@ -102,6 +102,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import mihon.feature.migration.dialog.MigrateMangaDialog
 import mihon.presentation.core.util.collectAsLazyPagingItems
+import mihon.source.aidoku.AidokuHttpSource
 import mihon.source.hitomi.HitomiSearchQuery
 import mihon.source.hitomi.HitomiSearchSuggestion
 import mihon.source.hitomi.HitomiSource
@@ -191,7 +192,12 @@ data class BrowseSourceScreen(
         var pendingSearchFocus by remember { mutableStateOf(false) }
         val ballFocusRequester = remember { FocusRequester() }
         // Suggestions are source-specific and never submit a search or rewrite a title by themselves.
-        val hitomiSource = viewModel.source as? HitomiSource
+        val suggestionSource = viewModel.source
+        val supportsSearchSuggestions = when (suggestionSource) {
+            is HitomiSource -> true
+            is AidokuHttpSource -> suggestionSource.supportsSearchSuggestions
+            else -> false
+        }
         var hitomiQueryEdited by remember { mutableStateOf(false) }
         var hitomiSelection by remember { mutableStateOf<TextRange?>(null) }
         var lastHitomiToolbarQuery by remember { mutableStateOf(state.toolbarQuery) }
@@ -220,7 +226,7 @@ data class BrowseSourceScreen(
             }
             lastHitomiToolbarQuery = currentQuery
         }
-        val hitomiAutocompleteEnabled = hitomiSource != null && hitomiQueryEdited &&
+        val hitomiAutocompleteEnabled = supportsSearchSuggestions && hitomiQueryEdited &&
             !isSnapshotListing && (!floatingBar || ballExpanded)
         val hitomiToken = HitomiSearchQuery.activeToken(
             state.toolbarQuery,
@@ -235,7 +241,11 @@ data class BrowseSourceScreen(
             delay(250)
             try {
                 val suggestions = withContext(Dispatchers.IO) {
-                    checkNotNull(hitomiSource).getSearchSuggestions(token.text)
+                    when (suggestionSource) {
+                        is HitomiSource -> suggestionSource.getSearchSuggestions(token.text)
+                        is AidokuHttpSource -> suggestionSource.getSearchSuggestions(token.text)
+                        else -> emptyList()
+                    }
                 }
                 currentCoroutineContext().ensureActive()
                 hitomiRequest = token

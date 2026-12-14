@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.backup
 
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
 import eu.kanade.tachiyomi.data.backup.models.StringPreferenceValue
+import mihon.source.aidoku.SharedPreferencesAidokuDefaultsBackend
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 import java.util.Locale
@@ -32,12 +33,16 @@ internal object SourcePreferenceBackupPolicy {
         "authheader",
         "basicauth",
         "bearer",
+        "ipbmemberid",
+        "ipbpasshash",
+        "igneous",
     )
 
     private val SENSITIVE_TOKEN_WORDS = setOf(
         "apikey",
         "password",
         "passwd",
+        "passhash",
         "secret",
         "token",
         "jwt",
@@ -45,13 +50,26 @@ internal object SourcePreferenceBackupPolicy {
         "cookies",
         "authorization",
         "bearer",
+        "igneous",
+        "session",
+        "sessionid",
+        "csrf",
+        "xsrf",
+        "credential",
+        "credentials",
+        "passkey",
     )
 
     private val SENSITIVE_TOKEN_SUFFIXES = setOf(
         "apikey",
         "password",
+        "passhash",
         "secret",
         "token",
+        "sessionid",
+        "passkey",
+        "credential",
+        "credentials",
     )
 
     private val ENDPOINT_EXACT_COMPACT = setOf(
@@ -81,31 +99,42 @@ internal object SourcePreferenceBackupPolicy {
         return id.toLongOrNull()?.toString() == id
     }
 
+    private fun stripRtPrefix(key: String): String =
+        if (key.startsWith(SharedPreferencesAidokuDefaultsBackend.RT_PREFIX)) {
+            key.removePrefix(SharedPreferencesAidokuDefaultsBackend.RT_PREFIX)
+        } else {
+            key
+        }
+
     fun isSensitiveSourcePrefKey(key: String): Boolean {
         if (Preference.isPrivate(key)) return true
-        val rawTokens = splitRawTokens(key)
+        val normalizedKey = stripRtPrefix(key)
+        val rawTokens = splitRawTokens(normalizedKey)
         if (rawTokens.isEmpty()) return false
         val compact = rawTokens.joinToString("")
         if (compact in SENSITIVE_EXACT_COMPACT) return true
-        val camelTokens = splitCamelTokens(key)
+        val camelTokens = splitCamelTokens(normalizedKey)
         val allTokens = (rawTokens + camelTokens).distinct()
         if (allTokens.any { it in SENSITIVE_TOKEN_WORDS }) return true
         if (allTokens.any { token -> SENSITIVE_TOKEN_SUFFIXES.any { suffix -> token.endsWith(suffix) } }) {
             return true
         }
-        return camelTokens.zipWithNext().any { (first, second) ->
+        val pairs = rawTokens.zipWithNext() + camelTokens.zipWithNext()
+        return pairs.any { (first, second) ->
             (first == "api" && second == "key") ||
                 (first == "auth" && second == "header") ||
-                (first == "basic" && second == "auth")
+                (first == "basic" && second == "auth") ||
+                (first == "ipb" && (second == "member" || second == "pass" || second == "hash"))
         }
     }
 
     fun isEndpointSourcePrefKey(key: String): Boolean {
-        val rawTokens = splitRawTokens(key)
+        val normalizedKey = stripRtPrefix(key)
+        val rawTokens = splitRawTokens(normalizedKey)
         if (rawTokens.isEmpty()) return false
         val compact = rawTokens.joinToString("")
         if (compact in ENDPOINT_EXACT_COMPACT) return true
-        val camelTokens = splitCamelTokens(key)
+        val camelTokens = splitCamelTokens(normalizedKey)
         return rawTokens.lastOrNull() in ENDPOINT_LAST_TOKENS ||
             camelTokens.lastOrNull() in ENDPOINT_LAST_TOKENS
     }

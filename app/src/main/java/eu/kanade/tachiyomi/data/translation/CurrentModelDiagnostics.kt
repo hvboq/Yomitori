@@ -416,11 +416,28 @@ internal object CurrentModelDiagnosticSources {
                             )
                     }
                 } else {
-                    addRole(result, spec, selected, candidates, CurrentModelLocation.SAF_SOURCE, multiple)
+                    val matchedNgram = candidates.entries.firstOrNull { isNgramBin(it.name) }?.name
+                    addRole(
+                        result,
+                        spec,
+                        selected,
+                        candidates,
+                        CurrentModelLocation.SAF_SOURCE,
+                        multiple,
+                        resolvedNgramName = matchedNgram,
+                    )
                     // Only the already selected names may be inspected in the private SAF cache directory.
                     // Do not list unrelated private app files merely to find an old SAF copy.
                     val cache = privateCache()
-                    addNamedRole(result, spec, selected.name, cache, CurrentModelLocation.PRIVATE_SAF_CACHE, multiple)
+                    addNamedRole(
+                        result,
+                        spec,
+                        selected.name,
+                        cache,
+                        CurrentModelLocation.PRIVATE_SAF_CACHE,
+                        multiple,
+                        resolvedNgramName = matchedNgram,
+                    )
                 }
             }
         }
@@ -446,7 +463,8 @@ internal object CurrentModelDiagnosticSources {
         directory: ModelDiagnosticDirectory,
         location: CurrentModelLocation,
         ambiguous: Boolean,
-    ) = addNamedRole(output, spec, selected.name, directory, location, ambiguous)
+        resolvedNgramName: String? = null,
+    ) = addNamedRole(output, spec, selected.name, directory, location, ambiguous, resolvedNgramName)
 
     private fun addNamedRole(
         output: MutableList<ModelDiagnosticCandidate>,
@@ -455,6 +473,7 @@ internal object CurrentModelDiagnosticSources {
         directory: ModelDiagnosticDirectory,
         location: CurrentModelLocation,
         ambiguous: Boolean,
+        resolvedNgramName: String? = null,
     ) {
         fun add(role: CurrentModelRole, name: String) {
             output += ModelDiagnosticCandidate(role, location, directory.source(name), selectionAmbiguous = ambiguous)
@@ -464,9 +483,20 @@ internal object CurrentModelDiagnosticSources {
         spec.mixedSuffix?.let {
             add(CurrentModelRole.OCR_MIXED_PARAM, paramName.removeSuffix(".ncnn.param").removeSuffix(".param") + it)
         }
-        spec.ngramName?.let {
-            add(CurrentModelRole.OCR_NGRAM_BIN, it)
+        spec.ngramName?.let { fallbackNgram ->
+            val effectiveNgram = resolvedNgramName
+                ?: directory.entries.firstOrNull { isNgramBin(it.name) }?.name
+                ?: fallbackNgram
+            add(CurrentModelRole.OCR_NGRAM_BIN, effectiveNgram)
         }
+    }
+
+    private fun isNgramBin(name: String): Boolean {
+        val lower = name.lowercase(java.util.Locale.ROOT)
+        return !lower.startsWith(".") &&
+            lower.endsWith(".bin") &&
+            !lower.endsWith(".ncnn.bin") &&
+            lower.contains("manga_ngram")
     }
 
     /**

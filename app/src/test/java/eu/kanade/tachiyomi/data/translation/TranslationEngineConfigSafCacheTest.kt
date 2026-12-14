@@ -215,6 +215,45 @@ class TranslationEngineConfigSafCacheTest {
         TranslationEngineConfig.modelsOutdated(context) shouldBe false
     }
 
+    @Test
+    fun `v6 downloaded detector and inpaint roles prune legacy dbnet and aot SAF cache orphans`() {
+        val filesDir = temporary.resolve("files-v6-prune").toFile().apply { check(mkdir()) }
+        val downloadedDir = File(filesDir, "models").apply { check(mkdir()) }
+        File(downloadedDir, "manga_det_v03.ncnn.param").writeBytes(byteArrayOf(1))
+        File(downloadedDir, "manga_det_v03.ncnn.bin").writeBytes(byteArrayOf(2))
+        File(downloadedDir, "aot_1024.ncnn.param").writeBytes(byteArrayOf(3))
+        File(downloadedDir, "aot_1024.ncnn.bin").writeBytes(byteArrayOf(4))
+
+        val safCache = File(filesDir, "saf-models").apply { check(mkdir()) }
+        val legacyDetParam = File(safCache, "dbnet_detect.ncnn.param").apply { writeBytes(byteArrayOf(5)) }
+        val legacyDetBin = File(safCache, "dbnet_detect.ncnn.bin").apply { writeBytes(byteArrayOf(6)) }
+        val legacyCtd = File(safCache, "comictextdetector.onnx").apply { writeBytes(byteArrayOf(7)) }
+        val legacyAotParam = File(safCache, "mit_aot_fixed512.ncnn.param").apply { writeBytes(byteArrayOf(8)) }
+        val legacyAotBin = File(safCache, "mit_aot_fixed512.ncnn.bin").apply { writeBytes(byteArrayOf(9)) }
+        val unrelatedSaf = File(safCache, "other_keep.ncnn.param").apply { writeBytes(byteArrayOf(10)) }
+
+        val context = testContext(filesDir, emptyMap())
+        TranslationEngineConfig.resolveNcnnRole(
+            context,
+            lazyOf(null),
+            "manga_det",
+            legacyKeywords = arrayOf("dbnet", "comictextdetector"),
+        )
+        TranslationEngineConfig.resolveNcnnRole(
+            context,
+            lazyOf(null),
+            "aot_1024",
+            legacyKeywords = arrayOf("aot", "lama"),
+        )
+
+        legacyDetParam.exists() shouldBe false
+        legacyDetBin.exists() shouldBe false
+        legacyCtd.exists() shouldBe false
+        legacyAotParam.exists() shouldBe false
+        legacyAotBin.exists() shouldBe false
+        unrelatedSaf.exists() shouldBe true
+    }
+
     private fun testContext(filesDir: File, uriMap: Map<Uri, ByteArray>): Context {
         val resolver = mockk<ContentResolver>()
         every { resolver.openInputStream(any()) } answers {

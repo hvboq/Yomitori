@@ -1114,10 +1114,10 @@
     <string name="pref_translation_model_status_missing">%1$s（缺＝把模型放到儲存位置的 models/，或用下方「下載模型」）</string>
     <string name="translation_models_outdated_action">模型檔案缺少或不相容。請檢查儲存位置 models/，或至 設定 → 翻譯 更新模型。</string>
     <string name="translation_models_missing_action">找不到模型。請在儲存位置選擇含 models/ 的資料夾，或至 設定 → 翻譯 下載模型。</string>
-    <string name="pref_translation_model_status_outdated">⚠️ 偵測到舊版模型，翻譯目前無法使用——v2 引擎需要 NCNN 模型集，請按下方「更新模型」重新下載。</string>
+    <string name="pref_translation_model_status_outdated">⚠️ 偵測到舊版模型，翻譯目前無法使用——v6 引擎需要 Aidoku V2 NCNN 模型組，請按下方「更新模型」重新下載。</string>
     <string name="pref_translation_download_models">下載模型</string>
     <string name="pref_translation_update_models">更新模型</string>
-    <string name="pref_translation_download_models_idle">從 release 自動下載模型（約 250 MB）+ sha256 驗證</string>
+    <string name="pref_translation_download_models_idle">從 release 自動下載模型（約 99 MB）+ sha256 驗證</string>
     <string name="pref_translation_download_models_done">下載完成</string>
     <string name="pref_translation_download_models_error">失敗：%s（點選重試）</string>
     <string name="pref_translation_target_lang">目標語言</string>
@@ -1574,4 +1574,23 @@
     <string name="extensionStoresScreen.deleteStore.title">刪除擴充套件商店</string>
     <string name="extensionStoresScreen.deleteStore.body">你是否要刪除擴充套件商店「%1$s」(%2$s)？</string>
     <string name="pref_webtoon_vertical_navigator_on_left">將垂直導航器設於左側</string>
+    <string name="aix_sources_title">Aidoku (.aix) 來源</string>
+    <string name="action_manage_aix_sources">管理 .aix 來源</string>
+    <string name="aix_sources_add">新增 .aix 檔案</string>
+    <string name="aix_sources_empty">尚未新增任何 Aidoku (.aix) 來源</string>
+    <string name="aix_sources_import_success">已匯入 %1$s (v%2$d)</string>
+    <string name="aix_sources_import_failed">無法匯入 .aix 來源：%1$s</string>
+    <string name="aix_sources_uninstall_title">移除 .aix 來源</string>
+    <string name="aix_sources_uninstall_confirm">確定要移除 %1$s (%2$s) 嗎？書庫中已儲存的作品會保留。</string>
+    <string name="aix_sources_uninstalled">已移除 %1$s</string>
+    <string name="aix_sources_nsfw_badge">18+</string>
+    <string name="aix_sources_nsfw_hidden_hint">此來源標記為 18+，在設定中啟用成人來源後才會顯示。</string>
+    <string name="aix_sources_meta">%1$s · v%2$d · %3$s</string>
+    <string name="aix_sources_open_filter">開啟 .aix 來源</string>
+    <string name="aix_sources_unsafe_uri">不安全或不支援的 .aix 檔案 URI</string>
+    <string name="aix_sources_install_confirm_title">要安裝 .aix 來源嗎？</string>
+    <string name="aix_sources_replace_confirm_title">要取代已安裝的 .aix 來源嗎？</string>
+    <string name="aix_sources_install_confirm_body">要安裝 %1$s (%2$s, v%3$d) 嗎？\nSHA-256: %4$s\n\n不受信任的 .aix WebAssembly 來源可發起網路連線並讀寫設定。</string>
+    <string name="aix_sources_replace_confirm_body">要取代已安裝的 %1$s (%2$s, v%3$d -> v%4$d) 嗎？\n新 SHA-256: %5$s\n\n取代前請確認套件是否可信。</string>
+    <string name="aix_sources_replace_clear_prefs">清除已儲存的來源認證與設定</string>
 </resources>

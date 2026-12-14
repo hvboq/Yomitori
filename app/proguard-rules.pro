@@ -73,6 +73,20 @@
 -keepclasseswithmembers class eu.kanade.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class mihon.**$$serializer { *; }
+-keepclassmembers class mihon.** {
+    *** Companion;
+}
+-keepclasseswithmembers class mihon.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class tachiyomi.**$$serializer { *; }
+-keepclassmembers class tachiyomi.** {
+    *** Companion;
+}
+-keepclasseswithmembers class tachiyomi.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 
 -keep class kotlinx.serialization.**
 -keepclassmembers class kotlinx.serialization.** {
@@ -95,3 +109,7 @@
     public <init>();
     public void destroy();
 }
+
+# Chicory pure-JVM WebAssembly runtime (.aix sources)
+-keep class com.dylibso.chicory.** { *; }
+-dontwarn com.dylibso.chicory.**

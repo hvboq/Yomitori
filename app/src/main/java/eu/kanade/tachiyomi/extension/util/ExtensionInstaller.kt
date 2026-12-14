@@ -193,8 +193,14 @@ internal class ExtensionInstaller(
                     tempFile.getUriCompat(context),
                     installer,
                 )
-                ContextCompat.startForegroundService(context, intent)
-                true
+                try {
+                    ContextCompat.startForegroundService(context, intent)
+                    true
+                } catch (e: IllegalStateException) {
+                    logcat(LogPriority.WARN, e) { "Cannot start ExtensionInstallService foreground service" }
+                    updateInstallStep(downloadId, InstallStep.Error)
+                    false
+                }
             }
         }
     }

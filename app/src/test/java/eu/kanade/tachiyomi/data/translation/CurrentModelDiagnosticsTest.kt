@@ -640,6 +640,26 @@ class CurrentModelDiagnosticsTest {
             }.state shouldBe CurrentModelObservationState.OBSERVED
         }
 
+    @Test
+    fun `BYOM custom manga_ngram filename resolves OCR_NGRAM_BIN in SAF source and private cache`() {
+        val selected = select(
+            source = {
+                directory(
+                    "manga_rec_v03.ncnn.param" to Source(payload(2)),
+                    "manga_rec_v03.ncnn.bin" to Source(payload(2)),
+                    "manga_ngram_v03_custom.bin" to Source(payload(2)),
+                )
+            },
+        )
+        val ngramRows = selected.files.filter { it.role == CurrentModelRole.OCR_NGRAM_BIN }
+        ngramRows.size shouldBe 2
+        ngramRows.all {
+            it.location == CurrentModelLocation.SAF_SOURCE ||
+                it.location == CurrentModelLocation.PRIVATE_SAF_CACHE
+        } shouldBe
+            true
+    }
+
     private suspend fun observe(
         source: ModelDiagnosticSource,
         maximumFile: Long = 1_000_000L,

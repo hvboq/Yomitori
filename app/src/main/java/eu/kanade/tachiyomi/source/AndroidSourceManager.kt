@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import mihon.source.aidoku.AixSourceManager
 import mihon.source.hitomi.HitomiSource
 import tachiyomi.domain.source.model.StubSource
 import tachiyomi.domain.source.repository.StubSourceRepository
@@ -38,6 +39,7 @@ class AndroidSourceManager(
 
     private val downloadManager: DownloadManager by injectLazy()
     private val sourcePreferences: SourcePreferences by injectLazy()
+    private val aixSourceManager: AixSourceManager by injectLazy()
     private val hitomiSource by lazy { HitomiSource(Injekt.get()) }
 
     private val scope = CoroutineScope(Job() + Dispatchers.IO)
@@ -52,9 +54,10 @@ class AndroidSourceManager(
         scope.launch {
             combine(
                 extensionManager.installedExtensionsFlow,
+                aixSourceManager.installedSourcesFlow,
                 sourcePreferences.showNsfwSource.changes(),
-            ) { extensions, includeHitomi -> extensions to includeHitomi }
-                .collectLatest { (extensions, includeHitomi) ->
+            ) { extensions, aixSources, includeNsfw -> Triple(extensions, aixSources, includeNsfw) }
+                .collectLatest { (extensions, aixSources, includeNsfw) ->
                     val mutableMap = ConcurrentHashMap<Long, Source>(
                         mapOf(
                             LocalSource.ID to LocalSource(
@@ -72,9 +75,19 @@ class AndroidSourceManager(
                             }
                         }
                     }
-                    if (includeHitomi) {
+                    if (includeNsfw) {
                         mutableMap[hitomiSource.id] = hitomiSource
                         registerStubSource(StubSource.from(hitomiSource))
+                    }
+                    aixSources.forEach { aixSource ->
+                        if (
+                            aixSource.id != HitomiSource.ID &&
+                            aixSource.id != LocalSource.ID &&
+                            (!aixSource.isPrimarilyNsfw || includeNsfw)
+                        ) {
+                            mutableMap[aixSource.id] = aixSource
+                            registerStubSource(StubSource.from(aixSource))
+                        }
                     }
                     sourcesMapFlow.value = mutableMap
                     _isInitialized.value = true

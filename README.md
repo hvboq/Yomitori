@@ -7,6 +7,7 @@
 ## 주요 기능
 
 - 내장 Hitomi 탐색·검색·이미지 로딩과 전체 태그 자동완성. `artist`, `group`, `series`, `character`, `tag`, `female`, `male`, `language`, `type` 분류를 지원합니다.
+- Aidoku `.aix` WebAssembly 만화 소스 패키지 가져오기·목록/검색/필터/설정 및 외부 열기 시 SHA-256 확인 대화상자 지원.
 - 리더에서 선택한 페이지의 자동·수동 번역. 온라인 페이지 한 장을 처리할 때 전체 챕터를 다운로드하지 않습니다. 전체 챕터 다운로드·번역은 별도 동작입니다.
 - 기기 내 텍스트 검출·OCR·원문 제거·식자. 기본 언어는 일본어 → 한국어이며 번역 언어를 설정할 수 있습니다.
 - 사용자 지정 OpenAI 호환 번역 서버. 페이지 처리 시도마다 번역할 OCR 텍스트와 영역 ID를 한 논리 요청으로 보내며, 실제 페이지 이미지는 번역 서버에 보내지 않습니다. 네트워크 재시도가 발생할 수 있습니다.
@@ -34,7 +35,7 @@ OCR은 일부 글자를 놓치거나 잘못 읽을 수 있고, 번역 품질과 
 
 ## 개발과 출처
 
-현재 소스 버전은 `0.23.0-yomitori.60`(`versionCode 126`)입니다. 하위 모듈을 포함해 복제해야 합니다.
+현재 소스 버전은 `0.23.0-yomitori.61`(`versionCode 127`)입니다. 하위 모듈을 포함해 복제해야 합니다.
 
 ```sh
 git clone --recurse-submodules https://github.com/hvboq/Yomitori.git
@@ -49,7 +50,7 @@ cd Yomitori
 
 ## English
 
-Yomitori is an Android manga reader based on Yakuyomi and Mihon, with on-device OCR, text removal and typesetting. It defaults to Japanese-to-Korean translation and includes a built-in Hitomi source with autocomplete across all nine supported tag namespaces.
+Yomitori is an Android manga reader based on Yakuyomi and Mihon, with on-device OCR, text removal and typesetting. It defaults to Japanese-to-Korean translation and includes a built-in Hitomi source with autocomplete across all nine supported tag namespaces, alongside Aidoku `.aix` WebAssembly manga source import (with SHA-256 install confirmation), browsing, and per-source settings.
 
 Use **Translate this page** in the reader, or enable translation while reading. Processing a selected online page does not download the whole chapter; chapter download and translation remain separate actions. Configure your own OpenAI-compatible endpoint, model and optional API key in translation settings. Each page attempt sends the OCR text and region IDs as one logical translation request; page images are not sent to the translation server. Network retries are separate, and compatible partial resumes do not request already successful regions again.
 

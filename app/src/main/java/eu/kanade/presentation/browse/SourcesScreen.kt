@@ -202,6 +202,8 @@ fun SourceOptionsDialog(
     source: Source,
     onClickPin: () -> Unit,
     onClickDisable: () -> Unit,
+    onClickSettings: (() -> Unit)? = null,
+    onClickManageAix: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
@@ -218,6 +220,24 @@ fun SourceOptionsDialog(
                         .fillMaxWidth()
                         .padding(vertical = 16.dp),
                 )
+                if (onClickSettings != null) {
+                    Text(
+                        text = stringResource(MR.strings.action_settings),
+                        modifier = Modifier
+                            .clickable(onClick = onClickSettings)
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
+                    )
+                }
+                if (onClickManageAix != null) {
+                    Text(
+                        text = stringResource(MR.strings.action_manage_aix_sources),
+                        modifier = Modifier
+                            .clickable(onClick = onClickManageAix)
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
+                    )
+                }
                 if (!source.isLocal()) {
                     Text(
                         text = stringResource(MR.strings.action_disable),

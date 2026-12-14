@@ -2,7 +2,7 @@
 
 이 문서는 공개 저장소를 새로 복제해 APK를 만드는 절차입니다. 명령은 저장소 루트에서 실행합니다. Gradle 작업은 한 프로세스씩 실행하세요.
 
-The current app version is `0.23.0-yomitori.51` (`versionCode 117`).
+The current app version is `0.23.0-yomitori.61` (`versionCode 127`).
 
 ## Requirements
 

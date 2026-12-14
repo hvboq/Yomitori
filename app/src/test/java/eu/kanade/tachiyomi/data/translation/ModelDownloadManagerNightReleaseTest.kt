@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import li.joye.yakuyomi.engine.ModelProgress
 import li.joye.yakuyomi.engine.RemoteModel
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -180,6 +181,66 @@ class ModelDownloadManagerNightReleaseTest {
             }
             terminal shouldBe ModelDownloadManager.State.Idle
             manager.filesRevision.value shouldBe 1
+        }
+    }
+
+    @Test
+    fun `Verifying phase reports monotonically increasing percentage using completed plus verified bytes`() {
+        runBlocking {
+            val m1 = RemoteModel(
+                role = "detector",
+                name = "manga_det_v03.ncnn.bin",
+                url = "https://models.invalid/m1",
+                size = 50L,
+                sha256 = "a".repeat(64),
+            )
+            val m2 = RemoteModel(
+                role = "inpainter",
+                name = "aot_1024.ncnn.bin",
+                url = "https://models.invalid/m2",
+                size = 50L,
+                sha256 = "b".repeat(64),
+            )
+            val v1Verifying = CompletableDeferred<Unit>()
+            val allowV1Publish = CompletableDeferred<Unit>()
+            val v2Verifying = CompletableDeferred<Unit>()
+            val allowV2Publish = CompletableDeferred<Unit>()
+            val manager = ModelDownloadManager(
+                context = testContext(tempDir.toFile()),
+                fetchManifest = { listOf(m1, m2) },
+                ensureModels = { models, _, onPublished, onProgress ->
+                    onProgress(ModelProgress.Downloading(models[0].role, models[0].name, 50L, 50L))
+                    onProgress(ModelProgress.Verifying(models[0].role, models[0].name))
+                    v1Verifying.complete(Unit)
+                    allowV1Publish.await()
+                    onPublished(models[0])
+                    onProgress(ModelProgress.Done(models[0].role, models[0].name))
+                    onProgress(ModelProgress.Downloading(models[1].role, models[1].name, 50L, 50L))
+                    onProgress(ModelProgress.Verifying(models[1].role, models[1].name))
+                    v2Verifying.complete(Unit)
+                    allowV2Publish.await()
+                    onPublished(models[1])
+                    onProgress(ModelProgress.Done(models[1].role, models[1].name))
+                },
+                releaseEngine = {},
+            )
+
+            manager.download(ModelGroup.TRANSLATION)
+            withTimeout(5_000L) { v1Verifying.await() }
+            withTimeout(5_000L) {
+                manager.state.first { it is ModelDownloadManager.State.Running && it.percent == 50 }
+            }
+            allowV1Publish.complete(Unit)
+
+            withTimeout(5_000L) { v2Verifying.await() }
+            withTimeout(5_000L) {
+                manager.state.first { it is ModelDownloadManager.State.Running && it.percent == 100 }
+            }
+            allowV2Publish.complete(Unit)
+
+            withTimeout(5_000L) {
+                manager.state.first { it is ModelDownloadManager.State.Done || it is ModelDownloadManager.State.Error }
+            } shouldBe ModelDownloadManager.State.Done(ModelGroup.TRANSLATION)
         }
     }
 }

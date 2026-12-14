@@ -10,6 +10,7 @@
     <!-- Storage -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29"
         tools:ignore="ScopedStorage" />
 
     <!-- For background jobs -->
@@ -108,6 +109,34 @@
                 <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.tachibk" />
                 <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.tachibk" />
                 <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\..*\\.tachibk" />
+            </intent-filter>
+
+            <!-- Open Aidoku .aix source packages -->
+            <intent-filter android:label="@string/aix_sources_open_filter">
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.aix" />
+                <data android:pathPattern=".*\\..*\\.aix" />
+                <data android:pathPattern=".*\\..*\\..*\\.aix" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.aix" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.aix" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.aix" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\..*\\.aix" />
+            </intent-filter>
+            <intent-filter android:label="@string/aix_sources_open_filter">
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:scheme="content" />
+                <data android:mimeType="application/x-aidoku-source" />
+                <data android:mimeType="application/vnd.aidoku.aix" />
             </intent-filter>
 
             <!--suppress AndroidDomInspection -->

@@ -47,4 +47,31 @@ class SourcePreferenceBackupPolicyTest {
             SourcePreferenceBackupPolicy.isValidSourceKey(key) shouldBe false
         }
     }
+
+    @Test
+    fun `aidoku session tokens and prefixed runtime keys are excluded as sensitive or endpoint keys`() {
+        val expectedSensitive = listOf(
+            "passhash",
+            "igneous",
+            "session",
+            "sessionid",
+            "csrf",
+            "xsrf",
+            "credential",
+            "credentials",
+            "passkey",
+            "ipb_member_id",
+            "ipb_pass_hash",
+            "__aidoku_rt_sessionid",
+            "__aidoku_rt_ipb_pass_hash",
+            "__aidoku_rt_myCredential",
+        )
+        for (key in expectedSensitive) {
+            SourcePreferenceBackupPolicy.isSensitiveSourcePrefKey(key) shouldBe true
+        }
+
+        SourcePreferenceBackupPolicy.isEndpointSourcePrefKey("base_url") shouldBe true
+        SourcePreferenceBackupPolicy.isEndpointSourcePrefKey("__aidoku_rt_base_url") shouldBe true
+        SourcePreferenceBackupPolicy.isEndpointSourcePrefKey("__aidoku_rt_server_url") shouldBe true
+    }
 }
