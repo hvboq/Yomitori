@@ -139,33 +139,43 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
             require(maxEntries >= 0) { "maxEntries must be non-negative" }
             var entryCount = 0
             var generation = 0
+            val scanLock = Any()
             try {
                 while (true) {
-                    val entry = nextEntry() ?: break
-                    if (++entryCount > maxEntries) {
-                        throw IOException("Archive entry limit exceeded ($maxEntries)")
+                    val (entry, currentGeneration) = synchronized(scanLock) {
+                        generation++
+                        val next = nextEntry() ?: return@synchronized null to generation
+                        if (++entryCount > maxEntries) {
+                            throw IOException("Archive entry limit exceeded ($maxEntries)")
+                        }
+                        next to ++generation
                     }
-                    val currentGeneration = ++generation
+                    if (entry == null) break
                     var opened = false
                     action(entry) {
-                        if (generation != currentGeneration) {
-                            throw IOException("Archive entry stream is closed")
+                        synchronized(scanLock) {
+                            if (generation != currentGeneration) {
+                                throw IOException("Archive entry stream is closed")
+                            }
+                            if (opened) {
+                                throw IOException("Archive entry stream was already opened")
+                            }
+                            opened = true
+                            EntryBoundInputStream(currentStream, scanLock) { generation == currentGeneration }
                         }
-                        if (opened) {
-                            throw IOException("Archive entry stream was already opened")
-                        }
-                        opened = true
-                        EntryBoundInputStream(currentStream) { generation == currentGeneration }
                     }
                 }
             } finally {
-                generation++
+                synchronized(scanLock) {
+                    generation++
+                }
             }
         }
     }
 
     private class EntryBoundInputStream(
         private val delegate: InputStream,
+        private val scanLock: Any,
         private val isCurrentEntry: () -> Boolean,
     ) : InputStream() {
         private var closed = false
@@ -176,22 +186,25 @@ class ArchiveReader(pfd: ParcelFileDescriptor) : Closeable {
             }
         }
 
-        override fun read(): Int {
+        override fun read(): Int = synchronized(scanLock) {
             requireActive()
-            return delegate.read()
+            delegate.read()
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             if (off < 0 || len < 0 || len > b.size - off) {
                 throw IndexOutOfBoundsException()
             }
-            requireActive()
-            if (len == 0) return 0
-            return delegate.read(b, off, len)
+            return synchronized(scanLock) {
+                requireActive()
+                if (len == 0) 0 else delegate.read(b, off, len)
+            }
         }
 
         override fun close() {
-            closed = true
+            synchronized(scanLock) {
+                closed = true
+            }
         }
     }
 }

@@ -243,4 +243,49 @@ class ModelDownloadManagerNightReleaseTest {
             } shouldBe ModelDownloadManager.State.Done(ModelGroup.TRANSLATION)
         }
     }
+
+    @Test
+    fun `TRANSLATION download schedules optional ngram file after required models`() {
+        runBlocking {
+            val ngram = RemoteModel(
+                role = "ocr",
+                name = "manga_ngram_v03.bin",
+                url = "https://models.invalid/manga_ngram_v03.bin",
+                size = 10L,
+                sha256 = "c".repeat(64),
+            )
+            val detector = RemoteModel(
+                role = "detector",
+                name = "manga_det_v03.ncnn.bin",
+                url = "https://models.invalid/manga_det_v03.ncnn.bin",
+                size = 10L,
+                sha256 = "a".repeat(64),
+            )
+            val ocr = RemoteModel(
+                role = "ocr",
+                name = "manga_rec_v03.ncnn.bin",
+                url = "https://models.invalid/manga_rec_v03.ncnn.bin",
+                size = 10L,
+                sha256 = "b".repeat(64),
+            )
+            var passedOrder: List<String> = emptyList()
+            val manager = ModelDownloadManager(
+                context = testContext(tempDir.toFile()),
+                fetchManifest = { listOf(ngram, detector, ocr) },
+                ensureModels = { models, _, onPublished, _ ->
+                    passedOrder = models.map { it.name }
+                    models.forEach(onPublished)
+                },
+                releaseEngine = {},
+            )
+
+            manager.download(ModelGroup.TRANSLATION)
+            val terminal = withTimeout(5_000L) {
+                manager.state.first { it is ModelDownloadManager.State.Done || it is ModelDownloadManager.State.Error }
+            }
+
+            terminal shouldBe ModelDownloadManager.State.Done(ModelGroup.TRANSLATION)
+            passedOrder shouldBe listOf("manga_det_v03.ncnn.bin", "manga_rec_v03.ncnn.bin", "manga_ngram_v03.bin")
+        }
+    }
 }

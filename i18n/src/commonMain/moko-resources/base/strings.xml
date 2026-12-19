@@ -1899,4 +1899,15 @@
     <string name="aix_sources_install_confirm_body">Install %1$s (%2$s, v%3$d)?\nSHA-256: %4$s\n\nUntrusted .aix WebAssembly sources can make network requests and store preferences.</string>
     <string name="aix_sources_replace_confirm_body">Replace installed %1$s (%2$s, v%3$d -> v%4$d)?\nNew SHA-256: %5$s\n\nCheck package trustworthiness before replacing.</string>
     <string name="aix_sources_replace_clear_prefs">Clear saved source credentials and settings</string>
+    <string name="aix_setting_language">Language</string>
+    <string name="aix_setting_languages">Languages</string>
+    <string name="aix_setting_none">None</string>
+    <string name="aix_setting_not_set">Not set</string>
+    <string name="aix_setting_base_url">Base URL</string>
+    <string name="aix_setting_one_entry_per_line">One entry per line</string>
+    <string name="aix_setting_entries_count">%1$d entries</string>
+    <string name="aix_setting_action">Action</string>
+    <string name="aix_setting_account">Account</string>
+    <string name="aix_setting_external_login_unsupported_host">External account login is not supported in-app (%1$s)</string>
+    <string name="aix_setting_external_login_unsupported">External account login is not supported in-app</string>
 </resources>

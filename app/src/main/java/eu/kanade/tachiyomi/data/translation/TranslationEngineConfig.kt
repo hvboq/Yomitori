@@ -209,7 +209,7 @@ object TranslationEngineConfig {
             (includeMixed && (lower.contains("manga_rec") || lower.contains("ocr")))
     }
 
-    private fun isNgramBin(name: String?): Boolean {
+    internal fun isNgramBin(name: String?): Boolean {
         val lower = name?.lowercase(Locale.ROOT) ?: return false
         return !lower.startsWith(".") &&
             lower.endsWith(".bin") &&

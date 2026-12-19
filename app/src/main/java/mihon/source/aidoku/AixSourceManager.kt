@@ -22,7 +22,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+
+internal data class BundledAixAsset(
+    val fileName: String,
+    val openStream: () -> InputStream,
+)
 
 data class AixImportPreview(
     val aidokuId: String,
@@ -44,6 +50,7 @@ class AixSourceManager internal constructor(
     },
     private val canvasBackend: AidokuCanvasBackend = AndroidAidokuCanvasBackend(),
     private val baseHttpClient: OkHttpClient = networkHelper.client,
+    private val bundledAssetsProvider: () -> List<BundledAixAsset> = { emptyList() },
 ) {
     constructor(
         context: Context,
@@ -54,6 +61,7 @@ class AixSourceManager internal constructor(
         networkHelper = networkHelper,
         sourcePreferences = sourcePreferences,
         rootDir = File(context.filesDir, "aix_sources"),
+        bundledAssetsProvider = { listBundledAssets(context) },
     )
     private val lock = Any()
     private val sourcesById = LinkedHashMap<Long, AidokuHttpSource>()
@@ -151,125 +159,148 @@ class AixSourceManager internal constructor(
         expectedSha256: String? = null,
     ): AixInstalledPackage {
         synchronized(lock) {
-            ensureRootDirs()
-            val stagingDir = File(rootDir, "staging_${System.nanoTime()}")
-            if (!stagingDir.mkdirs()) {
-                throw IOException("Failed to create staging directory: $stagingDir")
+            return importFromStreamLocked(
+                input = input,
+                clearExistingPreferences = clearExistingPreferences,
+                expectedSha256 = expectedSha256,
+                enableLanguage = true,
+                seededBundledUpdate = null,
+            )
+        }
+    }
+
+    private fun importFromStreamLocked(
+        input: InputStream,
+        clearExistingPreferences: Boolean,
+        expectedSha256: String?,
+        enableLanguage: Boolean,
+        seededBundledUpdate: Pair<String, String>?,
+    ): AixInstalledPackage {
+        ensureRootDirs()
+        val stagingDir = File(rootDir, "staging_${System.nanoTime()}")
+        if (!stagingDir.mkdirs()) {
+            throw IOException("Failed to create staging directory: $stagingDir")
+        }
+        var stagedMoved = false
+        var registryWritten = false
+        var targetBackupDir: File? = null
+        var targetDir: File? = null
+        var targetSourceId: Long? = null
+        var previousSource: AidokuHttpSource? = null
+        var previousRecord: RegistryEntry? = null
+        var previousRegistry = RegistryFile()
+
+        try {
+            val extracted = AixArchiveExtractor.extractToStagingDir(input, stagingDir)
+            if (expectedSha256 != null && extracted.sha256 != expectedSha256) {
+                throw AixValidationException("Package contents changed after confirmation")
             }
-            var stagedMoved = false
-            var registryWritten = false
-            var targetBackupDir: File? = null
-            var targetDir: File? = null
-            var targetSourceId: Long? = null
-            var previousSource: AidokuHttpSource? = null
-            var previousRecord: RegistryEntry? = null
-            var previousRecords: List<RegistryEntry> = emptyList()
+            targetSourceId = extracted.sourceId
+            val targetName = "pkg_${extracted.sourceId}"
+            val destDir = File(rootDir, targetName)
+            targetDir = destDir
+            val now = System.currentTimeMillis()
+            val newPkg = AixInstalledPackage(
+                aidokuId = extracted.aidokuId,
+                sourceId = extracted.sourceId,
+                directory = destDir,
+                manifest = extracted.manifest,
+                filters = extracted.filters,
+                settings = extracted.settings,
+                wasmFile = File(destDir, "main.wasm"),
+                iconFile = extracted.iconFile?.let { File(destDir, "icon.png") },
+                sha256 = extracted.sha256,
+                installedAt = now,
+                effectiveLang = extracted.effectiveLang,
+                baseUrl = extracted.baseUrl,
+            )
 
-            try {
-                val extracted = AixArchiveExtractor.extractToStagingDir(input, stagingDir)
-                if (expectedSha256 != null && extracted.sha256 != expectedSha256) {
-                    throw AixValidationException("Package contents changed after confirmation")
+            previousRegistry = readRegistryFile()
+            val records = previousRegistry.entries.toMutableList()
+            previousRecord = records.firstOrNull { it.sourceId == extracted.sourceId }
+
+            previousSource = sourcesById.remove(newPkg.sourceId)
+            previousSource?.close()
+            iconCache.remove(newPkg.sourceId)
+
+            if (destDir.exists()) {
+                val backup = File(rootDir, "bak_${extracted.sourceId}_${System.nanoTime()}")
+                if (!destDir.renameTo(backup)) {
+                    throw IOException("Failed to move existing package to backup before upgrade")
                 }
-                targetSourceId = extracted.sourceId
-                val targetName = "pkg_${extracted.sourceId}"
-                val destDir = File(rootDir, targetName)
-                targetDir = destDir
-                val now = System.currentTimeMillis()
-                val newPkg = AixInstalledPackage(
-                    aidokuId = extracted.aidokuId,
-                    sourceId = extracted.sourceId,
-                    directory = destDir,
-                    manifest = extracted.manifest,
-                    filters = extracted.filters,
-                    settings = extracted.settings,
-                    wasmFile = File(destDir, "main.wasm"),
-                    iconFile = extracted.iconFile?.let { File(destDir, "icon.png") },
-                    sha256 = extracted.sha256,
-                    installedAt = now,
-                    effectiveLang = extracted.effectiveLang,
-                    baseUrl = extracted.baseUrl,
-                )
+                targetBackupDir = backup
+            }
 
-                val records = readRegistry().toMutableList()
-                previousRecords = records.toList()
-                previousRecord = records.firstOrNull { it.sourceId == extracted.sourceId }
+            if (!stagingDir.renameTo(destDir)) {
+                throw IOException("Failed to activate staged package directory")
+            }
+            stagedMoved = true
 
-                previousSource = sourcesById.remove(newPkg.sourceId)
-                previousSource?.close()
-                iconCache.remove(newPkg.sourceId)
+            val newEntry = RegistryEntry(
+                sourceId = newPkg.sourceId,
+                aidokuId = newPkg.aidokuId,
+                dirName = targetName,
+                sha256 = newPkg.sha256,
+                installedAt = now,
+            )
+            records.removeAll { it.sourceId == newPkg.sourceId }
+            records.add(newEntry)
+            val updatedSeeded = if (seededBundledUpdate != null) {
+                previousRegistry.seededBundled + seededBundledUpdate
+            } else {
+                previousRegistry.seededBundled
+            }
+            writeRegistryAtomic(records, updatedSeeded)
+            registryWritten = true
 
-                if (destDir.exists()) {
-                    val backup = File(rootDir, "bak_${extracted.sourceId}_${System.nanoTime()}")
-                    if (!destDir.renameTo(backup)) {
-                        throw IOException("Failed to move existing package to backup before upgrade")
-                    }
-                    targetBackupDir = backup
+            if (clearExistingPreferences && previousRecord != null) {
+                runCatching {
+                    prefsProvider("source_${newPkg.sourceId}").edit().clear().apply()
                 }
+            }
 
-                if (!stagingDir.renameTo(destDir)) {
-                    throw IOException("Failed to activate staged package directory")
-                }
-                stagedMoved = true
+            val source = createHttpSource(newPkg)
+            sourcesById[newPkg.sourceId] = source
 
-                val newEntry = RegistryEntry(
-                    sourceId = newPkg.sourceId,
-                    aidokuId = newPkg.aidokuId,
-                    dirName = targetName,
-                    sha256 = newPkg.sha256,
-                    installedAt = now,
-                )
-                records.removeAll { it.sourceId == newPkg.sourceId }
-                records.add(newEntry)
-                writeRegistryAtomic(records)
-                registryWritten = true
-
-                if (clearExistingPreferences && previousRecord != null) {
-                    runCatching {
-                        prefsProvider("source_${newPkg.sourceId}").edit().clear().apply()
-                    }
-                }
-
-                val source = createHttpSource(newPkg)
-                sourcesById[newPkg.sourceId] = source
-
-                // Explicit user import auto-enables language & removes disabled entry
+            // Explicit user import or fresh bundled seed auto-enables language & removes disabled entry
+            if (enableLanguage) {
                 enableImportedSource(newPkg.sourceId, newPkg.effectiveLang)
+            }
 
-                publishFlowsLocked()
-                targetBackupDir?.deleteRecursively()
-                return newPkg
-            } catch (t: Throwable) {
-                targetSourceId?.let { id ->
-                    runCatching { sourcesById.remove(id)?.close() }
-                    iconCache.remove(id)
-                }
-                if (stagedMoved) {
-                    runCatching { targetDir?.deleteRecursively() }
-                }
-                if (targetBackupDir != null && targetDir != null && !targetDir.exists()) {
-                    runCatching { targetBackupDir.renameTo(targetDir) }
-                }
-                if (previousRecord != null && targetDir != null && targetDir.exists()) {
-                    runCatching {
-                        if (registryWritten) {
-                            writeRegistryAtomic(previousRecords)
-                        }
-                        val restored = AixArchiveExtractor.loadFromDirectory(targetDir, previousRecord.sha256)
-                        val pkg = toInstalledPackage(restored, targetDir, previousRecord.installedAt)
-                        sourcesById[pkg.sourceId] = createHttpSource(pkg)
-                        publishFlowsLocked()
-                    }
-                } else {
+            publishFlowsLocked()
+            targetBackupDir?.deleteRecursively()
+            return newPkg
+        } catch (t: Throwable) {
+            targetSourceId?.let { id ->
+                runCatching { sourcesById.remove(id)?.close() }
+                iconCache.remove(id)
+            }
+            if (stagedMoved) {
+                runCatching { targetDir?.deleteRecursively() }
+            }
+            if (targetBackupDir != null && targetDir != null && !targetDir.exists()) {
+                runCatching { targetBackupDir.renameTo(targetDir) }
+            }
+            if (previousRecord != null && targetDir != null && targetDir.exists()) {
+                runCatching {
                     if (registryWritten) {
-                        runCatching { writeRegistryAtomic(previousRecords) }
+                        writeRegistryAtomic(previousRegistry.entries, previousRegistry.seededBundled)
                     }
+                    val restored = AixArchiveExtractor.loadFromDirectory(targetDir, previousRecord.sha256)
+                    val pkg = toInstalledPackage(restored, targetDir, previousRecord.installedAt)
+                    sourcesById[pkg.sourceId] = createHttpSource(pkg)
                     publishFlowsLocked()
                 }
-                throw t
-            } finally {
-                if (!stagedMoved && stagingDir.exists()) {
-                    stagingDir.deleteRecursively()
+            } else {
+                if (registryWritten) {
+                    runCatching { writeRegistryAtomic(previousRegistry.entries, previousRegistry.seededBundled) }
                 }
+                publishFlowsLocked()
+            }
+            throw t
+        } finally {
+            if (!stagedMoved && stagingDir.exists()) {
+                stagingDir.deleteRecursively()
             }
         }
     }
@@ -280,10 +311,11 @@ class AixSourceManager internal constructor(
             removed.close()
             iconCache.remove(sourceId)
 
-            val records = readRegistry().toMutableList()
+            val registry = readRegistryFile()
+            val records = registry.entries.toMutableList()
             val entry = records.firstOrNull { it.sourceId == sourceId }
             records.removeAll { it.sourceId == sourceId }
-            writeRegistryAtomic(records)
+            writeRegistryAtomic(records, registry.seededBundled)
 
             val pkgDir = if (entry != null) {
                 File(rootDir, entry.dirName)
@@ -328,7 +360,7 @@ class AixSourceManager internal constructor(
         synchronized(lock) {
             ensureRootDirs()
             cleanupStrayStagingDirs()
-            val records = readRegistry()
+            val records = readRegistryFile().entries
             for (entry in records) {
                 val pkgDir = File(rootDir, entry.dirName)
                 if (!pkgDir.isDirectory) {
@@ -344,7 +376,81 @@ class AixSourceManager internal constructor(
                 }
             }
             publishFlowsLocked()
+            seedBundledPackagesLocked()
         }
+    }
+
+    private fun seedBundledPackagesLocked() {
+        val bundledAssets = runCatching { bundledAssetsProvider() }.getOrElse { err ->
+            logcat(LogPriority.ERROR, err) { "Failed to list bundled .aix assets" }
+            return
+        }
+        if (bundledAssets.isEmpty()) return
+
+        var registry = readRegistryFile()
+        var records = registry.entries.toMutableList()
+        var seeded = registry.seededBundled.toMutableMap()
+        var registryDirty = false
+
+        for (asset in bundledAssets) {
+            runCatching {
+                val assetSha256 = asset.openStream().use(::computeStreamSha256)
+                val previouslySeededSha = seeded[asset.fileName]
+                if (previouslySeededSha == assetSha256) {
+                    return@runCatching
+                }
+
+                val preview = asset.openStream().use(::inspectFromStream)
+                val existing = sourcesById[preview.sourceId]?.pkg
+                val shouldInstall = when {
+                    previouslySeededSha != null -> existing != null && existing.version < preview.version
+                    existing != null -> existing.version < preview.version
+                    else -> true
+                }
+
+                if (shouldInstall) {
+                    if (registryDirty) {
+                        writeRegistryAtomic(records, seeded)
+                        registryDirty = false
+                    }
+                    asset.openStream().use { stream ->
+                        importFromStreamLocked(
+                            input = stream,
+                            clearExistingPreferences = false,
+                            expectedSha256 = assetSha256,
+                            enableLanguage = existing == null,
+                            seededBundledUpdate = asset.fileName to assetSha256,
+                        )
+                    }
+                    registry = readRegistryFile()
+                    records = registry.entries.toMutableList()
+                    seeded = registry.seededBundled.toMutableMap()
+                    registryDirty = false
+                } else {
+                    seeded[asset.fileName] = assetSha256
+                    registryDirty = true
+                }
+            }.onFailure { err ->
+                logcat(LogPriority.ERROR, err) { "Failed seeding bundled .aix asset ${asset.fileName}" }
+            }
+        }
+
+        if (registryDirty) {
+            runCatching { writeRegistryAtomic(records, seeded) }.onFailure { err ->
+                logcat(LogPriority.ERROR, err) { "Failed persisting bundled .aix seed markers" }
+            }
+        }
+    }
+
+    private fun computeStreamSha256(input: InputStream): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (read > 0) digest.update(buffer, 0, read)
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun createHttpSource(pkg: AixInstalledPackage): AidokuHttpSource {
@@ -405,27 +511,33 @@ class AixSourceManager internal constructor(
         }
     }
 
-    private fun readRegistry(): List<RegistryEntry> {
+    private fun readRegistryFile(): RegistryFile {
         val regFile = File(rootDir, REGISTRY_FILE)
         val tmpFile = File(rootDir, "$REGISTRY_FILE.tmp")
         val sourceFile = when {
             regFile.isFile -> regFile
             tmpFile.isFile -> tmpFile
-            else -> return emptyList()
+            else -> return RegistryFile()
         }
         return runCatching {
-            aixJson.decodeFromString<RegistryFile>(sourceFile.readText(Charsets.UTF_8)).entries
+            aixJson.decodeFromString<RegistryFile>(sourceFile.readText(Charsets.UTF_8))
         }.getOrElse { err ->
             logcat(LogPriority.ERROR, err) { "Failed to read .aix ${sourceFile.name}" }
-            emptyList()
+            RegistryFile()
         }
     }
 
-    private fun writeRegistryAtomic(entries: List<RegistryEntry>) {
+    private fun writeRegistryAtomic(
+        entries: List<RegistryEntry>,
+        seededBundled: Map<String, String>,
+    ) {
         ensureRootDirs()
         val regFile = File(rootDir, REGISTRY_FILE)
         val tmpFile = File(rootDir, "$REGISTRY_FILE.tmp")
-        val content = aixJson.encodeToString(RegistryFile.serializer(), RegistryFile(entries))
+        val content = aixJson.encodeToString(
+            RegistryFile.serializer(),
+            RegistryFile(entries = entries, seededBundled = seededBundled),
+        )
         FileOutputStream(tmpFile).use { fos ->
             fos.write(content.toByteArray(Charsets.UTF_8))
             fos.fd.sync()
@@ -449,6 +561,7 @@ class AixSourceManager internal constructor(
     @Serializable
     private data class RegistryFile(
         val entries: List<RegistryEntry> = emptyList(),
+        val seededBundled: Map<String, String> = emptyMap(),
     )
 
     @Serializable
@@ -462,5 +575,19 @@ class AixSourceManager internal constructor(
 
     companion object {
         private const val REGISTRY_FILE = "registry.json"
+        internal const val BUNDLED_ASSETS_DIR = "bundled_aix"
+
+        internal fun listBundledAssets(context: Context): List<BundledAixAsset> {
+            val names = runCatching { context.assets.list(BUNDLED_ASSETS_DIR).orEmpty().toList() }
+                .getOrDefault(emptyList())
+                .filter { it.endsWith(".aix", ignoreCase = true) }
+                .sorted()
+            return names.map { fileName ->
+                BundledAixAsset(
+                    fileName = fileName,
+                    openStream = { context.assets.open("$BUNDLED_ASSETS_DIR/$fileName") },
+                )
+            }
+        }
     }
 }

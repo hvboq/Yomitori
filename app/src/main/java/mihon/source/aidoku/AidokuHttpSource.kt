@@ -44,6 +44,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AidokuHttpSource(
     val pkg: AixInstalledPackage,
@@ -131,14 +132,45 @@ internal class AidokuHttpSource(
     @Volatile
     private var cachedListings: List<AidokuListing>? = null
 
+    @Volatile
+    private var cachedDynamicBaseUrl: String? = null
+    private val dynamicBaseUrlResolved = AtomicBoolean(false)
+
     override val baseUrl: String
         get() {
             val fromDefaults = (defaultsStore.getRaw("url") as? AidokuDefaultValue.Str)?.value
+                ?.toHttpUrlOrNull()
+                ?.toString()
                 ?.trimEnd('/')
-                ?.takeIf { it.isNotBlank() }
             if (fromDefaults != null) return fromDefaults
+            val dynamic = cachedDynamicBaseUrl
+            if (dynamic != null) return dynamic
             return pkg.baseUrl.trimEnd('/').ifBlank { "https://localhost.invalid" }
         }
+
+    internal fun ensureDynamicBaseUrl(forceRefresh: Boolean = false): String {
+        if (runtime.features.providesBaseUrl &&
+            (forceRefresh || dynamicBaseUrlResolved.compareAndSet(false, true))
+        ) {
+            try {
+                val resolved = runtime.getBaseUrl()
+                    ?.trim()
+                    ?.toHttpUrlOrNull()
+                    ?.toString()
+                    ?.trimEnd('/')
+                if (resolved != null || forceRefresh) {
+                    cachedDynamicBaseUrl = resolved
+                }
+            } catch (e: CancellationException) {
+                if (!forceRefresh) dynamicBaseUrlResolved.set(false)
+                throw e
+            } catch (e: Exception) {
+                if (!forceRefresh) dynamicBaseUrlResolved.set(false)
+                logcat(LogPriority.WARN, e) { "Aidoku[$aidokuId] getBaseUrl failed" }
+            }
+        }
+        return baseUrl
+    }
 
     override fun headersBuilder(): Headers.Builder = Headers.Builder().apply {
         val ua = runCatching { networkHelper.defaultUserAgentProvider() }.getOrNull()
@@ -162,16 +194,18 @@ internal class AidokuHttpSource(
             prefs = sharedPrefs,
             onNotification = { notification ->
                 notificationScope.launch {
-                    if (!runtime.features.handlesNotifications) return@launch
-                    try {
-                        runtime.handleNotification(notification)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        logcat(LogPriority.WARN, e) {
-                            "Aidoku[$aidokuId] notification '$notification' failed"
+                    if (runtime.features.handlesNotifications) {
+                        try {
+                            runtime.handleNotification(notification)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logcat(LogPriority.WARN, e) {
+                                "Aidoku[$aidokuId] notification '$notification' failed"
+                            }
                         }
                     }
+                    ensureDynamicBaseUrl(forceRefresh = true)
                 }
             },
         )
@@ -185,6 +219,7 @@ internal class AidokuHttpSource(
     }
 
     override suspend fun getPopularManga(page: Int): MangasPage = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val listings = resolveListings(allowDynamicWasm = true)
         val targetListing = when {
             listings.size > 1 -> {
@@ -207,6 +242,7 @@ internal class AidokuHttpSource(
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val listings = resolveListings(allowDynamicWasm = true)
         val targetListing = when {
             listings.size > 1 -> {
@@ -235,6 +271,7 @@ internal class AidokuHttpSource(
         query: String,
         filters: FilterList,
     ): MangasPage = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val trimmedQuery = query.trim()
         val hidesWhileSearching = pkg.manifest.config?.hidesFiltersWhileSearching == true
         val (selectedListing, filterValues) = AidokuFilterMapper.fromMihonFilterList(
@@ -260,6 +297,7 @@ internal class AidokuHttpSource(
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val input = AidokuManga(
             key = manga.url,
             title = manga.title,
@@ -285,6 +323,7 @@ internal class AidokuHttpSource(
     }
 
     suspend fun getMangaDetails(manga: SManga): SManga = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val updated = runtime.getMangaUpdate(
             manga = AidokuManga(key = manga.url, title = manga.title),
             needsDetails = true,
@@ -294,6 +333,7 @@ internal class AidokuHttpSource(
     }
 
     suspend fun getChapterList(manga: SManga): List<SChapter> = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val updated = runtime.getMangaUpdate(
             manga = AidokuManga(key = manga.url, title = manga.title),
             needsDetails = false,
@@ -303,6 +343,7 @@ internal class AidokuHttpSource(
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> = withContext(Dispatchers.IO) {
+        ensureDynamicBaseUrl()
         val (mangaKey, chapterKey) = AidokuChapterKey.decode(chapter.url)
             ?: ("" to chapter.url)
         val inputManga = AidokuManga(key = mangaKey, title = "")

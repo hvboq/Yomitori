@@ -2,7 +2,7 @@
 
 이 문서는 공개 저장소를 새로 복제해 APK를 만드는 절차입니다. 명령은 저장소 루트에서 실행합니다. Gradle 작업은 한 프로세스씩 실행하세요.
 
-The current app version is `0.23.0-yomitori.61` (`versionCode 127`).
+The current app version is `0.23.0-yomitori.62` (`versionCode 128`).
 
 ## Requirements
 
@@ -122,3 +122,9 @@ Get-FileHash -Algorithm SHA256 $releaseApk
 Without `keystore.properties`, this build falls back to the debug signing key even for `assembleRelease`. A successful build alone does not establish release signing. Check the certificate against your intended certificate, the APK metadata and ABI, and the checksum before distributing it. Native runtime and reader behavior still require testing on a device.
 
 소스에는 서명 키·비밀번호·API 키·개인 설정·모델 가중치·APK·원시 로그를 커밋하지 않습니다. 공개 APK를 배포할 때는 실제 빌드에 사용한 앱 커밋과 엔진 하위 모듈 커밋, APK SHA-256을 함께 기록하세요. 이후 문서 커밋을 기존 APK의 빌드 출처로 바꾸지 마세요.
+
+## GitHub Actions CI/CD
+
+- **CI (`.github/workflows/ci.yml`)**: Runs on pushes to `main`, pull requests, and `workflow_dispatch`. Executes `:app:spotlessCheck`, JVM unit tests across engine (`:inference-core`, `:engine`, `:nightread-android`) and `:app`, and verifies native ARM64 release compilation plus R8 shrinking (`:yakuyomi-engine:inference-core:assembleRelease :app:minifyReleaseWithR8`).
+- **Release CD (`.github/workflows/release.yml`)**: Runs on `v*` tag pushes (or `workflow_dispatch`). Verifies the clean tag matches `versionName` in `app/build.gradle.kts`, runs Spotless and all JVM tests, materializes ephemeral signing credentials from repository secrets (`YOMITORI_KEYSTORE_BASE64`, `YOMITORI_KEYSTORE_PASSWORD`, `YOMITORI_KEY_ALIAS`, `YOMITORI_KEY_PASSWORD`), builds with `-PyakuyomiRequireReleaseSigning=true`, runs `scripts/verify-release-apk.py` (signature v2, 16 KiB zipalign, manifest flags, ARM64 native libs, 5 bundled `.aix` assets, R8 DEX symbols, and zero private markers), generates `SHA256SUMS.txt`, archives symbols/mapping as workflow artifacts, and publishes the GitHub Release.
+- **Standalone APK check**: Run `python3 scripts/verify-release-apk.py --apk <path> --expected-version-code <code> --expected-version-name <name>` locally using Android SDK `build-tools` (`apksigner`, `zipalign`, `aapt2`, `dexdump`).

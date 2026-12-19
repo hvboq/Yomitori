@@ -18,9 +18,9 @@ import java.io.InputStream
  * visible direct image children. Archives use the reader's hidden-entry filter. Archive header
  * enumeration and image probes are bounded so a metadata-only archive cannot cause an unbounded scan.
  */
-class DownloadedChapterContent(private val context: Context) {
+open class DownloadedChapterContent(private val context: Context) {
 
-    fun hasReadablePage(chapter: UniFile): Boolean = try {
+    open fun hasReadablePage(chapter: UniFile): Boolean = try {
         when {
             chapter.isDirectory -> chapter.listFiles().orEmpty().any { isReadableImageFile(it, visibleOnly = true) }
             chapter.isFile && chapter.extension == "cbz" -> hasReadableArchivePage(chapter)

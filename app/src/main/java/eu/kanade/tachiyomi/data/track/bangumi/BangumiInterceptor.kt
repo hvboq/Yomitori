@@ -35,7 +35,7 @@ class BangumiInterceptor(private val bangumi: Bangumi) : Interceptor {
         return originalRequest.newBuilder()
             .header(
                 "User-Agent",
-                "joyeli/Yakuyomi/v${BuildConfig.VERSION_NAME} (Android) (http://github.com/joyeli/Yakuyomi)",
+                "hvboq/Yomitori/v${BuildConfig.VERSION_NAME} (Android) (https://github.com/hvboq/Yomitori)",
             )
             .apply {
                 addHeader("Authorization", "Bearer ${currAuth.accessToken}")

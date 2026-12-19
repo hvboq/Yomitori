@@ -86,7 +86,7 @@ internal class ArchivePageLoader(
         /** Read-only lookup on IO. Each decoder gets an independent stream on the same archive. */
         fun originalForPreview(): (() -> InputStream)? {
             if (!archiveOpen) return null
-            val files = validatedFiles()
+            val files = validatedFilesOrNull() ?: return null
             val stem = OriginalMaterial.base(name)
             val ambiguous = files.any { sibling ->
                 sibling != name && LocalSourcePath.isValidSegment(sibling, allowDotFile = false) &&
@@ -101,10 +101,11 @@ internal class ArchivePageLoader(
         }
     }
 
-    private fun validatedFiles(): Set<String> {
-        val entries = reader.useEntries { seq ->
+    private fun validatedFilesOrNull(): Set<String>? {
+        val entries = reader.useEntries(maxEntries = SafeArchiveRewrite.MAX_ENTRIES + 1) { seq ->
             seq.take(SafeArchiveRewrite.MAX_ENTRIES + 1).map { it.name to it.isFile }.toList()
         }
+        if (entries.size > SafeArchiveRewrite.MAX_ENTRIES) return null
         SafeArchiveRewrite.validateEntries(entries)
         return entries.filter { it.second }.mapTo(HashSet()) { it.first }
     }
@@ -117,7 +118,7 @@ internal class ArchivePageLoader(
             if (names.isEmpty()) {
                 null
             } else {
-                val files = validatedFiles()
+                val files = validatedFilesOrNull() ?: return null
                 val completed = ArchiveTranslationState.completedPages(
                     images = names.toSet(),
                     files = files,

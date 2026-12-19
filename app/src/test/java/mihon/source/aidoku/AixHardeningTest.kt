@@ -11,6 +11,8 @@ import android.net.Uri
 import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.data.backup.SourcePreferenceBackupPolicy
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.ui.browse.aix.AixSourcesViewModel
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.collections.shouldHaveSize
@@ -433,6 +435,99 @@ class AixHardeningTest {
         }
     }
 
+    @Test
+    fun `get_base_url updates baseUrl and URL builders lazily on IO without invoking WASM from direct getter`(
+        @TempDir tempDir: File,
+    ) = runBlocking {
+        val dynamicZip = AixTestHelpers.buildZipBytes(
+            mapOf(
+                "Payload/source.json" to
+                    """{"info":{"id":"en.dynbase","name":"DynBase","version":1,"url":"https://static.example.invalid","languages":["en"]}}"""
+                        .toByteArray(Charsets.UTF_8),
+                "Payload/main.wasm" to buildDynamicBaseUrlWasm("https://dynamic.example.org/"),
+            ),
+        )
+        val nonHttpZip = AixTestHelpers.buildZipBytes(
+            mapOf(
+                "Payload/source.json" to
+                    """{"info":{"id":"en.dynbad","name":"DynBad","version":1,"url":"https://static.example.invalid","languages":["en"]}}"""
+                        .toByteArray(Charsets.UTF_8),
+                "Payload/main.wasm" to buildDynamicBaseUrlWasm("javascript:alert(1)"),
+            ),
+        )
+        val manager = createManager(tempDir)
+        try {
+            val pkgDynamic = manager.importFromStream(dynamicZip.inputStream())
+            val srcDynamic = manager.getSource(pkgDynamic.sourceId).shouldNotBeNull()
+            // Direct baseUrl getter does not invoke WASM get_base_url synchronously.
+            srcDynamic.baseUrl shouldBe "https://static.example.invalid"
+
+            srcDynamic.getPopularManga(1).mangas shouldBe emptyList()
+            srcDynamic.baseUrl shouldBe "https://dynamic.example.org"
+            srcDynamic.getMangaUrl(SManga.create().apply { url = "title/1" }) shouldBe
+                "https://dynamic.example.org/title/1"
+            srcDynamic.getChapterUrl(
+                SChapter.create().apply { url = AidokuChapterKey.encode("title/1", "ch/2") },
+            ) shouldBe "https://dynamic.example.org/ch/2"
+
+            val pkgBad = manager.importFromStream(nonHttpZip.inputStream())
+            val srcBad = manager.getSource(pkgBad.sourceId).shouldNotBeNull()
+            srcBad.getPopularManga(1).mangas shouldBe emptyList()
+            srcBad.baseUrl shouldBe "https://static.example.invalid"
+        } finally {
+            closeSources(manager)
+        }
+    }
+
+    @Test
+    fun `AixUriPolicy rejects file URIs inside getExternalFilesDirs and externalCacheDirs`(
+        @TempDir tempDir: File,
+    ) {
+        val privDir = File(tempDir, "priv").apply { mkdirs() }
+        val extFilesDir = File(tempDir, "ext_files").apply { mkdirs() }
+        val extCacheDir = File(tempDir, "ext_cache").apply { mkdirs() }
+        val context = mockk<Context>(relaxed = true)
+        every { context.packageName } returns "app.yomitori.yakuyomi"
+        every { context.dataDir } returns privDir
+        every { context.filesDir } returns File(privDir, "files").apply { mkdirs() }
+        every { context.cacheDir } returns File(privDir, "cache").apply { mkdirs() }
+        every { context.noBackupFilesDir } returns File(privDir, "nobackup").apply { mkdirs() }
+        every { context.codeCacheDir } returns File(privDir, "codecache").apply { mkdirs() }
+        every { context.getExternalFilesDirs(null) } returns arrayOf(extFilesDir)
+        every { context.externalCacheDirs } returns arrayOf(extCacheDir)
+
+        fun fileUri(file: File): Uri = mockk {
+            every { scheme } returns "file"
+            every { path } returns file.absolutePath
+        }
+
+        val leakFiles = File(extFilesDir, "leak.aix").apply { writeBytes(byteArrayOf(1)) }
+        val leakCache = File(extCacheDir, "leak.aix").apply { writeBytes(byteArrayOf(1)) }
+        val publicDownload = File(tempDir, "Downloads/ok.aix").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1))
+        }
+
+        AixUriPolicy.isSafeExternalAixUri(
+            context = context,
+            uri = fileUri(leakFiles),
+            myUidProvider = { 10001 },
+            providerOwnershipResolver = { null },
+        ) shouldBe false
+        AixUriPolicy.isSafeExternalAixUri(
+            context = context,
+            uri = fileUri(leakCache),
+            myUidProvider = { 10001 },
+            providerOwnershipResolver = { null },
+        ) shouldBe false
+        AixUriPolicy.isSafeExternalAixUri(
+            context = context,
+            uri = fileUri(publicDownload),
+            myUidProvider = { 10001 },
+            providerOwnershipResolver = { null },
+        ) shouldBe true
+    }
+
     private fun closeSources(manager: AixSourceManager) {
         manager.installedPackagesFlow.value.forEach { pkg ->
             runCatching { manager.getSource(pkg.sourceId)?.close() }
@@ -484,6 +579,69 @@ class AixHardeningTest {
             }
         }
         return AixTestHelpers.buildZipBytes(entries)
+    }
+
+    private fun buildDynamicBaseUrlWasm(url: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00))
+        val types = byteArrayOf(
+            5,
+            0x60, 0x00, 0x00, // 0: () -> ()
+            0x60, 0x00, 0x01, 0x7f, // 1: () -> i32
+            0x60, 0x01, 0x7f, 0x00, // 2: (i32) -> ()
+            0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, // 3: (i32, i32) -> i32
+            0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, // 4: (i32, i32, i32) -> i32
+        )
+        writeSection(out, 1, types)
+        writeSection(out, 3, byteArrayOf(6, 0, 2, 4, 4, 3, 1))
+        writeSection(out, 5, byteArrayOf(1, 0x00, 0x01))
+        val exports = ByteArrayOutputStream().apply {
+            val fns = listOf(
+                "start" to 0,
+                "free_result" to 1,
+                "get_search_manga_list" to 2,
+                "get_manga_update" to 3,
+                "get_page_list" to 4,
+                "get_base_url" to 5,
+            )
+            write(fns.size + 1)
+            writeExport(this, "memory", 0x02, 0)
+            for ((n, idx) in fns) writeExport(this, n, 0x00, idx)
+        }.toByteArray()
+        writeSection(out, 7, exports)
+        val code = ByteArrayOutputStream().apply {
+            write(6)
+            write(byteArrayOf(0x02, 0x00, 0x0b)) // start: nop
+            write(byteArrayOf(0x02, 0x00, 0x0b)) // free_result: nop
+            write(byteArrayOf(0x04, 0x00, 0x41, 0x10, 0x0b)) // get_search_manga_list: ptr=16
+            write(byteArrayOf(0x04, 0x00, 0x41, 0x7e, 0x0b)) // get_manga_update: -2
+            write(byteArrayOf(0x04, 0x00, 0x41, 0x7e, 0x0b)) // get_page_list: -2
+            write(byteArrayOf(0x04, 0x00, 0x41, 0x20, 0x0b)) // get_base_url: ptr=32
+        }.toByteArray()
+        writeSection(out, 10, code)
+        val emptyMangaBuf = byteArrayOf(0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+        val urlPayload = AidokuPostcard.encodeString(url)
+        val totalLen = 8 + urlPayload.size
+        val urlBuf = ByteArray(totalLen).apply {
+            this[0] = (totalLen and 0xff).toByte()
+            this[1] = ((totalLen ushr 8) and 0xff).toByte()
+            this[2] = ((totalLen ushr 16) and 0xff).toByte()
+            this[3] = ((totalLen ushr 24) and 0xff).toByte()
+            urlPayload.copyInto(this, destinationOffset = 8)
+        }
+        val data = ByteArrayOutputStream().apply {
+            write(2)
+            write(0x00)
+            write(byteArrayOf(0x41, 0x10, 0x0b))
+            writeVarUInt(this, emptyMangaBuf.size)
+            write(emptyMangaBuf)
+            write(0x00)
+            write(byteArrayOf(0x41, 0x20, 0x0b))
+            writeVarUInt(this, urlBuf.size)
+            write(urlBuf)
+        }.toByteArray()
+        writeSection(out, 11, data)
+        return out.toByteArray()
     }
 
     /** Builds a minimal Aidoku WASM where get_listings traps (`unreachable`) and search returns empty (-2). */

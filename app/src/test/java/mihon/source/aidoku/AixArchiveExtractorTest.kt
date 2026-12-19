@@ -16,7 +16,10 @@ import org.junit.jupiter.api.io.TempDir
 import tachiyomi.core.common.preference.InMemoryPreferenceStore
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class AixArchiveExtractorTest {
 
@@ -100,6 +103,76 @@ class AixArchiveExtractorTest {
             AixArchiveExtractor.extractToStagingDir(legacyZip.inputStream(), File(tempDir, "s4"))
         }
         err.message.orEmpty() shouldContain "get_search_manga_list"
+    }
+
+    @Test
+    fun `streaming extraction digests sha256 handles large assets and enforces size caps`(
+        @TempDir tempDir: File,
+    ) {
+        val validJson =
+            """{"info":{"id":"en.stream","name":"StreamTest","version":1,"languages":["en"]}}""".toByteArray()
+        val validWasm = AixTestHelpers.buildMinimalAidokuWasm(includeAllRequiredExports = true)
+        val largeNestedAsset = ByteArray(2 * 1024 * 1024 + 512) { 0x2A } // > 2 MiB nested asset
+        val largeUnknownTopLevel = ByteArray(2 * 1024 * 1024 + 64) { 0x3B } // > 2 MiB unknown top-level entry
+
+        val validZip = AixTestHelpers.buildZipBytes(
+            mapOf(
+                "Payload/source.json" to validJson,
+                "Payload/main.wasm" to validWasm,
+                "Payload/assets/huge_dictionary.dat" to largeNestedAsset,
+                "Payload/extra_dictionary.bin" to largeUnknownTopLevel,
+            ),
+        )
+        val expectedSha = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(validZip)
+            .joinToString("") { "%02x".format(it) }
+        val okStaging = File(tempDir, "stream-ok")
+        val extracted = AixArchiveExtractor.extractToStagingDir(validZip.inputStream(), okStaging)
+        extracted.sha256 shouldBe expectedSha
+        extracted.aidokuId shouldBe "en.stream"
+        okStaging.list().orEmpty().none { it.startsWith(".aix-stage-") } shouldBe true
+
+        // > 64 MiB uncompressed zip bomb must fail closed and clean staging temp files
+        val bombBytes = ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("Payload/source.json"))
+                zos.write(validJson)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("Payload/main.wasm"))
+                zos.write(validWasm)
+                zos.closeEntry()
+                zos.putNextEntry(ZipEntry("Payload/assets/bomb.dat"))
+                val oneMib = ByteArray(1024 * 1024)
+                repeat(65) { zos.write(oneMib) }
+                zos.closeEntry()
+            }
+            baos.toByteArray()
+        }
+        val bombStaging = File(tempDir, "stream-bomb")
+        val bombErr = shouldThrow<AixValidationException> {
+            AixArchiveExtractor.extractToStagingDir(bombBytes.inputStream(), bombStaging)
+        }
+        bombErr.message.orEmpty() shouldContain "Total uncompressed"
+        bombStaging.list().orEmpty().none { it.startsWith(".aix-stage-") } shouldBe true
+
+        // Compressed input > 32 MiB must fail closed while streaming and clean temp files
+        val oversizedStream = object : InputStream() {
+            private var remaining = 32 * 1024 * 1024 + 1
+            override fun read(): Int = if (remaining-- > 0) 0 else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (remaining <= 0) return -1
+                val chunk = minOf(len, remaining)
+                b.fill(0, off, off + chunk)
+                remaining -= chunk
+                return chunk
+            }
+        }
+        val maxArchStaging = File(tempDir, "stream-over32m")
+        val archErr = shouldThrow<AixValidationException> {
+            AixArchiveExtractor.extractToStagingDir(oversizedStream, maxArchStaging)
+        }
+        archErr.message.orEmpty() shouldContain "Archive exceeds"
+        maxArchStaging.list().orEmpty().none { it.startsWith(".aix-stage-") } shouldBe true
     }
 
     @Test

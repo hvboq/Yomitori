@@ -66,7 +66,7 @@ object TallImageSplit {
     internal fun children(directory: UniFile): List<UniFile> = directory.listFiles()?.toList()
         ?: throw IOException("Cannot inspect the tall image directory")
 
-    internal fun isPageWork(name: String, prefix: String): Boolean =
+    fun isPageWork(name: String, prefix: String): Boolean =
         name.removePrefix(WORK_NAMESPACE).takeWhile { it in '0'..'9' } == prefix && isWorkName(name)
 
     private fun parse(name: String): MatchResult {

@@ -3,8 +3,11 @@ package mihon.source.aidoku
 import com.dylibso.chicory.wasm.ChicoryException
 import com.dylibso.chicory.wasm.Parser
 import com.dylibso.chicory.wasm.types.ExternalType
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
@@ -56,9 +59,8 @@ internal object AixArchiveExtractor {
             throw IOException("Failed to create staging directory: $stagingDir")
         }
 
-        val archiveBytes = readBounded(input, MAX_ARCHIVE_BYTES, "Archive")
-        val archiveSha256 = sha256Hex(archiveBytes)
-
+        val tempArchive = File.createTempFile(".aix-stage-", ".tmp", stagingDir)
+        val archiveSha256: String
         var entryCount = 0
         var totalUncompressed = 0L
         var sourceJsonBytes: ByteArray? = null
@@ -68,62 +70,75 @@ internal object AixArchiveExtractor {
         var iconBytes: ByteArray? = null
         var sourceJsonFromPayload = false
 
-        ZipInputStream(archiveBytes.inputStream()).use { zis ->
-            while (true) {
-                val entry = zis.nextEntry ?: break
-                entryCount++
-                if (entryCount > MAX_ENTRY_COUNT) {
-                    throw AixValidationException("Too many entries in .aix archive ($entryCount > $MAX_ENTRY_COUNT)")
-                }
-                val rawName = entry.name ?: continue
-                validateZipPath(rawName, stagingDir)
-                if (entry.isDirectory) {
+        try {
+            archiveSha256 = copyArchiveBoundedAndDigest(input, tempArchive, MAX_ARCHIVE_BYTES)
+
+            ZipInputStream(BufferedInputStream(FileInputStream(tempArchive))).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > MAX_ENTRY_COUNT) {
+                        throw AixValidationException(
+                            "Too many entries in .aix archive ($entryCount > $MAX_ENTRY_COUNT)",
+                        )
+                    }
+                    val rawName = entry.name ?: continue
+                    validateZipPath(rawName, stagingDir)
+                    if (entry.isDirectory) {
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    val normalized = rawName.trimStart('/')
+                    val lower = normalized.lowercase(Locale.ROOT)
+                    val baseName = lower.substringAfterLast('/')
+                    val inPayload = lower.startsWith("payload/") && lower.count { it == '/' } == 1
+                    val atRoot = '/' !in lower
+
+                    if (!inPayload && !atRoot) {
+                        // Ignore nested resource subdirectories without heap buffering; enforce total budget.
+                        totalUncompressed += skipEntryBounded(zis, totalUncompressed)
+                        zis.closeEntry()
+                        continue
+                    }
+
+                    val maxForFile = when (baseName) {
+                        "source.json", "filters.json", "settings.json" -> MAX_JSON_BYTES
+                        "main.wasm" -> MAX_WASM_BYTES
+                        "icon.png" -> MAX_ICON_BYTES
+                        else -> null
+                    }
+                    if (maxForFile == null) {
+                        totalUncompressed += skipEntryBounded(zis, totalUncompressed)
+                        zis.closeEntry()
+                        continue
+                    }
+                    val data = readEntryBounded(zis, maxForFile, totalUncompressed)
+                    totalUncompressed += data.size
                     zis.closeEntry()
-                    continue
-                }
 
-                val normalized = rawName.trimStart('/')
-                val lower = normalized.lowercase(Locale.ROOT)
-                val baseName = lower.substringAfterLast('/')
-                val inPayload = lower.startsWith("payload/") && lower.count { it == '/' } == 1
-                val atRoot = '/' !in lower
-
-                if (!inPayload && !atRoot) {
-                    // Ignore nested resource subdirectories unless malformed path; still enforce byte budget
-                    val skipped = readEntryBounded(zis, MAX_JSON_BYTES, totalUncompressed)
-                    totalUncompressed += skipped.size
-                    zis.closeEntry()
-                    continue
-                }
-
-                val maxForFile = when (baseName) {
-                    "main.wasm" -> MAX_WASM_BYTES
-                    "icon.png" -> MAX_ICON_BYTES
-                    else -> MAX_JSON_BYTES
-                }
-                val data = readEntryBounded(zis, maxForFile, totalUncompressed)
-                totalUncompressed += data.size
-                zis.closeEntry()
-
-                when (baseName) {
-                    "source.json" -> if (sourceJsonBytes == null || (inPayload && !sourceJsonFromPayload)) {
-                        sourceJsonBytes = data
-                        sourceJsonFromPayload = inPayload
-                    }
-                    "filters.json" -> if (filtersJsonBytes == null || inPayload) {
-                        filtersJsonBytes = data
-                    }
-                    "settings.json" -> if (settingsJsonBytes == null || inPayload) {
-                        settingsJsonBytes = data
-                    }
-                    "main.wasm" -> if (wasmBytes == null || inPayload) {
-                        wasmBytes = data
-                    }
-                    "icon.png" -> if (iconBytes == null || inPayload) {
-                        iconBytes = data
+                    when (baseName) {
+                        "source.json" -> if (sourceJsonBytes == null || (inPayload && !sourceJsonFromPayload)) {
+                            sourceJsonBytes = data
+                            sourceJsonFromPayload = inPayload
+                        }
+                        "filters.json" -> if (filtersJsonBytes == null || inPayload) {
+                            filtersJsonBytes = data
+                        }
+                        "settings.json" -> if (settingsJsonBytes == null || inPayload) {
+                            settingsJsonBytes = data
+                        }
+                        "main.wasm" -> if (wasmBytes == null || inPayload) {
+                            wasmBytes = data
+                        }
+                        "icon.png" -> if (iconBytes == null || inPayload) {
+                            iconBytes = data
+                        }
                     }
                 }
             }
+        } finally {
+            tempArchive.delete()
         }
 
         val rawSourceJson = sourceJsonBytes
@@ -323,20 +338,37 @@ internal object AixArchiveExtractor {
         }
     }
 
-    private fun readBounded(input: InputStream, maxBytes: Int, label: String): ByteArray {
-        val out = ByteArrayOutputStream()
+    private fun copyArchiveBoundedAndDigest(input: InputStream, destFile: File, maxBytes: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(16 * 1024)
         var total = 0
+        FileOutputStream(destFile).use { out ->
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                total += read
+                if (total > maxBytes) {
+                    throw AixValidationException("Archive exceeds maximum allowed size ($maxBytes bytes)")
+                }
+                digest.update(buf, 0, read)
+                out.write(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun skipEntryBounded(input: InputStream, totalSoFar: Long): Long {
+        val buf = ByteArray(16 * 1024)
+        var entryTotal = 0L
         while (true) {
             val read = input.read(buf)
             if (read == -1) break
-            total += read
-            if (total > maxBytes) {
-                throw AixValidationException("$label exceeds maximum allowed size ($maxBytes bytes)")
+            entryTotal += read
+            if (totalSoFar + entryTotal > MAX_UNCOMPRESSED_BYTES) {
+                throw AixValidationException("Total uncompressed .aix size exceeds $MAX_UNCOMPRESSED_BYTES bytes")
             }
-            out.write(buf, 0, read)
         }
-        return out.toByteArray()
+        return entryTotal
     }
 
     private fun readEntryBounded(
@@ -360,10 +392,5 @@ internal object AixArchiveExtractor {
             out.write(buf, 0, read)
         }
         return out.toByteArray()
-    }
-
-    private fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
     }
 }

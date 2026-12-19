@@ -24,6 +24,7 @@ import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.preference.SharedPreferencesDataStore
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.NetworkPreferences
+import eu.kanade.tachiyomi.util.storage.getUriCompat
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -34,6 +35,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -700,6 +702,103 @@ class AixAndroidRuntimeTest {
         assertTrue(SourcePreferenceBackupPolicy.isSensitiveSourcePrefKey("__aidoku_rt_sessionid"))
         assertTrue(SourcePreferenceBackupPolicy.isSensitiveSourcePrefKey("__aidoku_rt_passhash"))
         assertTrue(SourcePreferenceBackupPolicy.isEndpointSourcePrefKey("__aidoku_rt_base_url"))
+    }
+
+    @Test
+    fun fileProviderSharesDiagnosticsDirectoryAndRejectsPrivateAixFiles() {
+        val diagnosticsDir = File(ctx.filesDir, "diagnostics")
+        val hadDiagnosticsDir = diagnosticsDir.exists()
+        assertTrue(diagnosticsDir.exists() || diagnosticsDir.mkdirs())
+        val diagProbe = File(diagnosticsDir, "probe-${UUID.randomUUID()}.log").apply {
+            writeText("probe")
+        }
+        val secretProbe = File(ctx.filesDir, "aix_sources/secret-${UUID.randomUUID()}.json")
+        try {
+            val sharedUri = diagProbe.getUriCompat(ctx)
+            assertEquals("content", sharedUri.scheme)
+            assertThrows(IllegalArgumentException::class.java) {
+                secretProbe.getUriCompat(ctx)
+            }
+        } finally {
+            diagProbe.delete()
+            if (!hadDiagnosticsDir) {
+                diagnosticsDir.delete()
+            }
+        }
+    }
+
+    @Test
+    fun bundledAssetsSeedFiveSourcesAndRespectUninstall() {
+        val tempRoot = newTempDir()
+        val netCacheParent = File(tempRoot, "net_ctx").apply { mkdirs() }
+        val isolatedCtx = object : ContextWrapper(ctx) {
+            override fun getCacheDir(): File = netCacheParent
+        }
+        val netHelper = NetworkHelper(isolatedCtx, NetworkPreferences(InMemoryPreferenceStore()))
+        val baseHttp = OkHttpClient()
+        cleanups.add {
+            runCatching { netHelper.client.cache?.close() }
+            runCatching { netHelper.client.dispatcher.executorService.shutdown() }
+            runCatching { netHelper.client.connectionPool.evictAll() }
+            runCatching { baseHttp.dispatcher.executorService.shutdown() }
+            runCatching { baseHttp.connectionPool.evictAll() }
+        }
+
+        val prefsName = "aix_bundled_prefs_${UUID.randomUUID()}"
+        sharedPrefNames.add(prefsName)
+        val sourcePrefs = SourcePreferences(InMemoryPreferenceStore())
+        sourcePrefs.enabledLanguages.set(emptySet())
+        val rootDir = File(tempRoot, "aix_sources")
+        val inlineCacheDir = File(tempRoot, "aix_inline")
+
+        val bundled = AixSourceManager.listBundledAssets(ctx)
+        assertEquals(
+            listOf(
+                "ja.mangamura.aix",
+                "ja.rawkuma.aix",
+                "ko.eleventoon.aix",
+                "multi.ehentai.aix",
+                "multi.mangadex.aix",
+            ),
+            bundled.map { it.fileName },
+        )
+
+        val manager1 = AixSourceManager(
+            context = ctx,
+            networkHelper = netHelper,
+            sourcePreferences = sourcePrefs,
+            rootDir = rootDir,
+            inlineCacheDir = inlineCacheDir,
+            prefsProvider = { ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE) },
+            canvasBackend = AndroidAidokuCanvasBackend(),
+            baseHttpClient = baseHttp,
+            bundledAssetsProvider = { AixSourceManager.listBundledAssets(ctx) },
+        )
+        val seededIds = manager1.installedPackagesFlow.value.map { it.aidokuId }.toSet()
+        assertEquals(
+            setOf("ja.mangamura", "ja.rawkuma", "ko.eleventoon", "multi.ehentai", "multi.mangadex"),
+            seededIds,
+        )
+        val removedPkg = manager1.installedPackagesFlow.value.first { it.aidokuId == "ja.rawkuma" }
+        assertTrue(manager1.uninstall(removedPkg.sourceId))
+        manager1.installedSourcesFlow.value.forEach { it.close() }
+
+        val manager2 = AixSourceManager(
+            context = ctx,
+            networkHelper = netHelper,
+            sourcePreferences = sourcePrefs,
+            rootDir = rootDir,
+            inlineCacheDir = inlineCacheDir,
+            prefsProvider = { ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE) },
+            canvasBackend = AndroidAidokuCanvasBackend(),
+            baseHttpClient = baseHttp,
+            bundledAssetsProvider = { AixSourceManager.listBundledAssets(ctx) },
+        )
+        cleanups.add { manager2.installedSourcesFlow.value.forEach { it.close() } }
+        assertEquals(
+            setOf("ja.mangamura", "ko.eleventoon", "multi.ehentai", "multi.mangadex"),
+            manager2.installedPackagesFlow.value.map { it.aidokuId }.toSet(),
+        )
     }
 
     private fun newTempDir(): File {

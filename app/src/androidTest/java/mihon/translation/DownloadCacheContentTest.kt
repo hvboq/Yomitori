@@ -15,6 +15,7 @@ import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
+import eu.kanade.tachiyomi.data.download.DownloadedChapterContent
 import eu.kanade.tachiyomi.data.download.Downloader
 import eu.kanade.tachiyomi.extension.ExtensionManager
 import eu.kanade.tachiyomi.source.Source
@@ -653,6 +654,77 @@ class DownloadCacheContentTest {
         }
     }
 
+    @Test(timeout = 30_000)
+    fun concurrentMutationsDuringPausedRenewCacheDoNotBlockAndSurviveScanCommit(): Unit = runBlocking {
+        repeat(5) { attempt ->
+            withFixture { f ->
+                val ch1 = f.chapter(1)
+                val ch2 = f.chapter(2)
+                val ch3 = f.chapter(3)
+                val ch1Dir = f.directory(ch1)
+                val ch2Dir = f.directory(ch2)
+                val ch3Dir = f.directory(ch3)
+                File(ch1Dir, "001.png").writeBytes(f.png)
+                File(ch2Dir, "001.png").writeBytes(f.png)
+                File(ch3Dir, "001.png").writeBytes(f.png)
+
+                val ch1Name = checkNotNull(UniFile.fromFile(ch1Dir)?.name)
+                val mangaUni = checkNotNull(UniFile.fromFile(f.mangaDirectory()))
+                val ch2Uni = checkNotNull(UniFile.fromFile(ch2Dir))
+                val ch2Name = checkNotNull(ch2Uni.name)
+
+                val scanEnteredCh1 = java.util.concurrent.CountDownLatch(1)
+                val allowScanProceed = java.util.concurrent.CountDownLatch(1)
+                val gateUsed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val slowContent = object : DownloadedChapterContent(f.context) {
+                    override fun hasReadablePage(chapter: UniFile): Boolean {
+                        if (chapter.name == ch1Name && gateUsed.compareAndSet(false, true)) {
+                            scanEnteredCh1.countDown()
+                            check(
+                                allowScanProceed.await(15, java.util.concurrent.TimeUnit.SECONDS),
+                            ) { "Scan resume timed out" }
+                        }
+                        return super.hasReadablePage(chapter)
+                    }
+                }
+
+                val cache = f.cache(chapterContent = slowContent)
+                f.awaitConstructorJobs(cache, backgroundJobs = 3)
+                cache.invalidateCache()
+                assertTrue(
+                    "ATTEMPT_${attempt}_SCAN_MUST_REACH_CH1",
+                    scanEnteredCh1.await(10, java.util.concurrent.TimeUnit.SECONDS),
+                )
+
+                // Both mutations run while renewCache() is paused mid-scan and must not block on the scan.
+                withTimeout(2_000) {
+                    cache.addChapter(ch2Name, mangaUni, f.manga, publishedChapter = ch2Uni)
+                    cache.removeChapter(ch3, f.manga)
+                }
+                assertTrue(
+                    "ATTEMPT_${attempt}_CONCURRENT_ADD_VISIBLE_IMMEDIATELY",
+                    cache.isChapterDownloaded(ch2.name, ch2.scanlator, ch2.url, f.manga.title, f.source.id, false),
+                )
+
+                allowScanProceed.countDown()
+                f.awaitRenewalIfPresent(cache)
+
+                assertTrue(
+                    "ATTEMPT_${attempt}_CH1_DISCOVERED_BY_SCAN",
+                    cache.isChapterDownloaded(ch1.name, ch1.scanlator, ch1.url, f.manga.title, f.source.id, false),
+                )
+                assertTrue(
+                    "ATTEMPT_${attempt}_CH2_CONCURRENT_ADD_SURVIVED_COMMIT",
+                    cache.isChapterDownloaded(ch2.name, ch2.scanlator, ch2.url, f.manga.title, f.source.id, false),
+                )
+                assertFalse(
+                    "ATTEMPT_${attempt}_CH3_CONCURRENT_REMOVE_SURVIVED_COMMIT",
+                    cache.isChapterDownloaded(ch3.name, ch3.scanlator, ch3.url, f.manga.title, f.source.id, false),
+                )
+            }
+        }
+    }
+
     private suspend fun withFixture(block: suspend (Fixture) -> Unit) {
         val target = InstrumentationRegistry.getInstrumentation().targetContext
         check(target.packageName == "app.yomitori.yakuyomi.audit") {
@@ -788,9 +860,19 @@ class DownloadCacheContentTest {
             }
         }
 
-        fun cache(root: File = rootA): DownloadCache {
+        fun cache(
+            root: File = rootA,
+            chapterContent: DownloadedChapterContent = DownloadedChapterContent(context),
+        ): DownloadCache {
             val provider = provider(root)
-            return DownloadCache(context, provider, sources, Injekt.get(), managers.getValue(root)).also {
+            return DownloadCache(
+                context = context,
+                provider = provider,
+                sourceManager = sources,
+                extensionManager = Injekt.get(),
+                storageManager = managers.getValue(root),
+                chapterContent = chapterContent,
+            ).also {
                 scopeOwners += it
             }
         }

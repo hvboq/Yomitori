@@ -33,9 +33,9 @@ try {
             Write-Output "ANDROID_HOME: $env:ANDROID_HOME"
             Invoke-Checked "$env:JAVA_HOME/bin/java.exe" @('-version')
             $ndkVersion = '29.0.14206865'
-            $versionsToml = Join-Path $projectRoot 'gradle/mihon.versions.toml'
-            if (Test-Path -LiteralPath $versionsToml) {
-                $ndkMatch = Select-String -LiteralPath $versionsToml -Pattern '^\s*android-ndk\s*=\s*"([^"]+)"' | Select-Object -First 1
+            $inferenceBuildGradle = Join-Path $projectRoot 'yakuyomi-engine/inference-core/build.gradle.kts'
+            if (Test-Path -LiteralPath $inferenceBuildGradle) {
+                $ndkMatch = Select-String -LiteralPath $inferenceBuildGradle -Pattern '^\s*ndkVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
                 if ($ndkMatch) { $ndkVersion = $ndkMatch.Matches[0].Groups[1].Value }
             }
             $required = @('platforms/android-37.0/android.jar', 'build-tools/37.0.0/aapt2.exe',

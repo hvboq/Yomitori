@@ -1,5 +1,6 @@
 package mihon.source.aidoku
 
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.text.InputType
@@ -12,12 +13,15 @@ import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceGroup
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import dev.icerock.moko.resources.StringResource
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import tachiyomi.core.common.i18n.stringResource
+import tachiyomi.i18n.MR
 import java.util.Locale
 
 internal object AidokuSettingsMapper {
@@ -45,7 +49,7 @@ internal object AidokuSettingsMapper {
             if (manifest.config?.isSingleLanguageSelect == true) {
                 ListPreference(context).apply {
                     key = "language"
-                    title = "Language"
+                    title = resolveString(context, MR.strings.aix_setting_language, "Language")
                     dialogTitle = title
                     entries = langTitles
                     entryValues = langValues
@@ -62,24 +66,25 @@ internal object AidokuSettingsMapper {
                     }
                 }.let(screen::addPreference)
             } else {
+                val noneLabel = resolveString(context, MR.strings.aix_setting_none, "None")
                 val langTitleMap = langValues.indices.associate { langValues[it] to langTitles[it] }
                 MultiSelectListPreference(context).apply {
                     key = "languages"
-                    title = "Languages"
+                    title = resolveString(context, MR.strings.aix_setting_languages, "Languages")
                     dialogTitle = title
                     entries = langTitles
                     entryValues = langValues
                     val current = (defaultsStore.getRaw("languages") as? AidokuDefaultValue.StrList)?.values
                         ?: listOf(languages.first())
                     setDefaultValue(current.toSet())
-                    summary = current.map { langTitleMap[it] ?: it }.joinToString(", ").ifEmpty { "None" }
+                    summary = current.map { langTitleMap[it] ?: it }.joinToString(", ").ifEmpty { noneLabel }
                     isIconSpaceReserved = false
                     isSingleLineTitle = false
                     setOnPreferenceChangeListener { _, newVal ->
                         @Suppress("UNCHECKED_CAST")
                         val selected = (newVal as? Set<String>) ?: return@setOnPreferenceChangeListener false
                         prefs.edit().putStringSet("languages", LinkedHashSet(selected)).apply()
-                        summary = selected.map { langTitleMap[it] ?: it }.joinToString(", ").ifEmpty { "None" }
+                        summary = selected.map { langTitleMap[it] ?: it }.joinToString(", ").ifEmpty { noneLabel }
                         true
                     }
                 }.let(screen::addPreference)
@@ -90,7 +95,7 @@ internal object AidokuSettingsMapper {
         if (manifest.config?.allowsBaseUrlSelect == true && allUrls.size > 1) {
             ListPreference(context).apply {
                 key = "url"
-                title = "Base URL"
+                title = resolveString(context, MR.strings.aix_setting_base_url, "Base URL")
                 dialogTitle = title
                 entries = allUrls.toTypedArray()
                 entryValues = allUrls.toTypedArray()
@@ -203,6 +208,7 @@ internal object AidokuSettingsMapper {
                         ?: (def.default as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
                         ?: emptyList()
                     val titleMap = values.indices.associate { values[it] to titles[it] }
+                    val noneLabel = resolveString(context, MR.strings.aix_setting_none, "None")
                     MultiSelectListPreference(context).apply {
                         key = def.key
                         title = def.title.ifBlank { def.key }
@@ -211,7 +217,7 @@ internal object AidokuSettingsMapper {
                         entryValues = values.toTypedArray()
                         setDefaultValue(current.toSet())
                         summary =
-                            current.map { titleMap[it] ?: it }.joinToString(", ").ifEmpty { def.subtitle ?: "None" }
+                            current.map { titleMap[it] ?: it }.joinToString(", ").ifEmpty { def.subtitle ?: noneLabel }
                         isIconSpaceReserved = false
                         isSingleLineTitle = false
                         setOnPreferenceChangeListener { _, newVal ->
@@ -221,7 +227,7 @@ internal object AidokuSettingsMapper {
                             summary =
                                 selected.map {
                                     titleMap[it] ?: it
-                                }.joinToString(", ").ifEmpty { def.subtitle ?: "None" }
+                                }.joinToString(", ").ifEmpty { def.subtitle ?: noneLabel }
                             def.notification?.let(onNotification)
                             true
                         }
@@ -252,6 +258,7 @@ internal object AidokuSettingsMapper {
                     val current = (defaultsStore.getRaw(def.key) as? AidokuDefaultValue.Str)?.value
                         ?: (def.default as? JsonPrimitive)?.content
                         ?: ""
+                    val notSetLabel = resolveString(context, MR.strings.aix_setting_not_set, "Not set")
                     EditTextPreference(context).apply {
                         key = def.key
                         title = def.title.ifBlank { def.key }
@@ -259,9 +266,9 @@ internal object AidokuSettingsMapper {
                         dialogMessage = def.subtitle ?: def.placeholder
                         setDefaultValue(current)
                         summary = if (isSecret) {
-                            if (current.isNotEmpty()) "••••••••" else (def.placeholder ?: "Not set")
+                            if (current.isNotEmpty()) "••••••••" else (def.placeholder ?: notSetLabel)
                         } else {
-                            current.ifEmpty { def.subtitle ?: def.placeholder ?: "Not set" }
+                            current.ifEmpty { def.subtitle ?: def.placeholder ?: notSetLabel }
                         }
                         isIconSpaceReserved = false
                         isSingleLineTitle = false
@@ -275,9 +282,9 @@ internal object AidokuSettingsMapper {
                             val str = newVal as? String ?: return@setOnPreferenceChangeListener false
                             prefs.edit().putString(def.key, str).apply()
                             summary = if (isSecret) {
-                                if (str.isNotEmpty()) "••••••••" else (def.placeholder ?: "Not set")
+                                if (str.isNotEmpty()) "••••••••" else (def.placeholder ?: notSetLabel)
                             } else {
-                                str.ifEmpty { def.subtitle ?: def.placeholder ?: "Not set" }
+                                str.ifEmpty { def.subtitle ?: def.placeholder ?: notSetLabel }
                             }
                             def.notification?.let(onNotification)
                             true
@@ -358,9 +365,17 @@ internal object AidokuSettingsMapper {
                         key = def.key
                         title = def.title.ifBlank { def.key }
                         dialogTitle = title
-                        dialogMessage = listOfNotNull(def.subtitle, "One entry per line").joinToString("\n")
+                        dialogMessage = listOfNotNull(
+                            def.subtitle,
+                            resolveString(context, MR.strings.aix_setting_one_entry_per_line, "One entry per line"),
+                        ).joinToString("\n")
                         setDefaultValue(current.joinToString("\n"))
-                        summary = "${current.size} entries"
+                        summary = resolveString(
+                            context,
+                            MR.strings.aix_setting_entries_count,
+                            "%1\$d entries",
+                            current.size,
+                        )
                         isIconSpaceReserved = false
                         isSingleLineTitle = false
                         setOnBindEditTextListener { editText ->
@@ -374,7 +389,12 @@ internal object AidokuSettingsMapper {
                             val joined = lines.joinToString("\n")
                             prefs.edit().putString(def.key, joined).apply()
                             (pref as? EditTextPreference)?.text = joined
-                            summary = "${lines.size} entries"
+                            summary = resolveString(
+                                context,
+                                MR.strings.aix_setting_entries_count,
+                                "%1\$d entries",
+                                lines.size,
+                            )
                             def.notification?.let(onNotification)
                             false
                         }
@@ -400,7 +420,9 @@ internal object AidokuSettingsMapper {
                 "button" -> {
                     Preference(context).apply {
                         if (def.key.isNotBlank()) key = def.key
-                        title = def.title.ifBlank { def.key.ifBlank { "Action" } }
+                        title = def.title.ifBlank {
+                            def.key.ifBlank { resolveString(context, MR.strings.aix_setting_action, "Action") }
+                        }
                         summary = def.subtitle
                         isIconSpaceReserved = false
                         isSingleLineTitle = false
@@ -418,11 +440,20 @@ internal object AidokuSettingsMapper {
                     val urlHost = safeUrl?.toUri()?.host?.takeIf { it.isNotBlank() }
                     Preference(context).apply {
                         if (def.key.isNotBlank()) key = def.key
-                        title = def.title.ifBlank { "Account" }
+                        title = def.title.ifBlank { resolveString(context, MR.strings.aix_setting_account, "Account") }
                         summary = if (urlHost != null) {
-                            "External account login is not supported in-app ($urlHost)"
+                            resolveString(
+                                context,
+                                MR.strings.aix_setting_external_login_unsupported_host,
+                                "External account login is not supported in-app (%1\$s)",
+                                urlHost,
+                            )
                         } else {
-                            "External account login is not supported in-app"
+                            resolveString(
+                                context,
+                                MR.strings.aix_setting_external_login_unsupported,
+                                "External account login is not supported in-app",
+                            )
                         }
                         isEnabled = safeUrl != null
                         isIconSpaceReserved = false
@@ -441,6 +472,19 @@ internal object AidokuSettingsMapper {
                 }
             }
         }
+    }
+
+    private fun resolveString(
+        context: Context,
+        resource: StringResource,
+        fallback: String,
+        vararg args: Any,
+    ): String {
+        val resolved = runCatching {
+            if (args.isEmpty()) context.stringResource(resource) else context.stringResource(resource, *args)
+        }.getOrNull()
+        if (!resolved.isNullOrBlank()) return resolved
+        return if (args.isEmpty()) fallback else String.format(Locale.ROOT, fallback, *args)
     }
 
     private fun listSummaryProvider(subtitle: String?): Preference.SummaryProvider<ListPreference> {

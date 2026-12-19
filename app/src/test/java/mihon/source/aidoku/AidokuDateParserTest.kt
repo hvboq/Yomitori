@@ -3,6 +3,8 @@ package mihon.source.aidoku
 import io.kotest.matchers.doubles.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 class AidokuDateParserTest {
 
@@ -42,5 +44,7 @@ class AidokuDateParserTest {
         AidokuDateParser.parseDate("", "yyyy-MM-dd", null, null) shouldBe -4.0
         AidokuDateParser.parseDate("not-a-date", "yyyy-MM-dd", null, null) shouldBe -5.0
         AidokuDateParser.currentDateEpochSeconds() shouldBeGreaterThan 1700000000.0
+        AidokuDateParser.utcOffsetSeconds() shouldBe
+            -ZonedDateTime.now(ZoneId.systemDefault()).offset.totalSeconds.toLong()
     }
 }

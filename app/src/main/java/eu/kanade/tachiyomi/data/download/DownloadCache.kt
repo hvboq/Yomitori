@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
@@ -55,6 +57,7 @@ import tachiyomi.domain.storage.service.StorageManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
@@ -97,6 +100,9 @@ class DownloadCache(
 
     @Volatile
     private var mutatedSinceInit = false
+
+    @Volatile
+    private var invalidationGeneration = 0L
     private val renewalLock = Any()
     private var renewalJob: Job? = null
 
@@ -110,6 +116,9 @@ class DownloadCache(
         get() = File(context.cacheDir, "dl_index_cache_v4")
 
     private val rootDownloadsDirMutex = Mutex()
+    private var scanSessionId = 0L
+    private var activeScanSessionId: Long? = null
+    private val pendingScanDeltas = mutableListOf<CacheDelta>()
 
     @Volatile
     private var rootDownloadsDir = RootDirectory(storageManager.getDownloadsDirectory())
@@ -254,25 +263,31 @@ class DownloadCache(
             if (!isCurrentStorageRoot()) {
                 rootDownloadsDir = RootDirectory(storageManager.getDownloadsDirectory())
                 lastRenew = 0L
+                activeScanSessionId = null
+                pendingScanDeltas.clear()
             }
 
             // Populate child maps before publishing so unsynchronized readers never see torn 0-chapter entries.
             val chapterCacheName = chapter.cacheChapterName()
             val mangaDirName = provider.getMangaDirName(manga.title)
             val existingSourceDir = rootDownloadsDir.sourceDirs[manga.source]
-            if (existingSourceDir == null) {
-                val sourceUniFile = provider.findSourceDir(source) ?: return
-                val mangaDir = MangaDirectory(mangaUniFile, setOf(chapterCacheName))
-                val sourceDir = SourceDirectory(sourceUniFile, mapOf(mangaDirName to mangaDir))
-                rootDownloadsDir.sourceDirs += manga.source to sourceDir
-            } else {
-                val existingMangaDir = existingSourceDir.mangaDirs[mangaDirName]
-                if (existingMangaDir == null) {
-                    val mangaDir = MangaDirectory(mangaUniFile, setOf(chapterCacheName))
-                    existingSourceDir.mangaDirs += mangaDirName to mangaDir
-                } else {
-                    existingMangaDir.chapterDirs += chapterCacheName
-                }
+            val sourceUniFile = existingSourceDir?.dir ?: provider.findSourceDir(source) ?: return
+            applyAddChapterLocked(
+                root = rootDownloadsDir,
+                sourceId = manga.source,
+                sourceUniFile = sourceUniFile,
+                mangaDirName = mangaDirName,
+                mangaUniFile = mangaUniFile,
+                chapterCacheName = chapterCacheName,
+            )
+            if (activeScanSessionId != null) {
+                pendingScanDeltas += CacheDelta.AddChapter(
+                    sourceId = manga.source,
+                    sourceUniFile = sourceUniFile,
+                    mangaDirName = mangaDirName,
+                    mangaUniFile = mangaUniFile,
+                    chapterCacheName = chapterCacheName,
+                )
             }
         }
 
@@ -288,12 +303,13 @@ class DownloadCache(
     suspend fun removeChapter(chapter: Chapter, manga: Manga) {
         rootDownloadsDirMutex.withLock {
             mutatedSinceInit = true
-            val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val mangaDir = sourceDir.mangaDirs[provider.getMangaDirName(manga.title)] ?: return
-            provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).forEach {
-                if (it in mangaDir.chapterDirs) {
-                    mangaDir.chapterDirs -= it
-                }
+            val mangaDirName = provider.getMangaDirName(manga.title)
+            val names = provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url)
+            if (activeScanSessionId != null) {
+                pendingScanDeltas += CacheDelta.RemoveChapters(manga.source, mangaDirName, names)
+            }
+            if (!applyRemoveChaptersLocked(rootDownloadsDir, manga.source, mangaDirName, names)) {
+                return
             }
         }
 
@@ -309,14 +325,13 @@ class DownloadCache(
     suspend fun removeChapters(chapters: List<Chapter>, manga: Manga) {
         rootDownloadsDirMutex.withLock {
             mutatedSinceInit = true
-            val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
-            val mangaDir = sourceDir.mangaDirs[provider.getMangaDirName(manga.title)] ?: return
-            chapters.forEach { chapter ->
-                provider.getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url).forEach {
-                    if (it in mangaDir.chapterDirs) {
-                        mangaDir.chapterDirs -= it
-                    }
-                }
+            val mangaDirName = provider.getMangaDirName(manga.title)
+            val names = chapters.flatMap { provider.getValidChapterDirNames(it.name, it.scanlator, it.url) }
+            if (activeScanSessionId != null) {
+                pendingScanDeltas += CacheDelta.RemoveChapters(manga.source, mangaDirName, names)
+            }
+            if (!applyRemoveChaptersLocked(rootDownloadsDir, manga.source, mangaDirName, names)) {
+                return
             }
         }
 
@@ -331,8 +346,11 @@ class DownloadCache(
     suspend fun removeManga(manga: Manga) {
         rootDownloadsDirMutex.withLock {
             mutatedSinceInit = true
-            val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             val mangaDirName = provider.getMangaDirName(manga.title)
+            if (activeScanSessionId != null) {
+                pendingScanDeltas += CacheDelta.RemoveManga(manga.source, mangaDirName)
+            }
+            val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             if (sourceDir.mangaDirs.containsKey(mangaDirName)) {
                 sourceDir.mangaDirs -= mangaDirName
             }
@@ -351,23 +369,27 @@ class DownloadCache(
     suspend fun renameManga(manga: Manga, mangaUniFile: UniFile, newTitle: String) {
         rootDownloadsDirMutex.withLock {
             mutatedSinceInit = true
-            val sourceDir = rootDownloadsDir.sourceDirs[manga.source] ?: return
             val oldMangaDirName = provider.getMangaDirName(manga.title)
             val newMangaDirName = provider.getMangaDirName(newTitle)
-            val currentMangaDirs = sourceDir.mangaDirs
-            val oldChapterDirs = currentMangaDirs[oldMangaDirName]?.chapterDirs.orEmpty()
-            val existingNew = if (newMangaDirName == oldMangaDirName) {
-                null
-            } else {
-                currentMangaDirs[newMangaDirName]
+            if (activeScanSessionId != null) {
+                pendingScanDeltas += CacheDelta.RenameManga(
+                    sourceId = manga.source,
+                    oldMangaDirName = oldMangaDirName,
+                    mangaUniFile = mangaUniFile,
+                    newMangaDirName = newMangaDirName,
+                )
             }
-            val mergedChapters = if (existingNew != null) {
-                existingNew.chapterDirs + oldChapterDirs
-            } else {
-                oldChapterDirs
+            if (!applyRenameMangaLocked(
+                    root = rootDownloadsDir,
+                    sourceId = manga.source,
+                    oldMangaDirName = oldMangaDirName,
+                    mangaUniFile = mangaUniFile,
+                    newMangaDirName = newMangaDirName,
+                    skipIfBothMissing = false,
+                )
+            ) {
+                return
             }
-            val updatedMangaDir = MangaDirectory(mangaUniFile, mergedChapters)
-            sourceDir.mangaDirs = (currentMangaDirs - oldMangaDirName) + (newMangaDirName to updatedMangaDir)
         }
 
         notifyChanges()
@@ -376,6 +398,9 @@ class DownloadCache(
     suspend fun removeSource(source: Source) {
         rootDownloadsDirMutex.withLock {
             mutatedSinceInit = true
+            if (activeScanSessionId != null) {
+                pendingScanDeltas += CacheDelta.RemoveSource(source.id)
+            }
             rootDownloadsDir.sourceDirs -= source.id
         }
 
@@ -385,6 +410,7 @@ class DownloadCache(
     fun invalidateCache() {
         mutatedSinceInit = true
         synchronized(renewalLock) {
+            invalidationGeneration++
             lastRenew = 0L
             renewalJob?.cancel()
             renewalJob = null
@@ -397,7 +423,7 @@ class DownloadCache(
      * Renews the downloads cache.
      */
     private fun renewCache() {
-        var scanSucceeded = false
+        val scanSucceeded = AtomicBoolean(false)
         val job: Job = synchronized(renewalLock) {
             // Avoid renewing cache if in the process nor too often
             if ((isCurrentStorageRoot() && lastRenew + renewInterval >= System.currentTimeMillis()) ||
@@ -406,8 +432,10 @@ class DownloadCache(
                 return
             }
             val startedAfterClear = lastRenew == 0L
+            val startInvalidationGen = invalidationGeneration
             scope.launchIO {
                 val currentJob = coroutineContext[Job]
+                var mySessionId: Long? = null
                 try {
                     if (startedAfterClear) {
                         _isInitializing.emit(true)
@@ -427,53 +455,87 @@ class DownloadCache(
                     val sources = getSources()
                     val sourceMap = sources.associate { provider.getSourceDirName(it).lowercase() to it.id }
 
-                    rootDownloadsDirMutex.withLock {
-                        val updatedRootDir = RootDirectory(
-                            storageManager.getDownloadsDirectory(),
-                            bodyValidationVersion = BODY_VALIDATION_VERSION,
-                        )
+                    val targetRoot = rootDownloadsDirMutex.withLock {
+                        coroutineContext.ensureActive()
+                        if (invalidationGeneration != startInvalidationGen) {
+                            throw CancellationException("Download cache invalidated before scan start")
+                        }
+                        val dir = storageManager.getDownloadsDirectory()
+                        val id = ++scanSessionId
+                        activeScanSessionId = id
+                        pendingScanDeltas.clear()
+                        mySessionId = id
+                        dir
+                    }
 
-                        updatedRootDir.sourceDirs = updatedRootDir.dir?.listFiles().orEmpty()
-                            .filter { it.isDirectory && !it.name.isNullOrBlank() }
-                            .mapNotNull { dir ->
-                                val sourceId = sourceMap[dir.name!!.lowercase()]
-                                sourceId?.let { it to SourceDirectory(dir) }
-                            }
-                            .toMap()
+                    val updatedRootDir = RootDirectory(
+                        targetRoot,
+                        bodyValidationVersion = BODY_VALIDATION_VERSION,
+                    )
 
-                        updatedRootDir.sourceDirs.values.map { sourceDir ->
-                            async {
-                                sourceDir.mangaDirs = sourceDir.dir?.listFiles().orEmpty()
-                                    .filter { it.isDirectory && !it.name.isNullOrBlank() }
-                                    .associate { it.name!! to MangaDirectory(it) }
+                    updatedRootDir.sourceDirs = updatedRootDir.dir?.listFiles().orEmpty()
+                        .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                        .mapNotNull { dir ->
+                            val sourceId = sourceMap[dir.name!!.lowercase()]
+                            sourceId?.let { it to SourceDirectory(dir) }
+                        }
+                        .toMap()
 
-                                sourceDir.mangaDirs.values.forEach { mangaDir ->
-                                    val chapterDirs = mangaDir.dir?.listFiles().orEmpty()
-                                        .mapNotNull {
-                                            when {
-                                                // Ignore incomplete downloads
-                                                it.name?.endsWith(Downloader.TMP_DIR_SUFFIX) == true -> null
-                                                // Folder of images
-                                                it.isDirectory && chapterContent.hasReadablePage(it) -> it.name
-                                                // CBZ files
-                                                it.isFile &&
-                                                    it.extension == "cbz" &&
-                                                    chapterContent.hasReadablePage(it) -> it.nameWithoutExtension
-                                                // Anything else is irrelevant
-                                                else -> null
-                                            }
+                    updatedRootDir.sourceDirs.values.map { sourceDir ->
+                        async {
+                            sourceDir.mangaDirs = sourceDir.dir?.listFiles().orEmpty()
+                                .filter { it.isDirectory && !it.name.isNullOrBlank() }
+                                .associate { it.name!! to MangaDirectory(it) }
+
+                            sourceDir.mangaDirs.values.forEach { mangaDir ->
+                                val chapterDirs = mangaDir.dir?.listFiles().orEmpty()
+                                    .mapNotNull {
+                                        when {
+                                            // Ignore incomplete downloads
+                                            it.name?.endsWith(Downloader.TMP_DIR_SUFFIX) == true -> null
+                                            // Folder of images
+                                            it.isDirectory && chapterContent.hasReadablePage(it) -> it.name
+                                            // CBZ files
+                                            it.isFile &&
+                                                it.extension == "cbz" &&
+                                                chapterContent.hasReadablePage(it) -> it.nameWithoutExtension
+                                            // Anything else is irrelevant
+                                            else -> null
                                         }
-                                        .toMutableSet()
+                                    }
+                                    .toMutableSet()
 
-                                    mangaDir.chapterDirs = chapterDirs
-                                }
+                                mangaDir.chapterDirs = chapterDirs
                             }
                         }
-                            .awaitAll()
+                    }
+                        .awaitAll()
 
+                    var committed = false
+                    rootDownloadsDirMutex.withLock {
+                        coroutineContext.ensureActive()
+                        if (activeScanSessionId != mySessionId ||
+                            invalidationGeneration != startInvalidationGen ||
+                            updatedRootDir.dir?.uri != storageManager.getDownloadsDirectory()?.uri
+                        ) {
+                            return@withLock
+                        }
+                        for (delta in pendingScanDeltas) {
+                            applyDelta(updatedRootDir, delta)
+                        }
+                        pendingScanDeltas.clear()
+                        activeScanSessionId = null
                         mutatedSinceInit = true
                         rootDownloadsDir = updatedRootDir
-                        scanSucceeded = true
+                        committed = true
+                    }
+                    if (committed) {
+                        scanSucceeded.set(true)
+                        synchronized(renewalLock) {
+                            if (renewalJob === currentJob) {
+                                lastRenew = System.currentTimeMillis()
+                            }
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -482,6 +544,17 @@ class DownloadCache(
                 } catch (e: Exception) {
                     logcat(LogPriority.ERROR, e) { "DownloadCache: failed to create cache" }
                 } finally {
+                    val sessionToClear = mySessionId
+                    if (sessionToClear != null) {
+                        withContext(NonCancellable) {
+                            rootDownloadsDirMutex.withLock {
+                                if (activeScanSessionId == sessionToClear) {
+                                    activeScanSessionId = null
+                                    pendingScanDeltas.clear()
+                                }
+                            }
+                        }
+                    }
                     synchronized(renewalLock) {
                         if (renewalJob === currentJob) {
                             _isInitializing.value = false
@@ -495,10 +568,10 @@ class DownloadCache(
             if (exception != null && exception !is CancellationException) {
                 logcat(LogPriority.ERROR, exception) { "DownloadCache: failed to create cache" }
             }
-            val succeeded = exception == null && scanSucceeded
+            val succeeded = exception == null && scanSucceeded.get()
             synchronized(renewalLock) {
-                if (renewalJob === job) {
-                    lastRenew = if (succeeded) System.currentTimeMillis() else 0L
+                if (renewalJob === job && !succeeded) {
+                    lastRenew = 0L
                 }
             }
             notifyChanges(persistDiskCache = succeeded)
@@ -619,6 +692,146 @@ class DownloadCache(
             tmpFile.delete()
             throw e
         }
+    }
+
+    private sealed interface CacheDelta {
+        data class AddChapter(
+            val sourceId: Long,
+            val sourceUniFile: UniFile,
+            val mangaDirName: String,
+            val mangaUniFile: UniFile,
+            val chapterCacheName: String,
+        ) : CacheDelta
+
+        data class RemoveChapters(
+            val sourceId: Long,
+            val mangaDirName: String,
+            val chapterDirNames: List<String>,
+        ) : CacheDelta
+
+        data class RemoveManga(
+            val sourceId: Long,
+            val mangaDirName: String,
+        ) : CacheDelta
+
+        data class RenameManga(
+            val sourceId: Long,
+            val oldMangaDirName: String,
+            val mangaUniFile: UniFile,
+            val newMangaDirName: String,
+        ) : CacheDelta
+
+        data class RemoveSource(
+            val sourceId: Long,
+        ) : CacheDelta
+    }
+
+    private fun applyDelta(root: RootDirectory, delta: CacheDelta) {
+        when (delta) {
+            is CacheDelta.AddChapter -> applyAddChapterLocked(
+                root = root,
+                sourceId = delta.sourceId,
+                sourceUniFile = delta.sourceUniFile,
+                mangaDirName = delta.mangaDirName,
+                mangaUniFile = delta.mangaUniFile,
+                chapterCacheName = delta.chapterCacheName,
+            )
+            is CacheDelta.RemoveChapters -> applyRemoveChaptersLocked(
+                root = root,
+                sourceId = delta.sourceId,
+                mangaDirName = delta.mangaDirName,
+                names = delta.chapterDirNames,
+            )
+            is CacheDelta.RemoveManga -> {
+                val sourceDir = root.sourceDirs[delta.sourceId] ?: return
+                if (sourceDir.mangaDirs.containsKey(delta.mangaDirName)) {
+                    sourceDir.mangaDirs -= delta.mangaDirName
+                }
+            }
+            is CacheDelta.RenameManga -> applyRenameMangaLocked(
+                root = root,
+                sourceId = delta.sourceId,
+                oldMangaDirName = delta.oldMangaDirName,
+                mangaUniFile = delta.mangaUniFile,
+                newMangaDirName = delta.newMangaDirName,
+                skipIfBothMissing = true,
+            )
+            is CacheDelta.RemoveSource -> {
+                root.sourceDirs -= delta.sourceId
+            }
+        }
+    }
+
+    private fun applyAddChapterLocked(
+        root: RootDirectory,
+        sourceId: Long,
+        sourceUniFile: UniFile,
+        mangaDirName: String,
+        mangaUniFile: UniFile,
+        chapterCacheName: String,
+    ) {
+        val existingSourceDir = root.sourceDirs[sourceId]
+        if (existingSourceDir == null) {
+            val mangaDir = MangaDirectory(mangaUniFile, setOf(chapterCacheName))
+            val sourceDir = SourceDirectory(sourceUniFile, mapOf(mangaDirName to mangaDir))
+            root.sourceDirs += sourceId to sourceDir
+        } else {
+            val existingMangaDir = existingSourceDir.mangaDirs[mangaDirName]
+            if (existingMangaDir == null) {
+                val mangaDir = MangaDirectory(mangaUniFile, setOf(chapterCacheName))
+                existingSourceDir.mangaDirs += mangaDirName to mangaDir
+            } else {
+                existingMangaDir.chapterDirs += chapterCacheName
+            }
+        }
+    }
+
+    private fun applyRemoveChaptersLocked(
+        root: RootDirectory,
+        sourceId: Long,
+        mangaDirName: String,
+        names: List<String>,
+    ): Boolean {
+        val sourceDir = root.sourceDirs[sourceId] ?: return false
+        val mangaDir = sourceDir.mangaDirs[mangaDirName] ?: return false
+        names.forEach { name ->
+            if (name in mangaDir.chapterDirs) {
+                mangaDir.chapterDirs -= name
+            }
+        }
+        return true
+    }
+
+    private fun applyRenameMangaLocked(
+        root: RootDirectory,
+        sourceId: Long,
+        oldMangaDirName: String,
+        mangaUniFile: UniFile,
+        newMangaDirName: String,
+        skipIfBothMissing: Boolean,
+    ): Boolean {
+        val sourceDir = root.sourceDirs[sourceId] ?: return false
+        val currentMangaDirs = sourceDir.mangaDirs
+        if (skipIfBothMissing &&
+            !currentMangaDirs.containsKey(oldMangaDirName) &&
+            !currentMangaDirs.containsKey(newMangaDirName)
+        ) {
+            return false
+        }
+        val oldChapterDirs = currentMangaDirs[oldMangaDirName]?.chapterDirs.orEmpty()
+        val existingNew = if (newMangaDirName == oldMangaDirName) {
+            null
+        } else {
+            currentMangaDirs[newMangaDirName]
+        }
+        val mergedChapters = if (existingNew != null) {
+            existingNew.chapterDirs + oldChapterDirs
+        } else {
+            oldChapterDirs
+        }
+        val updatedMangaDir = MangaDirectory(mangaUniFile, mergedChapters)
+        sourceDir.mangaDirs = (currentMangaDirs - oldMangaDirName) + (newMangaDirName to updatedMangaDir)
+        return true
     }
 
     private companion object {

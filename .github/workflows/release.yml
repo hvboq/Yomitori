@@ -1,0 +1,345 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release (requires running on matching v* tag)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: app-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify, build, sign, and publish ARM64 release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Validate release metadata and clean tree
+        id: meta
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Working tree is not clean" >&2
+            exit 1
+          fi
+          if [ -f "api-keys.properties" ] || [ -f "app/google-services.json" ]; then
+            echo "Unexpected credential file present in checkout" >&2
+            exit 1
+          fi
+
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)"
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "Failed to parse versionCode/versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+
+          TAG="v${VERSION_NAME}"
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "$TAG" ]; then
+            echo "Tag ${{ github.ref_name }} does not match expected tag $TAG" >&2
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH" = "true" ]; then
+            if [ "${{ github.ref_type }}" != "tag" ] || [ "${{ github.ref_name }}" != "$TAG" ]; then
+              echo "publish_release=true requires running from tag $TAG" >&2
+              exit 1
+            fi
+          fi
+
+          APP_SHA="$(git rev-parse HEAD)"
+          APP_SHORT_SHA="$(git rev-parse --short HEAD)"
+          ENGINE_SHA="$(git -C yakuyomi-engine rev-parse HEAD)"
+          NIGHTREAD_SHA="$(git -C yakuyomi-engine/yakuyomi-nightread rev-parse HEAD)"
+
+          {
+            echo "version_code=${VERSION_CODE}"
+            echo "version_name=${VERSION_NAME}"
+            echo "tag=${TAG}"
+            echo "app_sha=${APP_SHA}"
+            echo "app_short_sha=${APP_SHORT_SHA}"
+            echo "engine_sha=${ENGINE_SHA}"
+            echo "nightread_sha=${NIGHTREAD_SHA}"
+            echo "apk_name=Yomitori-${VERSION_NAME}-arm64-release.apk"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate signing secrets are configured
+        env:
+          KEYSTORE_B64: ${{ secrets.YOMITORI_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.YOMITORI_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.YOMITORI_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.YOMITORI_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_B64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
+            if [ -z "${!name}" ]; then
+              echo "Required GitHub Actions secret for ${name} is missing or empty" >&2
+              exit 1
+            fi
+          done
+          echo "All four signing secrets are present."
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install NDK, CMake, and build-tools
+        run: yes | sdkmanager "ndk;28.2.13676358" "cmake;3.22.1" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x ./gradlew
+
+      - name: Run pre-release Spotless and JVM unit tests
+        run: ./gradlew :app:spotlessCheck :yakuyomi-engine:inference-core:testDebugUnitTest :yakuyomi-engine:engine:testDebugUnitTest :yakuyomi-engine:nightread-android:testDebugUnitTest :app:testDebugUnitTest --no-daemon --stacktrace --console=plain
+
+      - name: Materialize release signing configuration
+        env:
+          YOMITORI_KEYSTORE_BASE64: ${{ secrets.YOMITORI_KEYSTORE_BASE64 }}
+          YOMITORI_KEYSTORE_PASSWORD: ${{ secrets.YOMITORI_KEYSTORE_PASSWORD }}
+          YOMITORI_KEY_ALIAS: ${{ secrets.YOMITORI_KEY_ALIAS }}
+          YOMITORI_KEY_PASSWORD: ${{ secrets.YOMITORI_KEY_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import os
+          from pathlib import Path
+
+          os.umask(0o077)
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          ks_path = runner_temp / "yomitori-release.jks"
+          raw_b64 = "".join(os.environ["YOMITORI_KEYSTORE_BASE64"].split())
+          ks_bytes = base64.b64decode(raw_b64, validate=True)
+          ks_path.write_bytes(ks_bytes)
+          os.chmod(ks_path, 0o600)
+
+          def escape_prop_value(value: str) -> str:
+              out = []
+              for idx, ch in enumerate(value):
+                  if ch == "\\":
+                      out.append("\\\\")
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif ch == "\f":
+                      out.append("\\f")
+                  elif ch in ("=", ":"):
+                      out.append("\\" + ch)
+                  elif ch == " " and idx == 0:
+                      out.append("\\ ")
+                  elif ch in ("#", "!") and idx == 0:
+                      out.append("\\" + ch)
+                  else:
+                      out.append(ch)
+              return "".join(out)
+
+          props = "\n".join([
+              f"storeFile={escape_prop_value(str(ks_path))}",
+              f"storePassword={escape_prop_value(os.environ['YOMITORI_KEYSTORE_PASSWORD'])}",
+              f"keyAlias={escape_prop_value(os.environ['YOMITORI_KEY_ALIAS'])}",
+              f"keyPassword={escape_prop_value(os.environ['YOMITORI_KEY_PASSWORD'])}",
+              "",
+          ])
+          props_path = Path("keystore.properties")
+          props_path.write_text(props, encoding="utf-8")
+          os.chmod(props_path, 0o600)
+          print(f"Materialized signing keystore ({len(ks_bytes)} bytes) and keystore.properties")
+          PY
+
+      - name: Assemble signed ARM64 release APK
+        run: ./gradlew :app:assembleRelease -PyakuyomiRequireReleaseSigning=true --no-daemon --stacktrace --console=plain
+
+      - name: Remove temporary signing files
+        if: always()
+        run: rm -f keystore.properties "$RUNNER_TEMP/yomitori-release.jks"
+
+      - name: Stage, verify APK, and generate SHA256SUMS.txt
+        id: verify
+        env:
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          APP_SHORT_SHA: ${{ steps.meta.outputs.app_short_sha }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          EXPECTED_CERT_VAR: ${{ vars.YOMITORI_EXPECTED_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          RELEASE_DIR="$RUNNER_TEMP/release-assets"
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+
+          SRC_APK="app/build/outputs/apk/release/app-arm64-v8a-release.apk"
+          DST_APK="${RELEASE_DIR}/${APK_NAME}"
+          cp "$SRC_APK" "$DST_APK"
+
+          CERT_ARGS=()
+          if [ -n "$EXPECTED_CERT_VAR" ]; then
+            CERT_ARGS=(--expected-cert-sha256 "$EXPECTED_CERT_VAR")
+          elif [ "${{ github.repository }}" = "hvboq/Yomitori" ]; then
+            CERT_ARGS=(--expected-cert-sha256 "7f684b9845ce2e6145bcd0fe03b98227e8b9e5330dbaf0aef98143e5c62d2324")
+          fi
+
+          python3 scripts/verify-release-apk.py \
+            --apk "$DST_APK" \
+            --build-tools-dir "${ANDROID_HOME}/build-tools/36.0.0" \
+            --expected-version-code "$VERSION_CODE" \
+            --expected-version-name "$VERSION_NAME" \
+            --expected-short-sha "$APP_SHORT_SHA" \
+            "${CERT_ARGS[@]}" \
+            --out-json "${RELEASE_DIR}/verify-report.json"
+
+          (
+            cd "$RELEASE_DIR"
+            sha256sum "$APK_NAME" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          APK_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apkSha256"])' "${RELEASE_DIR}/verify-report.json")"
+          APK_SIZE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apkSize"])' "${RELEASE_DIR}/verify-report.json")"
+          CERT_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["certificateSha256"])' "${RELEASE_DIR}/verify-report.json")"
+          {
+            echo "apk_sha256=${APK_SHA256}"
+            echo "apk_size=${APK_SIZE}"
+            echo "cert_sha256=${CERT_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload release APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yomitori-${{ steps.meta.outputs.version_name }}-release-apk
+          path: |
+            ${{ runner.temp }}/release-assets/${{ steps.meta.outputs.apk_name }}
+            ${{ runner.temp }}/release-assets/SHA256SUMS.txt
+            ${{ runner.temp }}/release-assets/verify-report.json
+          retention-days: 90
+
+      - name: Upload native debug symbols and R8 mapping artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yomitori-${{ steps.meta.outputs.version_name }}-debug-symbols-and-mapping
+          path: |
+            app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip
+            app/build/outputs/mapping/release/mapping.txt
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          APP_SHA: ${{ steps.meta.outputs.app_sha }}
+          ENGINE_SHA: ${{ steps.meta.outputs.engine_sha }}
+          NIGHTREAD_SHA: ${{ steps.meta.outputs.nightread_sha }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          APK_SIZE: ${{ steps.verify.outputs.apk_size }}
+          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+
+          RELEASE_DIR="$RUNNER_TEMP/release-assets"
+          NOTES_PATH="$RUNNER_TEMP/release-notes.md"
+          CURATED_NOTES=".github/release-notes/${TAG}.md"
+
+          if [ -f "$CURATED_NOTES" ]; then
+            cp "$CURATED_NOTES" "$NOTES_PATH"
+            cat >> "$NOTES_PATH" <<EOF
+
+          ---
+
+          ### 빌드 출처 및 무결성 (GitHub Actions)
+
+          - **앱 커밋**: \`${APP_SHA}\`
+          - **엔진 커밋**: \`${ENGINE_SHA}\` (모델 태그 \`models-v6\` 유지)
+          - **Nightread 커밋**: \`${NIGHTREAD_SHA}\`
+          - **APK**: \`${APK_NAME}\` (\`${APK_SIZE}\` bytes)
+          - **APK SHA-256**: \`${APK_SHA256}\`
+          - **서명 인증서 SHA-256**: \`${CERT_SHA256}\`
+          - **워크플로 실행**: ${RUN_URL}
+          EOF
+            gh release create "$TAG" \
+              "${RELEASE_DIR}/${APK_NAME}" \
+              "${RELEASE_DIR}/SHA256SUMS.txt" \
+              --title "Yomitori ${VERSION_NAME}" \
+              --notes-file "$NOTES_PATH"
+          else
+            cat > "$NOTES_PATH" <<EOF
+          Yomitori \`${VERSION_NAME}\` (\`versionCode ${VERSION_CODE}\`) 공개 배포입니다.
+
+          - **앱 커밋**: \`${APP_SHA}\`
+          - **엔진 커밋**: \`${ENGINE_SHA}\` (모델 태그 \`models-v6\` 유지)
+          - **Nightread 커밋**: \`${NIGHTREAD_SHA}\`
+          - **APK**: \`${APK_NAME}\` (\`${APK_SIZE}\` bytes)
+          - **APK SHA-256**: \`${APK_SHA256}\`
+          - **서명 인증서 SHA-256**: \`${CERT_SHA256}\`
+          - **워크플로 실행**: ${RUN_URL}
+          EOF
+            gh release create "$TAG" \
+              "${RELEASE_DIR}/${APK_NAME}" \
+              "${RELEASE_DIR}/SHA256SUMS.txt" \
+              --title "Yomitori ${VERSION_NAME}" \
+              --notes-file "$NOTES_PATH" \
+              --generate-notes
+          fi
+
+      - name: Write job summary
+        if: always()
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          APP_SHA: ${{ steps.meta.outputs.app_sha }}
+          ENGINE_SHA: ${{ steps.meta.outputs.engine_sha }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          APK_SIZE: ${{ steps.verify.outputs.apk_size }}
+          APK_SHA256: ${{ steps.verify.outputs.apk_sha256 }}
+          CERT_SHA256: ${{ steps.verify.outputs.cert_sha256 }}
+        run: |
+          {
+            echo "### Yomitori Release Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Version | \`${VERSION_NAME}\` (\`${VERSION_CODE}\`) |"
+            echo "| App SHA | \`${APP_SHA}\` |"
+            echo "| Engine SHA | \`${ENGINE_SHA}\` |"
+            echo "| APK | \`${APK_NAME}\` (\`${APK_SIZE}\` bytes) |"
+            echo "| APK SHA-256 | \`${APK_SHA256}\` |"
+            echo "| Cert SHA-256 | \`${CERT_SHA256}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

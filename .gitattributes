@@ -17,6 +17,7 @@
 *.gz binary
 *.zip binary
 *.7z binary
+*.aix binary
 *.ttf binary
 *.eot binary
 *.woff binary

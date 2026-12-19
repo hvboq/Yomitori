@@ -1203,16 +1203,28 @@ class Downloader internal constructor(
         ImageUtil.findImageType { file.openInputStream() }?.extension
             ?: throw InvalidDownloadResponse("Downloaded image format is not recognized")
 
-    private suspend fun splitTallImageIfNeeded(
+    internal suspend fun splitTallImageIfNeeded(
         tmpDir: UniFile,
         filenamePrefix: String,
         imageFile: UniFile,
         receipt: TallImageSplit.Receipt?,
     ): UniFile {
         if (receipt == null && !downloadPreferences.splitTallImages.get()) return imageFile
-        if (!ImageUtil.splitTallImage(tmpDir, imageFile, filenamePrefix, receipt) ||
-            imageFile.exists()
-        ) {
+        if (!ImageUtil.splitTallImage(tmpDir, imageFile, filenamePrefix, receipt)) {
+            return imageFile
+        }
+        if (imageFile.exists()) {
+            val children = tmpDir.listFiles()?.toList()
+                ?: throw IOException("Cannot inspect staging images")
+            val splitName = Regex(Regex.escape(filenamePrefix) + "__[0-9]{3,}[.]jpg")
+            val hasSplitArtifacts = TallImageSplit.receipt(children, filenamePrefix) != null ||
+                children.any { child ->
+                    val name = child.name ?: return@any false
+                    splitName.matches(name) || TallImageSplit.isPageWork(name, filenamePrefix)
+                }
+            if (receipt != null || hasSplitArtifacts) {
+                throw InvalidDownloadResponse("Split image left original file intact")
+            }
             return imageFile
         }
         return tmpDir.findFile(splitPartName(filenamePrefix, 1))

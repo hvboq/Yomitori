@@ -25,7 +25,8 @@ internal object AidokuDateParser {
 
     fun utcOffsetSeconds(): Long {
         val offset = ZonedDateTime.now(ZoneId.systemDefault()).offset.totalSeconds.toLong()
-        return -offset // Matches Chrono Local::now().offset().utc_minus_local() / NSTimeZone seconds?
+        // Matches AidokuRunner Std.swift: -Int64(TimeZone.current.secondsFromGMT())
+        return -offset
     }
 
     /**

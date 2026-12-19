@@ -1724,4 +1724,15 @@
     <string name="aix_sources_install_confirm_body">%1$s (%2$s, v%3$d) 소스를 설치할까요?\nSHA-256: %4$s\n\n신뢰할 수 없는 .aix WebAssembly 소스는 네트워크 요청과 설정 저장을 수행할 수 있습니다.</string>
     <string name="aix_sources_replace_confirm_body">설치된 %1$s (%2$s, v%3$d -> v%4$d) 소스를 교체할까요?\n새 SHA-256: %5$s\n\n교체 전 패키지의 신뢰 여부를 확인하세요.</string>
     <string name="aix_sources_replace_clear_prefs">저장된 소스 인증 정보 및 설정 초기화</string>
+    <string name="aix_setting_language">언어</string>
+    <string name="aix_setting_languages">언어</string>
+    <string name="aix_setting_none">없음</string>
+    <string name="aix_setting_not_set">설정 안 됨</string>
+    <string name="aix_setting_base_url">기본 URL</string>
+    <string name="aix_setting_one_entry_per_line">한 줄에 하나씩 입력</string>
+    <string name="aix_setting_entries_count">%1$d개 항목</string>
+    <string name="aix_setting_action">작업</string>
+    <string name="aix_setting_account">계정</string>
+    <string name="aix_setting_external_login_unsupported_host">외부 계정 로그인은 앱 내에서 지원되지 않습니다 (%1$s)</string>
+    <string name="aix_setting_external_login_unsupported">외부 계정 로그인은 앱 내에서 지원되지 않습니다</string>
 </resources>

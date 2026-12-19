@@ -6,12 +6,15 @@ import android.graphics.Color
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hippo.unifile.UniFile
+import eu.kanade.tachiyomi.data.translation.OriginalMaterial
+import eu.kanade.tachiyomi.data.translation.SafeArchiveRewrite
 import eu.kanade.tachiyomi.ui.reader.loader.ArchivePageLoader
 import kotlinx.coroutines.runBlocking
 import mihon.core.archive.archiveReader
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -48,6 +51,44 @@ class ArchivePageLoaderLifecycleTest {
             val map = ArchiveFixtureMapping(file)
             verifyLoader(context, file, map, images)
             verifyScopedEnumeration(context, file, map)
+        } finally {
+            check(file.parentFile == root && file.canonicalFile == file.absoluteFile && file.delete())
+        }
+    }
+
+    @Test
+    fun originalForPreviewReturnsNullWhenArchiveExceedsRewriteEntryCap(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName == "app.yomitori.yakuyomi.audit") { "ISOLATED_AUDIT_REQUIRED" }
+        check(InstrumentationRegistry.getArguments().getString("archivePageLoaderLifecycle") == "true") {
+            "ARCHIVE_PAGE_LOADER_LIFECYCLE_EXPLICIT_OPT_IN_REQUIRED"
+        }
+        val root = context.cacheDir.canonicalFile
+        val file = File.createTempFile("archive-entry-cap-", ".cbz", root)
+        try {
+            val imageBytes = encode(Color.GREEN)
+            ZipOutputStream(file.outputStream().buffered()).use { zip ->
+                zip.putNextEntry(ZipEntry("001.png"))
+                zip.write(imageBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry(".yakuyomi/${OriginalMaterial.exactName("001.png")}"))
+                zip.write(imageBytes)
+                zip.closeEntry()
+                for (i in 1..SafeArchiveRewrite.MAX_ENTRIES) {
+                    zip.putNextEntry(ZipEntry(".yakuyomi/filler_$i.bin"))
+                    zip.closeEntry()
+                }
+            }
+            val loader = ArchivePageLoader(checkNotNull(UniFile.fromFile(file)).archiveReader(context))
+            try {
+                val pages = loader.getPages()
+                assertEquals(1, pages.size)
+                val page = pages.single() as ArchivePageLoader.PageWithOriginal
+                assertNull(page.originalForPreview())
+            } finally {
+                loader.recycle()
+            }
         } finally {
             check(file.parentFile == root && file.canonicalFile == file.absoluteFile && file.delete())
         }

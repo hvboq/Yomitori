@@ -32,7 +32,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.takeWhile
+import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.translation.service.TranslationPreferences
 import tachiyomi.i18n.MR
@@ -109,8 +111,14 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
 
         // 被系統中途停掉（isStopped）但仍有活 → retry：讓 WorkManager 重排、重建前景服務，避免「worker 退場但
         // 翻譯仍在 TranslationManager.scope 背景跑、失去保活而被凍」。正常結束（佇列空 / 暫停 / 總開關關 →
-        // hasActiveWork=false）→ success（不重排）。
-        return if (isStopped && hasActiveWorkNow()) {
+        // hasActiveWork=false）或 SDK 35+ 前景服務逾時停機（STOP_REASON_FOREGROUND_SERVICE_TIMEOUT）→ success（避免重試迴圈）。
+        val hasActive = hasActiveWorkNow()
+        if (isStopped && stopReason == WorkInfo.STOP_REASON_FOREGROUND_SERVICE_TIMEOUT && hasActive) {
+            logcat(LogPriority.WARN) {
+                "TranslationJob stopped due to FOREGROUND_SERVICE_TIMEOUT; skipping immediate retry"
+            }
+        }
+        return if (shouldRetryAfterStop(isStopped, stopReason, hasActive)) {
             Result.retry()
         } else {
             Result.success()
@@ -264,5 +272,11 @@ class TranslationJob(context: Context, workerParams: WorkerParameters) : Corouti
                 .asFlow()
                 .map { list -> list.any { it.state == WorkInfo.State.RUNNING } }
         }
+
+        internal fun shouldRetryAfterStop(
+            isStopped: Boolean,
+            stopReason: Int,
+            hasActiveWork: Boolean,
+        ): Boolean = isStopped && hasActiveWork && stopReason != WorkInfo.STOP_REASON_FOREGROUND_SERVICE_TIMEOUT
     }
 }

@@ -120,7 +120,9 @@ class ModelDownloadManager internal constructor(
             val terminal = try {
                 val manifest = fetchManifest()
                 // 只下這組的檔（偵測器兩組都含；ensure 對已存在且 sha256 相符的檔直接跳過 → 另一組已帶進來就不重抓）。
-                val models = manifest.filter { group in TranslationEngineConfig.groupsOfRole(it.role) }
+                val models = manifest
+                    .filter { group in TranslationEngineConfig.groupsOfRole(it.role) }
+                    .sortedBy { if (TranslationEngineConfig.isNgramBin(it.name)) 1 else 0 }
                 val dir = TranslationEngineConfig.downloadedDir(context)
                 val total = models.sumOf { it.size }.coerceAtLeast(1)
                 var completed = 0L

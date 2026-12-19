@@ -113,3 +113,7 @@
 # Chicory pure-JVM WebAssembly runtime (.aix sources)
 -keep class com.dylibso.chicory.** { *; }
 -dontwarn com.dylibso.chicory.**
+
+# Optional vendor window extensions checked dynamically by androidx.window
+-dontwarn androidx.window.extensions.**
+-dontwarn androidx.window.sidecar.**
